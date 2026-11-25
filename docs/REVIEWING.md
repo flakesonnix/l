@@ -12,6 +12,10 @@ feature merge is `20881dc`, integrating global-storage parser head `4dd9e68`.
 GitHub COMMENT self-reviews are recorded as such; they are **not independent
 approvals**. Later documentation or syntax changes need their own review.
 
+This is a historical review record, not a live report of GitHub checks or branch
+heads. The validation snapshots below apply to their named commits; verify fresh
+results for the exact head being reviewed.
+
 ### Initial stack (merged)
 
 The initial bases below explain the review order, not today's merge targets.
@@ -108,6 +112,14 @@ present on the default branch, so manual dispatch is available.
 - The coverage gate measures **Stage 0 C only**, not L-source coverage. Arbitrary
   bytecode mutants and cyclic verifier graphs must never be executed.
 - Treat local command results and hosted GitHub status checks as separate evidence.
+
+For documentation-only changes, check relative links and runnable commands against
+the current checkout. Keep Stage 0 semantic checking distinct from Stage 1 syntax
+acceptance, and keep the proposed replacement grammar distinct from implemented
+syntax. Specification examples can illustrate unimplemented features; do not
+silently change normative rules to match the bootstrap subset. The
+[targeted checks](DEVELOPMENT.md#targeted-checks) identify relevant local suites;
+documentation changes do not waive the merge gates above.
 
 ## Approved syntax replacement
 

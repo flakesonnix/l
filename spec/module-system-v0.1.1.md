@@ -13,6 +13,14 @@ This document replaces sections 2.2 and 2.3 of Language L Specification 0.1.0.
 > visibility and dependency-cycle semantics remain normative. See the
 > [source syntax status](../README.md#source-syntax-status) for the distinction
 > between the implemented grammar and the replacement direction.
+>
+> Examples illustrate module semantics, not necessarily runnable Stage 0 programs.
+> APIs such as `println` and `read_line`, classes, `float` and ordinary function
+> prototypes are not implemented by the bootstrap. The conceptual manifest in
+> section 3.1 is not its accepted manifest format. Use the
+> [implemented subset](../README.md#supported-subset),
+> [JSON manifest format](../README.md#modules-and-manifests) and
+> [stream I/O interface](../README.md#standard-stream-io) for runnable programs.
 
 ## 1. Module model
 

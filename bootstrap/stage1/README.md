@@ -28,6 +28,17 @@ support or add Stage 1 semantic analysis.
 
 ## Build and run
 
+Choose the driver matching the input unit. All read stdin through EOF and are
+silent on success; none prints tokens or an AST.
+
+| Source entry point (under `bootstrap/stage1/`) | Artifact (under `build/`) | Accepted input |
+| --- | --- | --- |
+| `main.l` | `stage1-lexer.lbc` | Any lexically valid token stream; no grammar check. |
+| `expression_main.l` | `stage1-expression.lbc` | Exactly one expression, without a trailing semicolon. |
+| `statement_main.l` | `stage1-statement.lbc` | Exactly one statement or block, including local declarations. |
+| `header_main.l` | `stage1-header.lbc` | A module declaration and imports only, without a body. |
+| `function_main.l` | `stage1-function.lbc` | A module/import header and supported declarations, including namespaces, aliases and globals; no struct/enum definitions. |
+
 From the repository root:
 
 ```sh
@@ -54,6 +65,11 @@ Alternatively run the driver directly from source:
 ./build/l run bootstrap/stage1/main.l \
   --manifest bootstrap/stage1/package.json < examples/answer.l
 ```
+
+Substitute any source entry point from the table to run another driver. The
+manifest describes the parser implementation's dependencies, not the stdin
+program's imports. Bytecode driver runs need no manifest. `make test` compiles its
+own Stage 1 fixtures and does not require a prior `make stage1`.
 
 The lexer driver reads raw stdin bytes. Success produces no output and exits 0. A
 lexical error produces a diagnostic on stderr and exits 65; input overflow also exits 65.

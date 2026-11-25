@@ -7,6 +7,17 @@ No LLVM or external library dependencies.
 Build, Nix and CI instructions: [development guide](docs/DEVELOPMENT.md).
 GitHub review order and merge instructions: [review guide](docs/REVIEWING.md).
 
+## Repository map
+
+| Path | Purpose |
+| --- | --- |
+| [`bootstrap/stage0/`](bootstrap/stage0/) | C11 compiler, verifier, bytecode loader and VM. |
+| [`bootstrap/stage1/`](bootstrap/stage1/README.md) | L-written syntax-only frontend slices, built and run by Stage 0. |
+| [`examples/`](examples/) | Runnable legacy-syntax programs and their explicit package manifest. |
+| [`stdlib/io.l`](stdlib/io.l) | The four supported byte-oriented stream intrinsics. |
+| [`spec/`](spec/) | Normative module-system rules, not a claim of full language implementation. |
+| [`tests/`](tests/) | Integration, model, fault-injection, verifier, observer and coverage tests. |
+
 ## Source syntax status
 
 The compiler, L-written frontend, examples and tests currently use **legacy
@@ -27,6 +38,9 @@ artifact format. Syntax replacement takes precedence over expanding the legacy
 Stage 1 grammar with enum/struct declarations.
 
 ## Build and run the current bootstrap
+
+Run from the repository root with a C11 compiler and GNU Make. Node.js 22+ is
+needed for tests, not for building or running the compiler.
 
 ```sh
 make
@@ -51,6 +65,11 @@ make fuzz                                      # Deterministic mutation/model te
 make sanitize
 make coverage                                  # Requires GCC/gcov and Node.js 22+
 ```
+
+Both `answer` runs intentionally exit with **42**, without printing an answer.
+That is the program result, not a compiler failure; account for it in scripts
+using `set -e`. `check`, `compile` and `inspect` do not execute the input program.
+See the [CLI guide](docs/DEVELOPMENT.md#cli-examples) for command behavior.
 
 ## L-written frontend slices
 
@@ -78,6 +97,11 @@ node tests/stage1-statements.mjs ./build/l
 node tests/stage1-headers.mjs ./build/l
 node tests/stage1-functions.mjs ./build/l
 ```
+
+`make stage1` builds five stdin syntax-check drivers, not a Stage 1 compiler.
+Successful checks are silent and exit 0, even when the input's `main` would return
+another value. Choose a driver by its [accepted input unit](bootstrap/stage1/README.md#build-and-run);
+the header driver, for example, rejects a complete function file.
 
 The initial scanner has a 65535-byte input buffer and inherits the VM's execution
 limits. Independent regex/BigInt models check token kinds, raw spans, byte-based

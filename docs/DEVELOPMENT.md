@@ -29,7 +29,9 @@ UndefinedBehaviorSanitizer.
 
 ```sh
 make
+make stage1
 make test
+node tests/workflow.mjs
 make fuzz
 make sanitize
 make clean
@@ -38,10 +40,33 @@ make
 ```
 
 `make test` already includes deterministic fuzz/model tests; `make fuzz` is useful
-when working on those tests alone. `make sanitize` rebuilds the normal binary with
-sanitizer flags. Use `make clean` before returning to a normal build: Make does not
-track changed compiler flags as dependencies. Coverage has its own compiler under
-`build/coverage/`.
+when working on those tests alone. `make stage1` builds the five standalone stdin
+drivers; it is not a prerequisite for `make test`, whose Stage 1 suites compile
+their own fixtures. The workflow-concurrency test is separate from `make test`;
+CI and the Nix workflow check run it explicitly.
+
+`make sanitize` rebuilds the normal binary with sanitizer flags. Use `make clean`
+before returning to a normal build: Make does not track changed compiler flags as
+dependencies. Coverage has its own compiler under `build/coverage/`.
+
+### Targeted checks
+
+For compiler suites, build with `make` before invoking a suite directly. Each
+Stage 1 suite checks both source execution and serialized bytecode;
+`make stage1` is not required.
+
+| Area | Command |
+| --- | --- |
+| CLI and integration behavior | `sh tests/run.sh ./build/l` |
+| Modules, imports and cross-module models | `node tests/modules.mjs ./build/l` |
+| Stage 1 lexer | `node tests/stage1.mjs ./build/l` |
+| Stage 1 expressions | `node tests/stage1-expressions.mjs ./build/l` |
+| Stage 1 statements and locals | `node tests/stage1-statements.mjs ./build/l` |
+| Stage 1 module/import headers | `node tests/stage1-headers.mjs ./build/l` |
+| Stage 1 function files, namespaces, aliases and globals | `node tests/stage1-functions.mjs ./build/l` |
+| C frontend, faults, verifier and observer | `make test` builds and runs the C harnesses. |
+| Deterministic mutation and semantic models | `make fuzz` |
+| Workflow concurrency | `node tests/workflow.mjs` |
 
 Do not run test, sanitizer, coverage or fuzz suites concurrently in the same
 checkout: they share `build/` artifacts and temporary serialization paths. Separate
@@ -83,7 +108,8 @@ installed compiler package retains the standard Nix hardening settings.
 
 `nix build` creates `result/bin/l` and installs the examples, standard library,
 specification, README, development/review guides and Stage 1 sources under
-`result/share/l/`. Installed manifests retain their relative source roots:
+`result/share/l/`. It does not install precompiled Stage 1 driver bytecode.
+Installed manifests retain their relative source roots:
 
 ```sh
 ./result/bin/l check ./result/share/l/examples/io_demo.l \
@@ -95,9 +121,21 @@ explicit manifest; compiled bytecode does not.
 
 ## CLI examples
 
+| Command | Behavior |
+| --- | --- |
+| `check` | Compile and verify source, or load and verify bytecode, without execution. |
+| `compile` | Compile source to the bytecode path supplied with `-o`; bytecode input is rejected. |
+| `inspect` | Compile/load and verify, then print the IR without execution. |
+| `run` | Compile/load and verify, then execute the program and return its result modulo 256. |
+
+Every source input requires `--manifest`; `check`, `inspect` and `run` also accept
+bytecode without a manifest. `inspect` output is diagnostic text, not a stable
+serialization format.
+
 ```sh
 ./build/l check examples/answer.l --manifest examples/package.json
 ./build/l compile examples/answer.l --manifest examples/package.json -o build/answer.lbc
+./build/l check build/answer.lbc
 ./build/l inspect build/answer.lbc
 ./build/l run build/answer.lbc
 ```
@@ -106,6 +144,18 @@ The last command intentionally exits with 42: program results are reduced modulo
 256. Usage errors are 64, compilation/format errors 65, VM traps 70, startup
 allocation failure 71, and file errors 74. Program results can overlap those codes;
 read the diagnostics too.
+
+To syntax-check a complete supported file without executing its contents:
+
+```sh
+make stage1
+./build/l run build/stage1-function.lbc < examples/answer.l
+```
+
+This runs the parser, not `answer.l`: success is silent with status 0. Unlike
+Stage 0 `check`, it does not resolve imports, check types or require an entry point.
+Its declaration subset excludes struct/enum definitions. See the
+[Stage 1 driver table](../bootstrap/stage1/README.md#build-and-run) for other input units.
 
 For binary-safe input/output through shared static storage:
 
