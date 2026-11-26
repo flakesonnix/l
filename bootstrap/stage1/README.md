@@ -11,13 +11,14 @@ lexer over its own source is **not self-hosting**.
 
 ## Source syntax status
 
-All contracts and examples below describe **legacy bootstrap syntax**, the
-currently implemented C-like grammar. The approved replacement is typed and
-Nix-inspired: declarative bindings, `let/in`, records and expression-oriented
-functions, with explicit modules. It is a breaking source migration, not a
-permanent dual grammar. The exact replacement grammar is not finalized or
-implemented. The scanner recognizes `let` and `in` as distinct keyword tokens,
-but the parsers do not yet accept binding expressions or a replacement grammar.
+The implementation sources and legacy examples below use **legacy bootstrap
+syntax**, the C-like grammar still compiled by Stage 0. Stage 1 input additionally
+accepts the provisional [let/in expression slice](#letin-expressions).
+The approved replacement is typed and Nix-inspired: declarative bindings,
+`let/in`, records and expression-oriented functions, with explicit modules.
+It is a breaking source migration, not a
+permanent dual grammar. The complete replacement grammar is not finalized or
+implemented; only the `let/in` expression slice is syntax-checked so far.
 These spellings are reserved in Stage 1 input, including in identifier positions;
 Stage 0 still accepts them as ordinary identifiers.
 
@@ -50,6 +51,7 @@ make stage1
 ./build/l run build/stage1-lexer.lbc < examples/answer.l
 ./build/l run build/stage1-lexer.lbc < bootstrap/stage1/lexer.l
 printf 'a = f(1, 2) + -3' | ./build/l run build/stage1-expression.lbc
+printf 'let answer = 42; in answer' | ./build/l run build/stage1-expression.lbc
 printf '{ int sum=0; for(int i=0;i<3;i++) sum=sum+i; return sum; }' | ./build/l run build/stage1-statement.lbc
 printf 'module app.main; import std.io; import app.types::{Pair as P,};' | ./build/l run build/stage1-header.lbc
 ./build/l run build/stage1-function.lbc < examples/answer.l
@@ -172,7 +174,8 @@ format.
 ## Current expression parser contract
 
 `expressions.l` is another internal module, with no serialized AST format or new
-standard-library API. It supports the existing expression syntax: literals,
+standard-library API. It supports provisional `let/in` expressions alongside the
+existing expression syntax during migration: literals,
 qualified names, grouping, prefix `+`/`-`/`!`, all binary operators, right-associative
 assignment, calls, positional struct literals, field/index access, postfix updates
 and `int(...)`/`byte(...)` conversions. Calls reject a trailing comma; struct
@@ -205,7 +208,8 @@ discarded, while unary minus is retained rather than evaluated or folded.
 - Qualified names use a `right` chain of individual `Name` segments.
 - Calls/struct literals use `left` for the callee/type expression and `right` for
   the first argument. Argument roots use `next` to link siblings. Other `next`
-  links are absent. Index nodes use `right` for the index expression.
+  links are absent except binding-list links below. Index nodes use `right` for
+  the index expression.
 - String bytes are copied before advancing the lexer. `text_byte(node, index)`
   returns a retained decoded byte, or -1 outside that text node. Rewinding or
   advancing the lexer does not replace those copies; parsing again does.
@@ -218,6 +222,53 @@ Balanced `enter()`/`leave()` calls share the syntax-depth budget. Streaming call
 must check diagnostics and call `discard()` on failure; unlike standalone
 `parse()`, intermediate streaming operations are not whole-input transactions.
 `statements::parse()` owns that transaction and hides both arenas on failure.
+
+### Let/in expressions
+
+This provisional syntax-only slice accepts:
+
+```text
+let-expression := "let" binding* "in" expression
+binding        := identifier "=" expression ";"
+```
+
+Bindings are single unqualified names, each with an initializer and mandatory
+semicolon. Empty binding lists, nested `let` values/bodies and normal expression
+operands are accepted. Type annotations, dotted/qualified binding names,
+destructuring, `inherit`, records and function-binding syntax are not part of this
+slice. It does not finalize the rest of the replacement grammar or promise a
+permanent parallel grammar.
+
+The body after `in` is a full expression, including assignment and binary
+operators, up to the surrounding delimiter. Thus `1 + let in 2 + 3` has a `Let`
+right operand whose body is `2 + 3`. Parenthesize the entire `let` expression to
+apply a following operator or postfix access to its result instead of its body.
+Statement/file parsers use this same streaming expression parser for initializers,
+array lengths, returns, conditions and other expression positions; their outer
+declaration and statement syntax remains legacy bootstrap syntax.
+
+- `kind::Let` refers to the `let` token. Its `left` is the first binding, or -1;
+  its `right` is the body expression.
+- `kind::Binding` refers to its name token, which retains the source span without
+  allocating an extra `Name` node. Its `left` is its initializer, `right` is -1,
+  and `next` links the next binding in source order.
+- Both kinds use `op::None`, zero value/text metadata and the existing expression
+  arena. A `Let` root can still use `next` as an argument-list link independently
+  of its own bindings. Retained strings follow the existing ownership rules.
+
+No binding is evaluated, allocated as input-program storage, resolved or checked
+for types, duplicate names, recursion, visibility or use-before-definition. Syntax
+acceptance of `let x=x; x=unknown; in x` is not semantic acceptance or Nix-style
+laziness. The intended language remains statically typed and eager; Stage 0 cannot
+compile these expressions yet.
+
+Each `Let` and `Binding` consumes one arena node in addition to its child nodes.
+Bindings are parsed iteratively; initializer/body expressions share the existing
+48-level syntax budget with surrounding statements/namespaces. A bare expression
+fits 47 nested `let in` bodies plus one literal; 1023 flat integer bindings plus a
+literal body exactly fill the 2048-node arena. Exhaustion and malformed bindings
+retain the first diagnostic and roll back under the same whole-parse transaction
+as other expressions, including retained string storage.
 
 ## Current statement and local-declaration contract
 
@@ -505,6 +556,11 @@ source spans. Assertions check all node fields, unique/reachable arena IDs,
 argument/name links, retained decoded bytes, diagnostics, replay and recovery.
 Exact arena/depth boundaries and their first rejected cases are exercised. Input
 expressions are **parsed, never evaluated** by this test suite.
+Let models additionally check ordered binding links, nested values/bodies, body
+precedence, argument-list ownership, retained strings, delimiter diagnostics,
+empty/duplicate/unresolved bindings, and exact flat/nested resource boundaries.
+Statement/file models check streaming handoff, shared depth and all-arena rollback
+when a binding fails after earlier declarations or retained strings.
 
 `tests/stage1-statements.mjs` generates control-flow trees before emitting syntax,
 then checks all statement fields and all referenced expression fields, unique

@@ -46,6 +46,7 @@ const alias = (type, options = {}) => ({ kind: 'Alias', type, name: 'Count', ...
 const storage = (kind, type, options = {}) => ({ kind, type, name: 'value', value: integer(1), ...options });
 const parameter = (type, options = {}) => ({ type, name: 'p', ...options });
 const local = (type, options = {}) => ({ kind: 'Declaration', type, name: 'local', value: integer(1), ...options });
+const letValue = value => ({ kind: 'Let', bindings: [{ name: 'x', value }], body: named('x') });
 
 // Independent trees are emitted with exact spans, not reparsed into an oracle.
 function rendered(name, tree, options = {}) {
@@ -71,6 +72,16 @@ function rendered(name, tree, options = {}) {
     if (tree.kind === 'Bool') { const text = String(tree.value); return enode('Bool', put(text), text.length, { value: Number(tree.value) }); }
     if (tree.kind === 'Name') return chain(tree.name, '::', enode);
     if (tree.kind === 'Text') { const text = quote(tree.text); return enode('Text', put(text), text.length, { text: tree.text }); }
+    if (tree.kind === 'Let') {
+      const result = enode('Let', put('let'), 3); let last = null;
+      for (const binding of tree.bindings) {
+        put(' '); const current = enode('Binding', put(binding.name), binding.name.length);
+        put('='); current.left = expr(binding.value); put(';');
+        if (last) last.next = current; else result.left = current;
+        last = current;
+      }
+      put(' in '); result.right = expr(tree.body); return result;
+    }
     if (tree.kind === 'Chain') {
       let result = enode('Name', put('x'), 1);
       for (let index = 0; index < tree.count; index++) result = enode('Postfix', put('++'), 2, { op: 'Increment', left: result });
@@ -481,6 +492,30 @@ rendered('storage is syntax only and strings survive scopes', { imports: [{ path
   namespace('n', [storage('Constant', 'Void'), storage('Static', 'Auto', { value: named('unknown') })]),
   storage('Static', 'String', { name: 'first', value: { kind: 'Text', text: 'last' } }),
 ] });
+rendered('let expressions share global and function arenas', { functions: [
+  storage('Constant', 'Int', { value: letValue(integer(42)) }),
+  namespace('n', [storage('Static', 'String', { value: letValue({ kind: 'Text', text: 'saved\0\xff' }) }),
+    fn({ body: block([local('Auto', { value: letValue(named('unknown')) }),
+      { kind: 'Return', value: letValue({ kind: 'Text', text: 'body\x80' }) }]) })]),
+  storage('Static', 'Byte', { array: letValue(integer(3)) }),
+] });
+for (const [text, error, marker, nested] of [
+  ['const int result=let x 1; in x;', 'Expression', '1', { expressionError: 'ExpectedAssign' }],
+  ['const string text="old"; int f(){return let x=; in x;}', 'Statement', '; in x',
+    { statementError: 'Expression', expressionError: 'ExpectedExpression' }],
+]) {
+  const input = 'module m; ' + text;
+  bad(input, error, input.indexOf(marker, 10), 1, nested);
+}
+let nestedLets = integer(0);
+for (let index = 0; index < 44; index++) nestedLets = { kind: 'Let', bindings: [], body: nestedLets };
+rendered('maximum namespace, body and let depth', { functions: [namespace('n', [fn({ body: block([{ kind: 'Return', value: nestedLets }]) })])] });
+const letDepthOverflow = rendered('overflow namespace, body and let depth', { functions: [namespace('n', [fn({
+  body: block([{ kind: 'Return', value: { kind: 'Let', bindings: [], body: nestedLets } }]),
+})])] });
+fixtures.pop(); let letLeaf = letDepthOverflow.tree.items.items.body.body.expression;
+while (letLeaf.kind === 'Let') letLeaf = letLeaf.right;
+bad(letDepthOverflow.input, 'Statement', letLeaf.start, 1, { statementError: 'TooDeep', expressionError: 'TooDeep' });
 for (const [text, error, marker, nested] of [
   ['const int =1;', 'ExpectedGlobalName', '='], ['static int =1;', 'ExpectedGlobalName', '='],
   ['const int x;', 'ExpectedGlobalInitializer', ';'], ['static int x;', 'ExpectedGlobalInitializer', ';'],
@@ -710,6 +745,7 @@ for (const [input, status, error] of [
   ['module m; pub const int answer=unknown(42); namespace n{pub static byte bytes[size]; static string text="a\\0\\xff";} int main(){return answer;}', 0, ''],
   ['module m; const void value=1; static ns::T items[true]; static int huge[2147483648];', 0, ''],
   ['module m; int main(){for(;;);}', 0, ''],
+  ['module m; const int result=let x=42; in x; int f(){return let in unknown;}', 0, ''],
   [readFileSync(resolve(root, 'examples/answer.l')), 0, ''],
   [readFileSync(resolve(root, 'examples/io_demo.l')), 0, ''],
   [readFileSync(driver), 0, ''],

@@ -22,22 +22,22 @@ GitHub review order and merge instructions: [review guide](docs/REVIEWING.md).
 
 The compiler, L-written frontend, examples and tests currently use **legacy
 bootstrap syntax**, the C-like grammar documented below. These examples remain
-runnable; the replacement grammar is not implemented yet.
+runnable; the complete replacement grammar is not implemented yet.
 
 The approved direction is a **typed, Nix-inspired replacement**: declarative
 bindings, `let/in`, records and expression-oriented functions, with explicit
 modules. This is a breaking source migration, not a permanent second grammar.
-Concrete spellings and grammar are not finalized. As the first implementation
-step, the Stage 1 lexer recognizes `let` and `in` as distinct keywords; its parsers
-do not yet accept binding expressions. Stage 0 still treats those spellings as
-identifiers. No replacement source grammar or additional record types are supported.
+The complete replacement grammar is not finalized. Stage 1 syntax-checks a
+provisional `let name = value; … in body` expression slice, including nested
+bindings; it does not resolve, type-check or evaluate them. Stage 0 still uses the
+legacy grammar and treats `let`/`in` as identifiers. No complete replacement source
+grammar or additional record types are supported.
 
 Static typing, eager left-to-right evaluation and the
 [module-system semantics](spec/module-system-v0.1.1.md) stay intact. Nix-style lazy
 evaluation, dynamic typing and implicit module discovery are not part of the
-change. IR/bytecode remains **1.9**; this documentation changes no compiler or
-artifact format. Syntax replacement takes precedence over expanding the legacy
-Stage 1 grammar with enum/struct declarations.
+change. IR/bytecode remains **1.9**. Syntax replacement takes precedence over
+expanding the legacy Stage 1 grammar with enum/struct declarations.
 
 ## Build and run the current bootstrap
 
@@ -88,6 +88,7 @@ These drivers do not check types, resolve names or evaluate the input.
 make stage1
 ./build/l run build/stage1-lexer.lbc < examples/answer.l
 printf 'a = f(1, 2) + -3' | ./build/l run build/stage1-expression.lbc
+printf 'let answer = 42; in answer' | ./build/l run build/stage1-expression.lbc
 printf '{ int sum=0; for(int i=0;i<3;i++) sum=sum+i; return sum; }' | ./build/l run build/stage1-statement.lbc
 printf 'module app.main; import std.io; import app.types::{Pair as P,};' | ./build/l run build/stage1-header.lbc
 ./build/l run build/stage1-function.lbc < examples/answer.l
@@ -127,9 +128,9 @@ their bodies; reopening and type aliases are recorded syntactically, not resolve
 Global initializers and static-array lengths are expression nodes, never evaluated;
 the parser does not allocate or initialize the input's storage.
 **100% coverage gate still measures Stage 0 C code**, not L-source coverage. These
-frontend slices do not change the implemented source grammar or IR/bytecode
-format; artifacts remain at **1.9**. The Stage 1 scanner additionally reserves
-`let`/`in` in preparation for the replacement grammar.
+frontend slices do not change Stage 0's accepted source grammar or IR/bytecode
+format; artifacts remain at **1.9**. Stage 1 input additionally supports the
+provisional [let/in expression slice](bootstrap/stage1/README.md#letin-expressions).
 
 ## Supported subset
 

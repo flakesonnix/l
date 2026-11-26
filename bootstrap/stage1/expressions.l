@@ -22,6 +22,8 @@ namespace kind {
     pub const int Index = 11;
     pub const int Postfix = 12;
     pub const int Convert = 13;
+    pub const int Let = 14;
+    pub const int Binding = 15;
 }
 
 namespace op {
@@ -48,7 +50,8 @@ namespace op {
 }
 
 pub enum Error { None, Lexical, ExpectedExpression, ExpectedName, ExpectedOpen,
-                 ExpectedClose, TrailingInput, TooDeep, TooManyNodes };
+                 ExpectedClose, TrailingInput, TooDeep, TooManyNodes,
+                 ExpectedAssign, ExpectedSemicolon, ExpectedIn };
 pub struct Diagnostic {
     Error kind;
     lexer::Error lexical;
@@ -249,6 +252,34 @@ int conversion(lexer::Token at) {
     return make_node(kind::Convert, operation(at.kind), at, value, -1);
 }
 
+// Provisional replacement slice: ordered bindings and a full expression body.
+int let_expression(lexer::Token at) {
+    int result = make_node(kind::Let, op::None, at, -1, -1);
+    int last = -1;
+    while (failure == Error::None && current_kind != lexer::Kind::In) {
+        lexer::Token name = look();
+        if (name.kind != lexer::Kind::Name) {
+            if (name.kind == lexer::Kind::End) reject(Error::ExpectedIn, name);
+            else reject(Error::ExpectedName, name);
+            break;
+        }
+        advance();
+        expect(lexer::Kind::Assign, Error::ExpectedAssign);
+        int value = expression(1);
+        expect(lexer::Kind::Semicolon, Error::ExpectedSemicolon);
+        int binding = make_node(kind::Binding, op::None, name, value, -1);
+        if (binding == -1) break;
+        if (last == -1) lefts[result] = binding;
+        else nexts[last] = binding;
+        last = binding;
+    }
+    expect(lexer::Kind::In, Error::ExpectedIn);
+    int body = expression(1);
+    if (failure != Error::None) return -1;
+    rights[result] = body;
+    return result;
+}
+
 int primary() {
     if (failure != Error::None) return -1;
     lexer::Token at = look();
@@ -276,6 +307,9 @@ int primary() {
     } else if (at.kind == lexer::Kind::Int || at.kind == lexer::Kind::Byte) {
         advance();
         result = conversion(at);
+    } else if (at.kind == lexer::Kind::Let) {
+        advance();
+        result = let_expression(at);
     } else if (take(lexer::Kind::LeftParen)) {
         result = expression(1);
         expect(lexer::Kind::RightParen, Error::ExpectedClose);
@@ -419,6 +453,9 @@ pub string error_message(Error error) {
         case Error::TrailingInput: return "unexpected token after expression";
         case Error::TooDeep: return "expression nesting exceeds 48";
         case Error::TooManyNodes: return "expression exceeds 2048 AST nodes";
+        case Error::ExpectedAssign: return "expected '=' after binding name";
+        case Error::ExpectedSemicolon: return "expected ';' after binding";
+        case Error::ExpectedIn: return "expected 'in' after bindings";
         default: return "unknown expression error";
     }
 }

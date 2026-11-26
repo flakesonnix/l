@@ -44,6 +44,16 @@ function rendered(name, tree) {
       { value: -Number(BigInt(tree.number)) });
     if (tree.kind === 'Bool') return expression('Bool', put(String(tree.bool)), String(tree.bool).length, { value: Number(tree.bool) });
     if (tree.kind === 'Text') { const raw = quote(tree.text); return expression('Text', put(raw), raw.length, { text: tree.text }); }
+    if (tree.kind === 'Let') {
+      const result = expression('Let', put('let'), 3); let last = null;
+      for (const binding of tree.bindings) {
+        put(' '); const current = expression('Binding', put(binding.name), binding.name.length);
+        put('='); current.left = expr(binding.value); put(';');
+        if (last) last.next = current; else result.left = current;
+        last = current;
+      }
+      put(' in '); result.right = expr(tree.body); return result;
+    }
     if (tree.kind === 'Name') {
       let first = null, last = null;
       for (const part of tree.name.split('::')) {
@@ -156,6 +166,7 @@ const bool = value => ({ kind: 'Bool', bool: value });
 const empty = () => ({ kind: 'Empty' });
 const block = children => ({ kind: 'Block', children });
 const declaration = (type, options = {}) => ({ kind: 'Declaration', type, name: 'local', value: integer(1), ...options });
+const letValue = value => ({ kind: 'Let', bindings: [{ name: 'x', value }], body: named('x') });
 // Check resumed name prefixes with every precedence pair, independently reduced.
 const binaryLevels = { '=': 1, '||': 2, '&&': 3, '==': 4, '!=': 4, '<': 5, '>': 5, '<=': 5, '>=': 5,
   '+': 6, '-': 6, '*': 7, '/': 7, '%': 7 };
@@ -187,6 +198,19 @@ rendered('return', { kind: 'Return' });
 rendered('syntax-only context', block([{ kind: 'Break' }, { kind: 'Continue' }, { kind: 'Return', value: integer('2147483648') }]));
 rendered('strings survive multiple expressions', block(['first\0', '\xff\x80', 'last'].map(text =>
   ({ kind: 'Expression', value: { kind: 'Text', text } }))));
+rendered('let expression statements, initializers and returns', block([
+  { kind: 'Expression', value: letValue(integer(42)) },
+  declaration('Auto', { value: letValue({ kind: 'Text', text: 'retained\0\xff' }) }),
+  { kind: 'Return', value: letValue(named('unknown')) },
+]));
+rendered('let expressions in for headers', { kind: 'For', init: letValue(integer(0)),
+  condition: letValue(bool(true)), step: letValue(named('unknown')), body: empty() });
+rendered('let array lengths and switch labels', block([
+  declaration('Byte', { array: letValue(integer(3)) }),
+  { kind: 'Switch', selector: letValue(integer(1)), labels: [
+    { kind: 'Case', value: letValue(integer(1)), children: [{ kind: 'Break' }] },
+  ] },
+]));
 for (const type of ['Int', 'Bool', 'Byte', 'String', 'Void', 'Auto', 'Named']) {
   for (const immutable of [false, true]) for (const array of [null, integer(3)]) {
     rendered(`declaration ${type} ${immutable} ${!!array}`,
@@ -335,6 +359,16 @@ good('qualified type with trivia', spacedType, statement('Declaration', 0, 2, {
 }));
 bad('return @;', 'Expression', 7, 1, 'Lexical', 'UnsupportedCharacter');
 bad('{"old";"\\q";}', 'Expression', 7, 3, 'Lexical', 'UnsupportedEscape');
+for (const [input, marker, error, length] of [
+  ['return let x 1; in x;', '1', 'ExpectedAssign', 1],
+  ['let x=1 in x;', 'in', 'ExpectedSemicolon', 2],
+  ['{"retained";return let x=; in x;}', '; in', 'ExpectedExpression', 1],
+]) bad(input, 'Expression', input.indexOf(marker), length, error);
+let returnLet = expression('Integer', 7 + 46 * 7, 1);
+for (let index = 45; index >= 0; --index) returnLet = expression('Let', 7 + index * 7, 3, { right: returnLet });
+good('maximum shared statement and let depth', 'return ' + 'let in '.repeat(46) + '0;',
+  statement('Return', 0, 6, { expression: returnLet }));
+bad('return ' + 'let in '.repeat(47) + '0;', 'TooDeep', 7 + 47 * 7, 1, 'TooDeep');
 let deep = statement('Empty', 47, 1);
 for (let index = 46; index >= 0; --index) deep = statement('Block', index, 1, { body: deep });
 good('maximum statement depth', '{'.repeat(47) + ';' + '}'.repeat(47), deep);
@@ -549,6 +583,8 @@ for (const [input, status, error] of [
   ['{ ns::Pair p = ns::Pair{1,2}; const byte bytes[3]; for(int i=0;i<3;i++) p.x=i; }', 0, ''],
   ['{ int(1); byte(2); ns::call(); ns::Type value=seed; }', 0, ''],
   ['break;', 0, ''], ['if(1)return unknown;', 0, ''],
+  ['{ auto result=let x=42; in x; return let in result; }', 0, ''],
+  ['let x=1 in x;', 65, "statement:1:9: error: expected ';' after binding\n"],
   ['', 65, 'statement:1:1: error: expected expression\n'],
   ['{', 65, 'statement:1:2: error: expected closing delimiter\n'],
   ['if true;', 65, 'statement:1:4: error: expected opening delimiter\n'],

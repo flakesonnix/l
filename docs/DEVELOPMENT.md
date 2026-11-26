@@ -7,12 +7,13 @@ implementation of L 0.1. The module rules follow
 
 The current compiler, Stage 1 sources, examples and test fixtures use **legacy
 bootstrap syntax**. A breaking, typed Nix-inspired replacement is approved but its
-exact grammar is not finalized or implemented. See
+complete grammar is not finalized or implemented. See
 [source syntax status](../README.md#source-syntax-status). Static typing, eager
 left-to-right evaluation, explicit module semantics and IR/bytecode **1.9** remain
-unchanged. The Stage 1 lexer now recognizes reserved `let`/`in` tokens, but its
-parsers do not yet accept binding expressions; Stage 0 still treats them as
-identifiers. The commands below exercise the implemented grammar, not the replacement.
+unchanged. Stage 1 additionally syntax-checks provisional `let name = value; … in
+body` expressions without resolving, typing or evaluating them. Stage 0 still
+treats `let`/`in` as identifiers and cannot compile binding expressions. The commands
+below exercise the implemented grammar, not a complete replacement.
 
 ## Checkout and prerequisites
 
@@ -177,8 +178,9 @@ bytes, including NUL and values above 127; they do not perform text conversion.
 | Static arrays | 1.9 | Recompile older artifacts; globals gain length metadata. |
 | Models, observers, Nix and CI | 1.9 | No additional syntax or artifact-format change. |
 | Syntax-only Stage 1 frontend | 1.9 | Provisional in-memory ASTs; no serialized AST format. |
-| Stage 1 `let`/`in` keyword tokens | 1.9 unchanged | Reserved only in Stage 1 input; no binding-expression grammar yet. |
-| Approved source-syntax replacement | 1.9 unchanged | Not implemented; no replacement grammar accepted yet. |
+| Stage 1 `let`/`in` keyword tokens | 1.9 unchanged | Token-only slice; reserved only in Stage 1 input. |
+| Stage 1 `let`/`in` expressions | 1.9 unchanged | Provisional syntax-only ASTs; Stage 0 source grammar is unchanged. |
+| Complete source-syntax replacement | 1.9 unchanged | Not implemented; Stage 0 still accepts only legacy syntax. |
 
 The loader accepts only the current exact version, including for programs that do
 not use the new feature. The C observer API and its callback contract are described

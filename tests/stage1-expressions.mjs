@@ -76,6 +76,16 @@ function rendered(name, tree) {
     if (tree.kind === 'Integer') return mark('Integer', tree.number, { value: -Number(BigInt(tree.number)) });
     if (tree.kind === 'Bool') return mark('Bool', String(tree.bool), { value: Number(tree.bool) });
     if (tree.kind === 'Text') return mark('Text', quote(tree.text), { text: tree.text });
+    if (tree.kind === 'Let') {
+      put('('); const result = mark('Let', 'let'); let last = null;
+      for (const binding of tree.bindings) {
+        put(' '); const current = mark('Binding', binding.name);
+        put(' = '); current.left = render(binding.value); put(';');
+        if (last) last.next = current; else result.left = current;
+        last = current;
+      }
+      put(' in '); result.right = render(tree.body); put(')'); return result;
+    }
     if (tree.kind === 'Unary') {
       put('('); const result = mark('Unary', tree.operator, { op: operators[tree.operator] });
       put(' '); result.left = render(tree.left); put(')'); return result;
@@ -112,6 +122,8 @@ function rendered(name, tree) {
 }
 const integer = number => ({ kind: 'Integer', number: String(number) });
 const named = name => ({ kind: 'Name', name });
+const binding = (name, value) => ({ name, value });
+const letIn = (bindings, body) => ({ kind: 'Let', bindings, body });
 for (const number of ['0', '0000', '42', '2147483647', '2147483648']) rendered(`integer ${number}`, integer(number));
 for (const bool of [false, true]) rendered(`bool ${bool}`, { kind: 'Bool', bool });
 rendered('qualified name', named('app::ns::item'));
@@ -126,6 +138,20 @@ rendered('retained strings and argument links', { kind: 'Call', left: named('f')
   ['', 'a\0b', '\xff\x80', 'last'].map(text => ({ kind: 'Text', text })) });
 rendered('boundary unary minus', { kind: 'Unary', operator: '-', left: integer('2147483648') });
 rendered('conversion', { kind: 'Convert', operator: 'int', left: { kind: 'Convert', operator: 'byte', left: integer(42) } });
+rendered('empty let', letIn([], integer(42)));
+rendered('ordered bindings and retained strings', letIn([
+  binding('first', { kind: 'Text', text: 'a\0\xff' }), binding('second', { kind: 'Text', text: 'b\x80' }),
+], { kind: 'Call', left: named('f'), arguments: [named('first'), named('second')] }));
+rendered('nested binding values and bodies', letIn([
+  binding('outer', letIn([binding('inner', integer(1))], named('inner'))),
+], letIn([binding('next', named('outer'))], named('next'))));
+rendered('duplicate and unresolved bindings remain syntax only', letIn([
+  binding('x', named('later')), binding('x', named('x')), binding('later', integer(1)),
+], { kind: 'Binary', operator: '+', left: named('missing'), right: { kind: 'Bool', bool: true } }));
+rendered('let roots retain separate argument and binding links', { kind: 'Call', left: named('f'), arguments: [
+  letIn([binding('a', integer(1)), binding('b', integer(2))], named('a')),
+  letIn([binding('c', integer(3))], named('c')), integer(4),
+] });
 const chain = 'f(1,g(2))[3].field++';
 const call = node('Call', 1, 1, { left: node('Name', 0, 1), right: node('Integer', 2, 1, { value: -1 }) });
 call.right.next = node('Call', 5, 1, { left: node('Name', 4, 1), right: node('Integer', 6, 1, { value: -2 }) });
@@ -133,6 +159,24 @@ good('unparenthesized postfix chain', chain, node('Postfix', 18, 2, { op: 'Incre
   node('Field', 13, 5, { left: node('Index', 9, 1, { left: call, right: node('Integer', 10, 1, { value: -3 }) }) }) }));
 good('unparenthesized unary/postfix binding', '-x++', node('Unary', 0, 1, { op: 'Minus', left:
   node('Postfix', 2, 2, { op: 'Increment', left: node('Name', 1, 1) }) }));
+good('let body keeps full precedence', 'let x=1; in x+2*3', node('Let', 0, 3, {
+  left: node('Binding', 4, 1, { left: node('Integer', 6, 1, { value: -1 }) }),
+  right: node('Binary', 13, 1, { op: 'Plus', left: node('Name', 12, 1),
+    right: node('Binary', 15, 1, { op: 'Star', left: node('Integer', 14, 1, { value: -2 }), right: node('Integer', 16, 1, { value: -3 }) }) }),
+}));
+good('let as an unparenthesized operand', '1+let in 2+3', node('Binary', 1, 1, { op: 'Plus', left: node('Integer', 0, 1, { value: -1 }),
+  right: node('Let', 2, 3, { right: node('Binary', 10, 1, { op: 'Plus', left: node('Integer', 9, 1, { value: -2 }),
+    right: node('Integer', 11, 1, { value: -3 }) }) }) }));
+good('unary operand retains the full let body', '-let in 1+2', node('Unary', 0, 1, { op: 'Minus',
+  left: node('Let', 1, 3, { right: node('Binary', 9, 1, { op: 'Plus', left: node('Integer', 8, 1, { value: -1 }),
+    right: node('Integer', 10, 1, { value: -2 }) }) }) }));
+good('let body retains right-associative assignment', 'let in a=b=1', node('Let', 0, 3, {
+  right: node('Assign', 8, 1, { op: 'Assign', left: node('Name', 7, 1),
+    right: node('Assign', 10, 1, { op: 'Assign', left: node('Name', 9, 1), right: node('Integer', 11, 1, { value: -1 }) }) }),
+}));
+good('let comments and byte locations', '\nlet/*x*/a\t=1;\r\nin//body\n a', node('Let', 1, 3, {
+  left: node('Binding', 9, 1, { left: node('Integer', 12, 1, { value: -1 }) }), right: node('Name', 26, 1),
+}));
 let state = 0xc172e49b;
 function random(limit) { state = (Math.imul(state, 1664525) + 1013904223) >>> 0; return state % limit; }
 function tree(depth) {
@@ -153,6 +197,15 @@ function tree(depth) {
   }
 }
 for (let index = 0; index < 96; ++index) rendered(`tree ${index}`, tree(3));
+for (let index = 0; index < 48; ++index) {
+  const value = letIn(Array.from({ length: random(4) }, (_, part) => binding(`v${part}`, tree(2))), tree(2));
+  const contexts = [value, { kind: 'Unary', operator: '!', left: value },
+    { kind: 'Binary', operator: '+', left: tree(1), right: value },
+    { kind: 'Call', left: named('f'), arguments: [value, tree(1)] },
+    { kind: 'Field', left: value, field: 'member' }, { kind: 'Index', left: value, right: integer(0) },
+    { kind: 'Convert', operator: 'int', left: value }, letIn([binding('nested', value)], tree(1))];
+  rendered(`generated let context ${index}`, contexts[index % contexts.length]);
+}
 for (const [input, error, marker] of [
   ['', 'ExpectedExpression', ''], [')', 'ExpectedExpression', ')'], ['+', 'ExpectedExpression', ''],
   ['a b', 'TrailingInput', 'b'], ['a;', 'TrailingInput', ';'], ['a::', 'ExpectedName', ''],
@@ -162,11 +215,20 @@ for (const [input, error, marker] of [
   ['(1]', 'ExpectedClose', ']'], ['int 1', 'ExpectedOpen', '1'], ['int()', 'ExpectedExpression', ')'],
   ['int(1,2)', 'ExpectedClose', ',2'], ['bool(1)', 'ExpectedExpression', 'bool'],
   ['1+', 'ExpectedExpression', ''], ['a:::b', 'ExpectedName', ':b'], [' \n a + )', 'ExpectedExpression', ')'],
-  ['let', 'ExpectedExpression', 'let'], ['in', 'ExpectedExpression', 'in'],
+  ['let', 'ExpectedIn', ''], ['in', 'ExpectedExpression', 'in'],
   ['a::let', 'ExpectedName', 'let'], ['a.in', 'ExpectedName', 'in'],
+  ['let x', 'ExpectedAssign', ''], ['let x 1; in x', 'ExpectedAssign', '1'],
+  ['let x:int=1; in x', 'ExpectedAssign', ':'], ['let a::b=1; in a', 'ExpectedAssign', '::'],
+  ['let a.b=1; in a', 'ExpectedAssign', '.'], ['let int=1; in 0', 'ExpectedName', 'int'],
+  ['let let=1; in 0', 'ExpectedName', 'let='], ['let ; in 1', 'ExpectedName', ';'],
+  ['let x=; in x', 'ExpectedExpression', ';'], ['let x=1 in x', 'ExpectedSemicolon', 'in'],
+  ['let x=1; y=2;', 'ExpectedIn', ''], ['let in', 'ExpectedExpression', ''],
+  ['let x=1; in )', 'ExpectedExpression', ')'], ['let x=1;; in x', 'ExpectedName', '; in'],
+  ['let x=1, y=2; in x', 'ExpectedSemicolon', ','], ['let {x=1;} in x', 'ExpectedName', '{'],
+  ['let in 1;', 'TrailingInput', ';'], ['let x=let in 1 in x', 'ExpectedSemicolon', 'in x'],
 ]) {
   const start = marker ? input.indexOf(marker) : input.length;
-  const length = marker && /^[a-z0-9]/.test(marker) ? (/^[a-z0-9]+/.exec(marker)[0].length) : undefined;
+  const length = marker === '::' ? 2 : marker && /^[a-z0-9]/.test(marker) ? (/^[a-z0-9]+/.exec(marker)[0].length) : undefined;
   bad(input, error, start, length);
 }
 bad('@', 'Lexical', 0, 1, 'UnsupportedCharacter');
@@ -174,6 +236,10 @@ bad('\0', 'Lexical', 0, 1, 'Nul');
 bad('2147483649', 'Lexical', 0, 10, 'IntegerRange');
 bad('12x', 'Lexical', 0, 2, 'IntegerSuffix');
 bad('f("ok","\\q")', 'Lexical', 7, 3, 'UnsupportedEscape');
+bad('let @', 'Lexical', 4, 1, 'UnsupportedCharacter');
+bad('let x=@', 'Lexical', 6, 1, 'UnsupportedCharacter');
+bad('let x="ok"; in "\\q"', 'Lexical', 15, 3, 'UnsupportedEscape');
+bad('let x="retained"; in +', 'ExpectedExpression');
 good('maximum parenthesis depth', '('.repeat(47) + '1' + ')'.repeat(47), node('Integer', 47, 1, { value: -1 }));
 bad('('.repeat(48) + '1' + ')'.repeat(48), 'TooDeep', 48);
 let deep = node('Bool', 47, 4, { value: 1 });
@@ -190,6 +256,19 @@ for (let index = 46; index >= 0; --index) assignment = node('Assign', index * 2 
   { op: 'Assign', left: node('Name', index * 2, 1), right: assignment });
 good('maximum assignment depth', 'a='.repeat(47) + 'z', assignment);
 bad('a='.repeat(48) + 'z', 'TooDeep', 96);
+let letDepth = node('Integer', 47 * 7, 1, { value: -1 });
+for (let index = 46; index >= 0; --index) letDepth = node('Let', index * 7, 3, { right: letDepth });
+good('maximum let body depth', 'let in '.repeat(47) + '1', letDepth);
+bad('let in '.repeat(48) + '1', 'TooDeep', 48 * 7);
+let initializerInput = 'let x='.repeat(47) + '0';
+let initializerTree = node('Integer', initializerInput.length - 1, 1);
+for (let index = 46; index >= 0; --index) {
+  initializerInput += '; in ';
+  const body = node('Integer', initializerInput.length, 1); initializerInput += '0';
+  initializerTree = node('Let', index * 6, 3, { left: node('Binding', index * 6 + 4, 1, { left: initializerTree }), right: body });
+}
+good('maximum let initializer depth', initializerInput, initializerTree);
+bad('let x='.repeat(48) + '0' + '; in 0'.repeat(48), 'TooDeep', 48 * 6);
 let large = node('Name', 0, 1);
 for (let index = 0; index < 2047; ++index) large = node('Postfix', 1 + index * 2, 2, { op: 'Increment', left: large });
 good('maximum arena', 'x' + '++'.repeat(2047), large);
@@ -205,6 +284,16 @@ for (let index = 0; index < 2046; ++index) {
 }
 good('maximum argument arena', `f(${Array(2046).fill('0').join(',')})`, manyArguments);
 bad(`f(${Array(2047).fill('0').join(',')})`, 'TooManyNodes', 1);
+const fullLet = node('Let', 0, 3, { right: node('Integer', 4 + 1023 * 4 + 3, 1) });
+let lastBinding = null;
+for (let index = 0; index < 1023; ++index) {
+  const current = node('Binding', 4 + index * 4, 1, { left: node('Integer', 6 + index * 4, 1) });
+  if (lastBinding) lastBinding.next = current; else fullLet.left = current;
+  lastBinding = current;
+}
+good('full let arena', 'let ' + 'x=0;'.repeat(1023) + 'in 0', fullLet);
+bad('let ' + 'x=0;'.repeat(1024) + 'in 0', 'TooManyNodes', 4 + 1023 * 4);
+bad('let ' + 'x=0;'.repeat(1023) + 'in 0+1', 'TooManyNodes', 4 + 1023 * 4 + 5);
 
 function flatten(tree) {
   const nodes = [], pending = [tree], ids = new Map();
@@ -318,7 +407,11 @@ for (const [input, status, error] of [
   ['a = f(1, P{2,}).field[0] + -2147483648', 0, ''],
   ['1 + true', 0, ''], ['unknown(42)', 0, ''], ['2147483648', 0, ''],
   ['inlet + let0', 0, ''],
-  ['let', 65, 'expression:1:1: error: expected expression\n'],
+  ['let x=42; in x', 0, ''], ['let in unknown(42)', 0, ''],
+  ['f(let a=1; in a, let b=2; in b)', 0, ''],
+  ['let', 65, "expression:1:4: error: expected 'in' after bindings\n"],
+  ['let x 1; in x', 65, "expression:1:7: error: expected '=' after binding name\n"],
+  ['let x=1 in x', 65, "expression:1:9: error: expected ';' after binding\n"],
   ['in', 65, 'expression:1:1: error: expected expression\n'],
   ['', 65, 'expression:1:1: error: expected expression\n'],
   ['a.', 65, 'expression:1:3: error: expected identifier\n'],
