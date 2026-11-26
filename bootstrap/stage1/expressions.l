@@ -26,6 +26,8 @@ namespace kind {
     pub const int Binding = 15;
     pub const int Type = 16;
     pub const int Record = 17;
+    pub const int If = 18;
+    pub const int Branches = 19;
 }
 
 namespace type_kind {
@@ -64,7 +66,8 @@ namespace op {
 
 pub enum Error { None, Lexical, ExpectedExpression, ExpectedName, ExpectedOpen,
                  ExpectedClose, TrailingInput, TooDeep, TooManyNodes,
-                 ExpectedAssign, ExpectedSemicolon, ExpectedIn, ExpectedType };
+                 ExpectedAssign, ExpectedSemicolon, ExpectedIn, ExpectedType,
+                 ExpectedThen, ExpectedElse };
 pub struct Diagnostic {
     Error kind;
     lexer::Error lexical;
@@ -333,6 +336,21 @@ int record_expression(lexer::Token at) {
     return result;
 }
 
+int if_expression(lexer::Token at) {
+    int result = make_node(kind::If, op::None, at, -1, -1);
+    int condition = expression(1);
+    lexer::Token separator = look();
+    expect(lexer::Kind::Then, Error::ExpectedThen);
+    int yes = expression(1);
+    expect(lexer::Kind::Else, Error::ExpectedElse);
+    int no = expression(1);
+    int branches = make_node(kind::Branches, op::None, separator, yes, no);
+    if (failure != Error::None) return -1;
+    lefts[result] = condition;
+    rights[result] = branches;
+    return result;
+}
+
 int primary() {
     if (failure != Error::None) return -1;
     lexer::Token at = look();
@@ -366,6 +384,9 @@ int primary() {
     } else if (at.kind == lexer::Kind::LeftBrace) {
         advance();
         result = record_expression(at);
+    } else if (at.kind == lexer::Kind::If) {
+        advance();
+        result = if_expression(at);
     } else if (take(lexer::Kind::LeftParen)) {
         result = expression(1);
         expect(lexer::Kind::RightParen, Error::ExpectedClose);
@@ -513,6 +534,8 @@ pub string error_message(Error error) {
         case Error::ExpectedSemicolon: return "expected ';' after binding";
         case Error::ExpectedIn: return "expected 'in' after bindings";
         case Error::ExpectedType: return "expected binding type";
+        case Error::ExpectedThen: return "expected 'then' after condition";
+        case Error::ExpectedElse: return "expected 'else' after conditional branch";
         default: return "unknown expression error";
     }
 }

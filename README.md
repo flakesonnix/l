@@ -27,12 +27,12 @@ runnable; the complete replacement grammar is not implemented yet.
 The approved direction is a **typed, Nix-inspired replacement**: declarative
 bindings, `let/in`, records and expression-oriented functions, with explicit
 modules. This is a breaking source migration, not a permanent second grammar.
-The complete replacement grammar is not finalized. Stage 1 syntax-checks a
-provisional `let name = value; … in body` and `{ name = value; }` record expression
-slices, including nested values and optional `name: Type` annotations. It does not
-resolve, type-check or evaluate them. Stage 0 still uses the legacy grammar and
-treats `let`/`in` as identifiers. No complete replacement source grammar or runtime
-record types are supported.
+The complete replacement grammar is not finalized. Stage 1 syntax-checks
+provisional `let … in`, `{ name = value; }` record and `if … then … else …`
+conditional expression slices, including nested values and optional `name: Type`
+annotations. It does not resolve, type-check or evaluate them. Stage 0 still uses
+the legacy grammar and treats `let`/`in`/`then` as identifiers. No complete
+replacement source grammar or runtime record types are supported.
 
 Static typing, eager left-to-right evaluation and the
 [module-system semantics](spec/module-system-v0.1.1.md) stay intact. Nix-style lazy
@@ -91,6 +91,7 @@ make stage1
 printf 'a = f(1, 2) + -3' | ./build/l run build/stage1-expression.lbc
 printf 'let answer: int = 42; in answer' | ./build/l run build/stage1-expression.lbc
 printf '{ answer: int = 42; }.answer' | ./build/l run build/stage1-expression.lbc
+printf 'if true then 42 else 0' | ./build/l run build/stage1-expression.lbc
 printf '{ int sum=0; for(int i=0;i<3;i++) sum=sum+i; return sum; }' | ./build/l run build/stage1-statement.lbc
 printf 'module app.main; import std.io; import app.types::{Pair as P,};' | ./build/l run build/stage1-header.lbc
 ./build/l run build/stage1-function.lbc < examples/answer.l
@@ -132,8 +133,9 @@ the parser does not allocate or initialize the input's storage.
 **100% coverage gate still measures Stage 0 C code**, not L-source coverage. These
 frontend slices do not change Stage 0's accepted source grammar or IR/bytecode
 format; artifacts remain at **1.9**. Stage 1 input additionally supports the
-provisional [let/in](bootstrap/stage1/README.md#letin-expressions) and
-[record](bootstrap/stage1/README.md#record-expressions) expression slices.
+provisional [let/in](bootstrap/stage1/README.md#letin-expressions),
+[record](bootstrap/stage1/README.md#record-expressions) and
+[conditional](bootstrap/stage1/README.md#conditional-expressions) expression slices.
 
 ## Supported subset
 

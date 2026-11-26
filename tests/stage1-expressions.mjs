@@ -77,6 +77,11 @@ function rendered(name, tree) {
     if (tree.kind === 'Integer') return mark('Integer', tree.number, { value: -Number(BigInt(tree.number)) });
     if (tree.kind === 'Bool') return mark('Bool', String(tree.bool), { value: Number(tree.bool) });
     if (tree.kind === 'Text') return mark('Text', quote(tree.text), { text: tree.text });
+    if (tree.kind === 'If') {
+      put('('); const result = mark('If', 'if'); put(' '); result.left = render(tree.condition);
+      put(' '); const branches = mark('Branches', 'then'); put(' '); branches.left = render(tree.yes);
+      put(' else '); branches.right = render(tree.no); result.right = branches; put(')'); return result;
+    }
     if (tree.kind === 'Let' || tree.kind === 'Record') {
       put('('); const result = mark(tree.kind, tree.kind === 'Record' ? '{' : 'let'); let last = null;
       for (const binding of tree.bindings) {
@@ -135,10 +140,11 @@ const named = name => ({ kind: 'Name', name });
 const binding = (name, value, options = {}) => ({ name, value, ...options });
 const letIn = (bindings, body) => ({ kind: 'Let', bindings, body });
 const record = bindings => ({ kind: 'Record', bindings });
+const conditional = (condition, yes, no) => ({ kind: 'If', condition, yes, no });
 for (const number of ['0', '0000', '42', '2147483647', '2147483648']) rendered(`integer ${number}`, integer(number));
 for (const bool of [false, true]) rendered(`bool ${bool}`, { kind: 'Bool', bool });
 rendered('qualified name', named('app::ns::item'));
-for (const name of ['let0', 'let_', '_let', 'Let', 'in0', 'in_', '_in', 'In', 'inlet', 'letin']) {
+for (const name of ['let0', 'let_', '_let', 'Let', 'in0', 'in_', '_in', 'In', 'inlet', 'letin', 'then0', 'then_', '_then', 'Then']) {
   rendered(`replacement keyword boundary ${name}`, named(name));
 }
 rendered('empty call', { kind: 'Call', left: named('f'), arguments: [] });
@@ -188,6 +194,16 @@ rendered('record roots retain separate argument and field links', { kind: 'Call'
 rendered('duplicate fields and unresolved references remain syntax only', record([
   binding('x', named('missing')), binding('x', named('x'), { type: 'Void' }),
 ]));
+rendered('conditional strings survive both branches', conditional(named('condition'),
+  { kind: 'Text', text: 'yes\0\xff' }, { kind: 'Text', text: 'no\x80' }));
+rendered('nested conditionals compose with lets and records', conditional(
+  conditional(named('a'), { kind: 'Bool', bool: true }, { kind: 'Bool', bool: false }),
+  letIn([binding('value', integer(1), { type: 'Int' })], named('value')),
+  record([binding('value', conditional(named('b'), integer(2), integer(3)))])));
+rendered('conditional roots retain independent argument links', { kind: 'Call', left: named('f'), arguments: [
+  conditional(named('a'), integer(1), integer(2)), conditional(named('b'), integer(3), integer(4)), integer(5),
+] });
+rendered('conditional acceptance is syntax only', conditional(integer(1), named('missing'), { kind: 'Bool', bool: true }));
 const chain = 'f(1,g(2))[3].field++';
 const call = node('Call', 1, 1, { left: node('Name', 0, 1), right: node('Integer', 2, 1, { value: -1 }) });
 call.right.next = node('Call', 5, 1, { left: node('Name', 4, 1), right: node('Integer', 6, 1, { value: -2 }) });
@@ -224,6 +240,22 @@ good('unparenthesized record access and precedence', '{x=1;}.x+2*3', node('Binar
 }));
 good('record comments and byte locations', '\n{/*field*/x\r\n=1;\n}', node('Record', 1, 1, {
   left: node('Binding', 11, 1, { left: node('Integer', 15, 1, { value: -1 }) }),
+}));
+good('nearest conditional else', 'if a then if b then x else y else z', node('If', 0, 2, {
+  left: node('Name', 3, 1), right: node('Branches', 5, 4, {
+    left: node('If', 10, 2, { left: node('Name', 13, 1), right: node('Branches', 15, 4, {
+      left: node('Name', 20, 1), right: node('Name', 27, 1),
+    }) }), right: node('Name', 34, 1),
+  }),
+}));
+good('conditional alternative keeps full precedence', '1+if a then 2 else 3+4*5', node('Binary', 1, 1, { op: 'Plus',
+  left: node('Integer', 0, 1, { value: -1 }), right: node('If', 2, 2, { left: node('Name', 5, 1), right: node('Branches', 7, 4, {
+    left: node('Integer', 12, 1, { value: -2 }), right: node('Binary', 20, 1, { op: 'Plus', left: node('Integer', 19, 1, { value: -3 }),
+      right: node('Binary', 22, 1, { op: 'Star', left: node('Integer', 21, 1, { value: -4 }), right: node('Integer', 23, 1, { value: -5 }) }) }),
+  }) }),
+}));
+good('conditional comments and byte locations', '\nif/*cond*/a\r\nthen//yes\n b else c', node('If', 1, 2, {
+  left: node('Name', 11, 1), right: node('Branches', 14, 4, { left: node('Name', 25, 1), right: node('Name', 32, 1) }),
 }));
 let state = 0xc172e49b;
 function random(limit) { state = (Math.imul(state, 1664525) + 1013904223) >>> 0; return state % limit; }
@@ -269,6 +301,14 @@ for (let index = 0; index < 48; ++index) {
     record([binding('nested', value)]), { kind: 'Index', left: value, right: integer(0) }];
   rendered(`generated record context ${index}`, contexts[index % contexts.length]);
 }
+for (let index = 0; index < 48; ++index) {
+  const value = conditional(tree(1), tree(2), tree(2));
+  const contexts = [value, conditional(value, integer(0), integer(1)),
+    { kind: 'Call', left: named('f'), arguments: [value, tree(1)] },
+    record([binding('value', value)]), letIn([binding('value', value)], named('value')),
+    { kind: 'Field', left: value, field: 'member' }];
+  rendered(`generated conditional context ${index}`, contexts[index % contexts.length]);
+}
 for (const [input, error, marker] of [
   ['', 'ExpectedExpression', ''], [')', 'ExpectedExpression', ')'], ['+', 'ExpectedExpression', ''],
   ['a b', 'TrailingInput', 'b'], ['a;', 'TrailingInput', ';'], ['a::', 'ExpectedName', ''],
@@ -293,6 +333,17 @@ for (const [input, error, marker] of [
   const start = marker ? input.indexOf(marker) : input.length;
   const length = marker === '::' ? 2 : marker && /^[a-z0-9]/.test(marker) ? (/^[a-z0-9]+/.exec(marker)[0].length) : undefined;
   bad(input, error, start, length);
+}
+for (const [input, error, marker] of [
+  ['if', 'ExpectedExpression', ''], ['if then 1 else 2', 'ExpectedExpression', 'then'],
+  ['if a', 'ExpectedThen', ''], ['if a else b', 'ExpectedThen', 'else'],
+  ['if a then', 'ExpectedExpression', ''], ['if a then else b', 'ExpectedExpression', 'else'],
+  ['if a then b', 'ExpectedElse', ''], ['if a then b else', 'ExpectedExpression', ''],
+  ['if a then b else c d', 'TrailingInput', 'd'], ['if(a)b else c', 'ExpectedThen', 'b'],
+  ['then', 'ExpectedExpression', 'then'], ['a.then', 'ExpectedName', 'then'],
+]) {
+  const start = marker ? input.indexOf(marker) : input.length;
+  bad(input, error, start, marker ? marker.length : 0);
 }
 for (const [input, error, marker] of [
   ['{', 'ExpectedClose', ''], ['{x=1;', 'ExpectedClose', ''], ['{x', 'ExpectedAssign', ''],
@@ -336,6 +387,12 @@ bad('let x:int=@', 'Lexical', 10, 1, 'UnsupportedCharacter');
 bad('{@}', 'Lexical', 1, 1, 'UnsupportedCharacter');
 bad('{x=@}', 'Lexical', 3, 1, 'UnsupportedCharacter');
 bad('{x="retained";y="\\q";}', 'Lexical', 16, 3, 'UnsupportedEscape');
+bad('if @ then 1 else 2', 'Lexical', 3, 1, 'UnsupportedCharacter');
+const badConditionalText = 'if a then "retained" else "\\q"';
+bad(badConditionalText, 'Lexical', badConditionalText.indexOf('"\\q"'), 3, 'UnsupportedEscape');
+bad('if a then "retained" else +', 'ExpectedExpression');
+const badUnselectedBranch = 'if true then 42 else @';
+bad(badUnselectedBranch, 'Lexical', badUnselectedBranch.indexOf('@'), 1, 'UnsupportedCharacter');
 good('maximum parenthesis depth', '('.repeat(47) + '1' + ')'.repeat(47), node('Integer', 47, 1, { value: -1 }));
 bad('('.repeat(48) + '1' + ')'.repeat(48), 'TooDeep', 48);
 let deep = node('Bool', 47, 4, { value: 1 });
@@ -388,6 +445,34 @@ for (let index = 46; index >= 0; --index) typedRecord = node('Record', index * 7
 });
 good('maximum annotated record depth', '{x:int='.repeat(47) + '0' + ';}'.repeat(47), typedRecord);
 bad('{x:int='.repeat(48) + '0' + ';}'.repeat(48), 'TooDeep', 48 * 7);
+let yesDepthInput = 'if a then '.repeat(47) + '0';
+let yesDepth = node('Integer', yesDepthInput.length - 1, 1);
+for (let index = 46; index >= 0; --index) {
+  yesDepthInput += ' else ';
+  const no = node('Integer', yesDepthInput.length, 1); yesDepthInput += '0';
+  yesDepth = node('If', index * 10, 2, { left: node('Name', index * 10 + 3, 1),
+    right: node('Branches', index * 10 + 5, 4, { left: yesDepth, right: no }) });
+}
+good('maximum consequent depth', yesDepthInput, yesDepth);
+bad('if a then '.repeat(48) + '0' + ' else 0'.repeat(48), 'TooDeep', 47 * 10 + 3);
+let noDepth = node('Integer', 47 * 17, 1);
+for (let index = 46; index >= 0; --index) noDepth = node('If', index * 17, 2, {
+  left: node('Name', index * 17 + 3, 1), right: node('Branches', index * 17 + 5, 4, {
+    left: node('Integer', index * 17 + 10, 1), right: noDepth,
+  }),
+});
+good('maximum alternative depth', 'if a then 0 else '.repeat(47) + '0', noDepth);
+bad('if a then 0 else '.repeat(48) + '0', 'TooDeep', 47 * 17 + 3);
+let conditionDepthInput = 'if '.repeat(47) + 'a';
+let conditionDepth = node('Name', 47 * 3, 1);
+for (let index = 46; index >= 0; --index) {
+  const separator = conditionDepthInput.length + 1; conditionDepthInput += ' then ';
+  const yes = node('Integer', conditionDepthInput.length, 1); conditionDepthInput += '0 else ';
+  const no = node('Integer', conditionDepthInput.length, 1); conditionDepthInput += '0';
+  conditionDepth = node('If', index * 3, 2, { left: conditionDepth, right: node('Branches', separator, 4, { left: yes, right: no }) });
+}
+good('maximum nested condition depth', conditionDepthInput, conditionDepth);
+bad('if '.repeat(48) + 'a' + ' then 0 else 0'.repeat(48), 'TooDeep', 48 * 3);
 let large = node('Name', 0, 1);
 for (let index = 0; index < 2047; ++index) large = node('Postfix', 1 + index * 2, 2, { op: 'Increment', left: large });
 good('maximum arena', 'x' + '++'.repeat(2047), large);
@@ -436,6 +521,18 @@ for (const [count, typed] of [[1023, false], [682, true]]) {
   rendered(`full record arena and postfix access ${typed}`, { kind: 'Field', left: record(fields), field: 'x' });
 }
 bad('{' + 'x=0;'.repeat(1024) + '}', 'TooManyNodes', 1 + 1023 * 4);
+let fullConditionalBody = node('Name', 17, 1);
+for (let index = 0; index < 2043; ++index) fullConditionalBody = node('Postfix', 18 + index * 2, 2, { op: 'Increment', left: fullConditionalBody });
+good('conditional branch-pair fills the arena', 'if a then b else x' + '++'.repeat(2043), node('If', 0, 2, {
+  left: node('Name', 3, 1), right: node('Branches', 5, 4, { left: node('Name', 10, 1), right: fullConditionalBody }),
+}));
+bad('if a then b else x' + '++'.repeat(2044), 'TooManyNodes', 5, 4);
+rendered('conditional fields fill the shared arena', { kind: 'Field', field: 'x', left: record(Array.from({ length: 341 }, () =>
+  binding('x', conditional(named('a'), integer(0), integer(0))))) });
+rendered('conditional field arena overflow', record(Array.from({ length: 342 }, () => binding('x', conditional(named('a'), integer(0), integer(0))))));
+const conditionalOverflow = fixtures.pop();
+let finalConditionalField = conditionalOverflow.tree.left; while (finalConditionalField.next) finalConditionalField = finalConditionalField.next;
+bad(conditionalOverflow.input, 'TooManyNodes', finalConditionalField.left.left.start, 1);
 
 function flatten(tree) {
   const nodes = [], pending = [tree], ids = new Map();
@@ -555,6 +652,10 @@ for (const [input, status, error] of [
   ['{}', 0, ''], ['{answer:int=42;}.answer', 0, ''],
   ['let value={answer=42;}; in value.answer', 0, ''],
   ['f({a=1;}, {b={};})', 0, ''], ['{x=let in 1;}', 0, ''],
+  ['if true then 42 else unknown(0)', 0, ''],
+  ['f(if a then b else c, if d then e else f)', 0, ''],
+  ['if a', 65, "expression:1:5: error: expected 'then' after condition\n"],
+  ['if a then b', 65, "expression:1:12: error: expected 'else' after conditional branch\n"],
   ['{x=1;', 65, 'expression:1:6: error: expected closing delimiter\n'],
   ['{x:=1;}', 65, 'expression:1:4: error: expected binding type\n'],
   ['let', 65, "expression:1:4: error: expected 'in' after bindings\n"],

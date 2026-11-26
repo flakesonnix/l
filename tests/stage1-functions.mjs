@@ -49,6 +49,7 @@ const parameter = (type, options = {}) => ({ type, name: 'p', ...options });
 const local = (type, options = {}) => ({ kind: 'Declaration', type, name: 'local', value: integer(1), ...options });
 const letValue = (value, options = {}) => ({ kind: 'Let', bindings: [{ name: 'x', value, ...options }], body: named('x') });
 const recordValue = (value, options = {}) => ({ kind: 'Record', bindings: [{ name: 'x', value, ...options }] });
+const conditional = (condition, yes, no) => ({ kind: 'If', condition, yes, no });
 
 // Independent trees are emitted with exact spans, not reparsed into an oracle.
 function rendered(name, tree, options = {}) {
@@ -74,6 +75,11 @@ function rendered(name, tree, options = {}) {
     if (tree.kind === 'Bool') { const text = String(tree.value); return enode('Bool', put(text), text.length, { value: Number(tree.value) }); }
     if (tree.kind === 'Name') return chain(tree.name, '::', enode);
     if (tree.kind === 'Text') { const text = quote(tree.text); return enode('Text', put(text), text.length, { text: tree.text }); }
+    if (tree.kind === 'If') {
+      const result = enode('If', put('if'), 2); put(' '); result.left = expr(tree.condition);
+      put(' '); const branches = enode('Branches', put('then'), 4); put(' '); branches.left = expr(tree.yes);
+      put(' else '); branches.right = expr(tree.no); result.right = branches; return result;
+    }
     if (tree.kind === 'Let' || tree.kind === 'Record') {
       const result = enode(tree.kind, put(tree.kind === 'Record' ? '{' : 'let'), tree.kind === 'Record' ? 1 : 3); let last = null;
       for (const binding of tree.bindings) {
@@ -524,6 +530,18 @@ rendered('records retain fields and strings across declarations', { functions: [
     fn({ body: block([local('Auto', { value: recordValue(recordValue(named('unknown'), { type: 'Named', typeName: 'types::Item' })) }),
       { kind: 'Return', value: { kind: 'Field', left: recordValue(letValue(integer(42))), field: 'x' } }]) })]),
 ] });
+rendered('conditionals retain branches and strings across declarations', { functions: [
+  storage('Constant', 'Auto', { value: conditional(named('a'), { kind: 'Text', text: 'yes\0\xff' }, { kind: 'Text', text: 'no\x80' }) }),
+  namespace('n', [fn({ body: block([local('Auto', { value: conditional(named('b'), recordValue(integer(1)), recordValue(integer(2))) }),
+    { kind: 'Return', value: conditional(named('c'), letValue(integer(3)), named('unknown')) }]) })]),
+] });
+rendered('conditional branch pairs fill the shared file arena', { functions: [
+  storage('Constant', 'Auto', { value: conditional(named('a'), integer(0), { kind: 'Chain', count: 2043 }) }), fn(),
+] });
+const conditionalArenaOverflow = rendered('conditional arena overflow into signature', { functions: [
+  storage('Constant', 'Auto', { value: conditional(named('a'), integer(0), { kind: 'Chain', count: 2043 }) }), fn({ type: 'Named', typeName: 'T' }),
+] });
+fixtures.pop(); bad(conditionalArenaOverflow.input, 'Expression', conditionalArenaOverflow.tree.items.next.typeName.start, 1, { expressionError: 'TooManyNodes' });
 rendered('records fill the shared file expression arena', { functions: [
   storage('Constant', 'Auto', { value: recordValue({ kind: 'Chain', count: 2045 }) }), fn(),
 ] });
@@ -548,6 +566,9 @@ for (const [text, error, marker, nested] of [
   ['const auto value={x:=1;};', 'Expression', '=1', { expressionError: 'ExpectedType' }],
   ['const string text="old"; int f(){return {x=;};}', 'Statement', ';};',
     { statementError: 'Expression', expressionError: 'ExpectedExpression' }],
+  ['const auto value=if a 1 else 2;', 'Expression', '1', { expressionError: 'ExpectedThen' }],
+  ['const string text="old"; int f(){return if a then "yes";}', 'Statement', ';}',
+    { statementError: 'Expression', expressionError: 'ExpectedElse' }],
 ]) {
   const input = 'module m; ' + text;
   bad(input, error, input.indexOf(marker, 10), 1, nested);
@@ -570,6 +591,15 @@ const recordDepthOverflow = rendered('overflow namespace, body and record depth'
 fixtures.pop(); let recordLeaf = recordDepthOverflow.tree.items.items.body.body.expression;
 while (recordLeaf.kind === 'Record') recordLeaf = recordLeaf.left.left;
 bad(recordDepthOverflow.input, 'Statement', recordLeaf.start, 1, { statementError: 'TooDeep', expressionError: 'TooDeep' });
+let nestedConditionals = integer(0);
+for (let index = 0; index < 44; index++) nestedConditionals = conditional(named('a'), nestedConditionals, integer(0));
+rendered('maximum namespace, body and conditional depth', { functions: [namespace('n', [fn({ body: block([{ kind: 'Return', value: nestedConditionals }]) })])] });
+const conditionalDepthOverflow = rendered('overflow namespace, body and conditional depth', { functions: [namespace('n', [fn({
+  body: block([{ kind: 'Return', value: conditional(named('a'), nestedConditionals, integer(0)) }]),
+})])] });
+fixtures.pop(); let conditionalLeaf = conditionalDepthOverflow.tree.items.items.body.body.expression;
+while (conditionalLeaf.right.left.kind === 'If') conditionalLeaf = conditionalLeaf.right.left;
+bad(conditionalDepthOverflow.input, 'Statement', conditionalLeaf.left.start, 1, { statementError: 'TooDeep', expressionError: 'TooDeep' });
 for (const [text, error, marker, nested] of [
   ['const int =1;', 'ExpectedGlobalName', '='], ['static int =1;', 'ExpectedGlobalName', '='],
   ['const int x;', 'ExpectedGlobalInitializer', ';'], ['static int x;', 'ExpectedGlobalInitializer', ';'],
@@ -802,6 +832,7 @@ for (const [input, status, error] of [
   ['module m; const int result=let x=42; in x; int f(){return let in unknown;}', 0, ''],
   ['module m; int f(){return let answer:int=42; record:pkg::Item=unknown; in answer;}', 0, ''],
   ['module m; const auto value={answer:int=42;}; int f(){return {nested={answer=unknown;};}.nested.answer;}', 0, ''],
+  ['module m; const auto value=if true then 42 else unknown; int f(){if(a)return if b then 1 else 2;else return 3;}', 0, ''],
   [readFileSync(resolve(root, 'examples/answer.l')), 0, ''],
   [readFileSync(resolve(root, 'examples/io_demo.l')), 0, ''],
   [readFileSync(driver), 0, ''],

@@ -25,7 +25,7 @@ const quote = value => `"${[...bytes(value)].map(byte => `\\x${byte.toString(16)
 const keywords = new Map([
   'int', 'bool', 'void', 'auto', 'const', 'true', 'false', 'if', 'else', 'while', 'for',
   'return', 'module', 'break', 'continue', 'switch', 'case', 'default', 'import', 'as',
-  'pub', 'namespace', 'static', 'using', 'struct', 'enum', 'byte', 'string', 'extern', 'let', 'in',
+  'pub', 'namespace', 'static', 'using', 'struct', 'enum', 'byte', 'string', 'extern', 'let', 'in', 'then',
 ].map(word => [word, word[0].toUpperCase() + word.slice(1)]));
 const singles = Object.fromEntries([...('{}()[];:,.+-*/%!<>=')].map((value, index) => [value, [
   'LeftBrace', 'RightBrace', 'LeftParen', 'RightParen', 'LeftBracket', 'RightBracket',
@@ -89,6 +89,7 @@ for (const word of keywords.keys()) {
 }
 good('replacement keyword boundaries', 'let0 let_ letx _let xlet LET Let in0 in_ inx _in xin IN In inlet letin');
 good('replacement keyword trivia', 'let/**/in;let(in)\nlet\tin\r\n"let in" // let in\n/* let in */ let in');
+good('conditional keyword boundaries and trivia', 'then then0 then_ _then Then THEN thenx xthen /* then */ "then"\nif/**/a\tthen//branch\n b else c');
 for (const name of ['constructor', '__defineGetter__', '__defineSetter__', 'hasOwnProperty',
   '__lookupGetter__', '__lookupSetter__', 'isPrototypeOf', 'propertyIsEnumerable',
   'toString', 'valueOf', '__proto__', 'toLocaleString']) {
@@ -224,7 +225,7 @@ if (batch.length) runBatch(batch);
 
 // Stage 1's new keyword tags do not reserve identifiers in the Stage 0 compiler.
 const legacySource = resolve(work, 'legacy_keywords.l'), legacyOutput = resolve(work, 'legacy_keywords.lbc');
-writeFileSync(legacySource, 'module tests.legacy_keywords; int let(int in){return in;} int main(){return let(42);}\n');
+writeFileSync(legacySource, 'module tests.legacy_keywords; int then(int in){return in;} int let(int in){return then(in);} int main(){return let(42);}\n');
 command(42, ['run', legacySource, '--manifest', manifest]);
 command(0, ['compile', legacySource, '--manifest', manifest, '-o', legacyOutput]);
 command(0, ['check', legacyOutput]);
@@ -235,7 +236,7 @@ const driverManifest = resolve(root, 'bootstrap/stage1/package.json');
 const output = resolve(work, 'lexer.lbc');
 command(0, ['compile', driver, '--manifest', driverManifest, '-o', output]);
 for (const [input, status, error] of [
-  ['', 0, ''], ['module missing; return', 0, ''], ['let in', 0, ''],
+  ['', 0, ''], ['module missing; return', 0, ''], ['let in then', 0, ''],
   [readFileSync(resolve(root, 'bootstrap/stage1/lexer.l')), 0, ''],
   [' \n\t@', 65, 'lexer:2:2: error: unsupported character in Stage 0 source\n'],
   ['2147483649', 65, 'lexer:1:1: error: integer literal exceeds int range\n'],

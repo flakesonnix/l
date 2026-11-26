@@ -45,6 +45,11 @@ function rendered(name, tree) {
       { value: -Number(BigInt(tree.number)) });
     if (tree.kind === 'Bool') return expression('Bool', put(String(tree.bool)), String(tree.bool).length, { value: Number(tree.bool) });
     if (tree.kind === 'Text') { const raw = quote(tree.text); return expression('Text', put(raw), raw.length, { text: tree.text }); }
+    if (tree.kind === 'If') {
+      const result = expression('If', put('if'), 2); put(' '); result.left = expr(tree.condition);
+      put(' '); const branches = expression('Branches', put('then'), 4); put(' '); branches.left = expr(tree.yes);
+      put(' else '); branches.right = expr(tree.no); result.right = branches; return result;
+    }
     if (tree.kind === 'Let' || tree.kind === 'Record') {
       const result = expression(tree.kind, put(tree.kind === 'Record' ? '{' : 'let'), tree.kind === 'Record' ? 1 : 3); let last = null;
       for (const binding of tree.bindings) {
@@ -178,6 +183,7 @@ const block = children => ({ kind: 'Block', children });
 const declaration = (type, options = {}) => ({ kind: 'Declaration', type, name: 'local', value: integer(1), ...options });
 const letValue = (value, options = {}) => ({ kind: 'Let', bindings: [{ name: 'x', value, ...options }], body: named('x') });
 const recordValue = (value, options = {}) => ({ kind: 'Record', bindings: [{ name: 'x', value, ...options }] });
+const conditional = (condition, yes, no) => ({ kind: 'If', condition, yes, no });
 // Check resumed name prefixes with every precedence pair, independently reduced.
 const binaryLevels = { '=': 1, '||': 2, '&&': 3, '==': 4, '!=': 4, '<': 5, '>': 5, '<=': 5, '>=': 5,
   '+': 6, '-': 6, '*': 7, '/': 7, '%': 7 };
@@ -241,6 +247,23 @@ good('bare braces remain a legacy statement block', '{x=1;}', statement('Block',
 }));
 good('parenthesized record expression statement', '({x=1;});', statement('Expression', 0, 1, {
   expression: expression('Record', 1, 1, { left: expression('Binding', 2, 1, { left: expression('Integer', 4, 1, { value: -1 }) }) }),
+}));
+rendered('conditionals in initializers, loop conditions and returns', block([
+  declaration('Auto', { value: conditional(named('ready'), { kind: 'Text', text: 'yes\0\xff' }, { kind: 'Text', text: 'no\x80' }) }),
+  { kind: 'While', condition: conditional(named('ready'), bool(true), bool(false)), body: empty() },
+  { kind: 'Return', value: conditional(named('ready'), recordValue(integer(42)), letValue(integer(0))) },
+]));
+good('parenthesized conditional expression statement', '(if a then b else c);', statement('Expression', 0, 1, {
+  expression: expression('If', 1, 2, { left: expression('Name', 4, 1), right: expression('Branches', 6, 4, {
+    left: expression('Name', 11, 1), right: expression('Name', 18, 1),
+  }) }),
+}));
+good('conditional and legacy statement elses stay distinct', 'if(a)return if b then 1 else 2;else return 3;', statement('If', 0, 2, {
+  condition: expression('Name', 3, 1), body: statement('Return', 5, 6, { expression: expression('If', 12, 2, {
+    left: expression('Name', 15, 1), right: expression('Branches', 17, 4, {
+      left: expression('Integer', 22, 1, { value: -1 }), right: expression('Integer', 29, 1, { value: -2 }),
+    }),
+  }) }), other: statement('Return', 36, 6, { expression: expression('Integer', 43, 1, { value: -3 }) }),
 }));
 for (const type of ['Int', 'Bool', 'Byte', 'String', 'Void', 'Auto', 'Named']) {
   for (const immutable of [false, true]) for (const array of [null, integer(3)]) {
@@ -398,6 +421,8 @@ for (const [input, marker, error, length] of [
   ['return let x:ns::=1; in x;', '=1', 'ExpectedName', 1],
   ['{"retained";return {x=1};}', '};}', 'ExpectedSemicolon', 1],
   ['return {x:=1;};', '=1', 'ExpectedType', 1],
+  ['return if a 1 else 2;', '1', 'ExpectedThen', 1],
+  ['{"retained";return if a then "yes";}', ';}', 'ExpectedElse', 1],
 ]) bad(input, 'Expression', input.indexOf(marker), length, error);
 let returnLet = expression('Integer', 7 + 46 * 7, 1);
 for (let index = 45; index >= 0; --index) returnLet = expression('Let', 7 + index * 7, 3, { right: returnLet });
@@ -411,6 +436,16 @@ for (let index = 45; index >= 0; --index) returnRecord = expression('Record', 7 
 good('maximum shared statement and record depth', 'return ' + '{x='.repeat(46) + '0' + ';}'.repeat(46) + ';',
   statement('Return', 0, 6, { expression: returnRecord }));
 bad('return ' + '{x='.repeat(47) + '0' + ';}'.repeat(47) + ';', 'TooDeep', 7 + 47 * 3, 1, 'TooDeep');
+let conditionalDepthInput = 'return ' + 'if a then '.repeat(46) + '0';
+let conditionalDepth = expression('Integer', conditionalDepthInput.length - 1, 1);
+for (let index = 45; index >= 0; --index) {
+  conditionalDepthInput += ' else ';
+  const no = expression('Integer', conditionalDepthInput.length, 1); conditionalDepthInput += '0';
+  conditionalDepth = expression('If', 7 + index * 10, 2, { left: expression('Name', 10 + index * 10, 1),
+    right: expression('Branches', 12 + index * 10, 4, { left: conditionalDepth, right: no }) });
+}
+good('maximum shared statement and conditional depth', conditionalDepthInput + ';', statement('Return', 0, 6, { expression: conditionalDepth }));
+bad('return ' + 'if a then '.repeat(47) + '0' + ' else 0'.repeat(47) + ';', 'TooDeep', 7 + 46 * 10 + 3, 1, 'TooDeep');
 let deep = statement('Empty', 47, 1);
 for (let index = 46; index >= 0; --index) deep = statement('Block', index, 1, { body: deep });
 good('maximum statement depth', '{'.repeat(47) + ';' + '}'.repeat(47), deep);
@@ -629,6 +664,10 @@ for (const [input, status, error] of [
   ['return let answer:int=42; in answer;', 0, ''],
   ['{ auto value={answer:int=42;}; return value.answer; }', 0, ''],
   ['({answer=42;});', 0, ''],
+  ['if(a)return if b then 1 else 2;else return 3;', 0, ''],
+  ['(if a then b else c);', 0, ''],
+  ['if a then b else c;', 65, 'statement:1:4: error: expected opening delimiter\n'],
+  ['return if a then b;', 65, "statement:1:19: error: expected 'else' after conditional branch\n"],
   ['return {x=1};', 65, "statement:1:12: error: expected ';' after binding\n"],
   ['let x:=1; in x;', 65, 'statement:1:7: error: expected binding type\n'],
   ['let x=1 in x;', 65, "statement:1:9: error: expected ';' after binding\n"],

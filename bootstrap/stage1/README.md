@@ -13,14 +13,14 @@ lexer over its own source is **not self-hosting**.
 
 The implementation sources and legacy examples below use **legacy bootstrap
 syntax**, the C-like grammar still compiled by Stage 0. Stage 1 input additionally
-accepts the provisional [let/in](#letin-expressions) and
-[record](#record-expressions) expression slices.
+accepts the provisional [let/in](#letin-expressions), [record](#record-expressions)
+and [conditional](#conditional-expressions) expression slices.
 The approved replacement is typed and Nix-inspired: declarative bindings,
 `let/in`, records and expression-oriented functions, with explicit modules.
 It is a breaking source migration, not a permanent dual grammar. The complete
-replacement grammar is not finalized or implemented; only the `let/in` and record
-expression slices are syntax-checked so far.
-`let`/`in` are reserved in Stage 1 input, including in identifier positions;
+replacement grammar is not finalized or implemented; only these expression slices
+are syntax-checked so far.
+`let`/`in`/`then` are reserved in Stage 1 input, including in identifier positions;
 Stage 0 still accepts them as ordinary identifiers.
 
 Static typing, eager left-to-right evaluation and the normative
@@ -54,6 +54,7 @@ make stage1
 printf 'a = f(1, 2) + -3' | ./build/l run build/stage1-expression.lbc
 printf 'let answer: int = 42; in answer' | ./build/l run build/stage1-expression.lbc
 printf '{ answer: int = 42; }.answer' | ./build/l run build/stage1-expression.lbc
+printf 'if true then 42 else 0' | ./build/l run build/stage1-expression.lbc
 printf '{ int sum=0; for(int i=0;i<3;i++) sum=sum+i; return sum; }' | ./build/l run build/stage1-statement.lbc
 printf 'module app.main; import std.io; import app.types::{Pair as P,};' | ./build/l run build/stage1-header.lbc
 ./build/l run build/stage1-function.lbc < examples/answer.l
@@ -164,10 +165,10 @@ magnitude is legal; the lexer does not accept it as an ordinary positive int val
 
 The recognized ASCII identifiers, decimal literals, punctuation, two-byte
 operators, comments and literal-backed string escapes match Stage 0's lexical
-subset. Keywords match Stage 0 plus `let` (`Kind::Let`) and `in` (`Kind::In`),
-reserved for the replacement grammar. Only exact, lowercase spellings are
-keywords: `let0`, `let_`, `_let`, `inlet` and `In` remain names. Existing token tags
-are unchanged; no token format is serialized.
+subset. Keywords match Stage 0 plus `let` (`Kind::Let`), `in` (`Kind::In`) and
+`then` (`Kind::Then`), reserved for the replacement grammar. Only exact, lowercase
+spellings are keywords: `let0`, `let_`, `_let`, `inlet`, `In`, `then0` and `Then`
+remain names. Existing token tags are unchanged; no token format is serialized.
 Comments are non-nesting and may contain high bytes, but not NUL.
 Raw string contents must be printable ASCII; escapes preserve all 256 byte values.
 Error kinds are internal diagnostics, not a serialized token or compiler-artifact
@@ -176,8 +177,8 @@ format.
 ## Current expression parser contract
 
 `expressions.l` is another internal module, with no serialized AST format or new
-standard-library API. It supports provisional `let/in` and record expressions
-alongside the existing expression syntax during migration: literals,
+standard-library API. It supports provisional `let/in`, record and conditional
+expressions alongside the existing expression syntax during migration: literals,
 qualified names, grouping, prefix `+`/`-`/`!`, all binary operators, right-associative
 assignment, calls, positional struct literals, field/index access, postfix updates
 and `int(...)`/`byte(...)` conversions. Calls reject a trailing comma; struct
@@ -328,6 +329,48 @@ values around a literal. A record with 1023 integer fields, or 682
 primitive-annotated integer fields, uses 2047 nodes; one postfix field access fills
 the 2048-node arena. Malformed/exhausted records use the existing first-error and
 whole-parse rollback rules, including retained string storage.
+
+### Conditional expressions
+
+```text
+conditional-expression := "if" expression "then" expression "else" expression
+```
+
+Both branches and both separators are mandatory. Conditions and branches accept
+normal expressions, including lets, records, calls and nested conditionals. The
+nearest incomplete conditional consumes an `else`; the alternative is a full
+expression, so `1 + if ready then 2 else 3 + 4` has `3 + 4` as its alternative.
+Parenthesize the entire conditional to apply a following operator or postfix
+access to its result instead of its alternative.
+
+- `kind::If` refers to the `if` token. Its `left` is the condition; its `right` is
+  a `kind::Branches` node.
+- `kind::Branches` refers to the `then` token. Its `left` is the consequent and
+  `right` is the alternative. Its `next` is absent.
+- Both nodes use `op::None` and zero value/text metadata. An `If` root can use
+  `next` for argument siblings without overwriting either branch. These are
+  expression-arena IDs, not statement `If` nodes or serialized AST data.
+
+In statement position, a leading `if` still selects the legacy
+`if (condition) statement` grammar, whose `else` remains optional. Use
+`(if ready then 1 else 0);` for a conditional expression statement; returns,
+initializers, arguments and other expression positions accept it directly.
+Legacy statement and expression `else` tokens keep their separate nesting.
+`then` is reserved only in Stage 1 input; Stage 0 still accepts it as an identifier
+and cannot compile the new conditional form.
+
+Both branches are parsed even for a literal condition. No branch is chosen,
+evaluated, folded, name-resolved or type-checked; non-bool conditions and
+mismatched branch types can be syntax-valid. Input calls are never executed.
+The intended language remains statically typed and eager; this adds no runtime
+conditional feature or Nix-style laziness.
+
+Each conditional uses two arena nodes in addition to its three subexpressions.
+All subexpressions share the existing 48-level syntax budget, including with
+surrounding statements/namespaces. A standalone expression fits 47 nested
+conditionals in any of the three positions, with leaf expressions at level 48.
+Arena exhaustion, missing separators and lexical errors retain the first
+diagnostic and use the same whole-parse rollback rules as other expressions.
 
 ## Current statement and local-declaration contract
 
@@ -626,6 +669,11 @@ Record models check empty/nested/annotated fields, order and independent argumen
 links, retained strings, let composition, field-access precedence, delimiter and
 lexical failures, exact arena/depth limits, block/record disambiguation and shared
 budgets/rollback through statement and file parsers.
+Conditional models check all three child links, independent argument links,
+retained strings, nearest-else association, full alternative precedence, keyword
+boundaries, mixed legacy statements, separator/lexical diagnostics, all three
+nesting boundaries, branch-pair allocation failure and arena budgets shared with
+records, declarations and later signatures. No input branch is executed.
 Statement/file models check streaming handoff, shared depth and all-arena rollback
 when a binding fails after earlier declarations or retained strings.
 
