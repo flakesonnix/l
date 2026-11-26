@@ -31,6 +31,7 @@ const snode = (kind, start, length, fields = {}) => ({ kind, start, length, expr
   step: null, body: null, other: null, next: null, declaredType: 'Invalid', typeName: null,
   nameStart: 0, nameLength: 0, immutable: false, array: null, declaration: null, ...fields });
 const enode = (kind, start, length, fields = {}) => ({ kind, start, length, op: 'None', value: 0, text: '', left: null, right: null, next: null, ...fields });
+const typeValues = { Int: 1, Bool: 2, Byte: 3, String: 4, Void: 5, Auto: 6, Named: 7 };
 const fixtures = [];
 function bad(input, error, start = input.length, length = start === input.length ? 0 : 1, nested = {}) {
   fixtures.push({ name: `bad ${JSON.stringify(input.slice(0, 55))}`, input, error, start, length,
@@ -46,7 +47,7 @@ const alias = (type, options = {}) => ({ kind: 'Alias', type, name: 'Count', ...
 const storage = (kind, type, options = {}) => ({ kind, type, name: 'value', value: integer(1), ...options });
 const parameter = (type, options = {}) => ({ type, name: 'p', ...options });
 const local = (type, options = {}) => ({ kind: 'Declaration', type, name: 'local', value: integer(1), ...options });
-const letValue = value => ({ kind: 'Let', bindings: [{ name: 'x', value }], body: named('x') });
+const letValue = (value, options = {}) => ({ kind: 'Let', bindings: [{ name: 'x', value, ...options }], body: named('x') });
 
 // Independent trees are emitted with exact spans, not reparsed into an oracle.
 function rendered(name, tree, options = {}) {
@@ -76,6 +77,11 @@ function rendered(name, tree, options = {}) {
       const result = enode('Let', put('let'), 3); let last = null;
       for (const binding of tree.bindings) {
         put(' '); const current = enode('Binding', put(binding.name), binding.name.length);
+        if (binding.type) {
+          put(':'); const start = input.length, name = type(binding);
+          current.right = enode('Type', start, binding.type === 'Named' ? (binding.typeName ?? 'ns::T').split('::')[0].length : binding.type.length,
+            { value: typeValues[binding.type], left: name });
+        }
         put('='); current.left = expr(binding.value); put(';');
         if (last) last.next = current; else result.left = current;
         last = current;
@@ -499,10 +505,26 @@ rendered('let expressions share global and function arenas', { functions: [
       { kind: 'Return', value: letValue({ kind: 'Text', text: 'body\x80' }) }]) })]),
   storage('Static', 'Byte', { array: letValue(integer(3)) }),
 ] });
+rendered('annotated bindings retain strings and qualified types across declarations', { functions: [
+  storage('Constant', 'Int', { value: letValue(integer(42), { type: 'Int' }) }),
+  namespace('n', [storage('Static', 'String', { value: letValue({ kind: 'Text', text: 'saved\0\xff' }, { type: 'String' }) }),
+    fn({ body: block([local('Auto', { value: letValue(named('unknown'), { type: 'Named', typeName: 'types::Item' }) }),
+      { kind: 'Return', value: letValue(named('unknown'), { type: 'Void' }) }]) })]),
+] });
+rendered('binding annotations fill the shared file expression arena', { functions: [
+  storage('Constant', 'Int', { value: letValue({ kind: 'Chain', count: 2043 }, { type: 'Int' }) }), fn(),
+] });
+const annotationArenaOverflow = rendered('annotation arena overflow into signature', { functions: [
+  storage('Constant', 'Int', { value: letValue({ kind: 'Chain', count: 2043 }, { type: 'Int' }) }), fn({ type: 'Named', typeName: 'T' }),
+] });
+fixtures.pop(); bad(annotationArenaOverflow.input, 'Expression', annotationArenaOverflow.tree.items.next.typeName.start, 1, { expressionError: 'TooManyNodes' });
 for (const [text, error, marker, nested] of [
   ['const int result=let x 1; in x;', 'Expression', '1', { expressionError: 'ExpectedAssign' }],
   ['const string text="old"; int f(){return let x=; in x;}', 'Statement', '; in x',
     { statementError: 'Expression', expressionError: 'ExpectedExpression' }],
+  ['const int result=let x:=1; in x;', 'Expression', '=1', { expressionError: 'ExpectedType' }],
+  ['const string text="old"; int f(){return let x:ns::=1; in x;}', 'Statement', '=1',
+    { statementError: 'Expression', expressionError: 'ExpectedName' }],
 ]) {
   const input = 'module m; ' + text;
   bad(input, error, input.indexOf(marker, 10), 1, nested);
@@ -746,6 +768,7 @@ for (const [input, status, error] of [
   ['module m; const void value=1; static ns::T items[true]; static int huge[2147483648];', 0, ''],
   ['module m; int main(){for(;;);}', 0, ''],
   ['module m; const int result=let x=42; in x; int f(){return let in unknown;}', 0, ''],
+  ['module m; int f(){return let answer:int=42; record:pkg::Item=unknown; in answer;}', 0, ''],
   [readFileSync(resolve(root, 'examples/answer.l')), 0, ''],
   [readFileSync(resolve(root, 'examples/io_demo.l')), 0, ''],
   [readFileSync(driver), 0, ''],

@@ -29,8 +29,9 @@ bindings, `let/in`, records and expression-oriented functions, with explicit
 modules. This is a breaking source migration, not a permanent second grammar.
 The complete replacement grammar is not finalized. Stage 1 syntax-checks a
 provisional `let name = value; … in body` expression slice, including nested
-bindings; it does not resolve, type-check or evaluate them. Stage 0 still uses the
-legacy grammar and treats `let`/`in` as identifiers. No complete replacement source
+bindings and optional `name: Type` annotations. It does not resolve, type-check or
+evaluate them. Stage 0 still uses the legacy grammar and treats `let`/`in` as
+identifiers. No complete replacement source
 grammar or additional record types are supported.
 
 Static typing, eager left-to-right evaluation and the
@@ -88,7 +89,7 @@ These drivers do not check types, resolve names or evaluate the input.
 make stage1
 ./build/l run build/stage1-lexer.lbc < examples/answer.l
 printf 'a = f(1, 2) + -3' | ./build/l run build/stage1-expression.lbc
-printf 'let answer = 42; in answer' | ./build/l run build/stage1-expression.lbc
+printf 'let answer: int = 42; in answer' | ./build/l run build/stage1-expression.lbc
 printf '{ int sum=0; for(int i=0;i<3;i++) sum=sum+i; return sum; }' | ./build/l run build/stage1-statement.lbc
 printf 'module app.main; import std.io; import app.types::{Pair as P,};' | ./build/l run build/stage1-header.lbc
 ./build/l run build/stage1-function.lbc < examples/answer.l

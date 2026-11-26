@@ -24,6 +24,7 @@ function command(status, args, options = {}) {
 }
 const expression = (kind, start, length, fields = {}) => ({ kind, op: 'None', start, length,
   value: 0, text: '', left: null, right: null, next: null, ...fields });
+const typeValues = { Int: 1, Bool: 2, Byte: 3, String: 4, Void: 5, Auto: 6, Named: 7 };
 const statement = (kind, start, length, fields = {}) => ({ kind, start, length,
   expression: null, init: null, condition: null, step: null, body: null, other: null, next: null,
   declaredType: 'Invalid', typeName: null, nameStart: 0, nameLength: 0, immutable: false,
@@ -48,6 +49,13 @@ function rendered(name, tree) {
       const result = expression('Let', put('let'), 3); let last = null;
       for (const binding of tree.bindings) {
         put(' '); const current = expression('Binding', put(binding.name), binding.name.length);
+        if (binding.type) {
+          put(':'); const start = input.length;
+          if (binding.type === 'Named') {
+            const name = expr({ kind: 'Name', name: binding.typeName });
+            current.right = expression('Type', start, binding.typeName.split('::')[0].length, { value: typeValues.Named, left: name });
+          } else current.right = expression('Type', put(binding.type.toLowerCase()), binding.type.length, { value: typeValues[binding.type] });
+        }
         put('='); current.left = expr(binding.value); put(';');
         if (last) last.next = current; else result.left = current;
         last = current;
@@ -166,7 +174,7 @@ const bool = value => ({ kind: 'Bool', bool: value });
 const empty = () => ({ kind: 'Empty' });
 const block = children => ({ kind: 'Block', children });
 const declaration = (type, options = {}) => ({ kind: 'Declaration', type, name: 'local', value: integer(1), ...options });
-const letValue = value => ({ kind: 'Let', bindings: [{ name: 'x', value }], body: named('x') });
+const letValue = (value, options = {}) => ({ kind: 'Let', bindings: [{ name: 'x', value, ...options }], body: named('x') });
 // Check resumed name prefixes with every precedence pair, independently reduced.
 const binaryLevels = { '=': 1, '||': 2, '&&': 3, '==': 4, '!=': 4, '<': 5, '>': 5, '<=': 5, '>=': 5,
   '+': 6, '-': 6, '*': 7, '/': 7, '%': 7 };
@@ -210,6 +218,14 @@ rendered('let array lengths and switch labels', block([
   { kind: 'Switch', selector: letValue(integer(1)), labels: [
     { kind: 'Case', value: letValue(integer(1)), children: [{ kind: 'Break' }] },
   ] },
+]));
+for (const type of Object.keys(typeValues)) rendered(`annotated return binding ${type}`, {
+  kind: 'Return', value: letValue(named('unknown'), { type, typeName: 'types::Item' }),
+});
+rendered('annotations in local initializers and for headers', block([
+  declaration('Auto', { value: letValue({ kind: 'Text', text: 'retained\0\xff' }, { type: 'String' }) }),
+  { kind: 'For', init: letValue(integer(0), { type: 'Int' }), condition: letValue(bool(true), { type: 'Bool' }),
+    step: letValue(named('unknown'), { type: 'Named', typeName: 'pkg::Step' }), body: empty() },
 ]));
 for (const type of ['Int', 'Bool', 'Byte', 'String', 'Void', 'Auto', 'Named']) {
   for (const immutable of [false, true]) for (const array of [null, integer(3)]) {
@@ -363,6 +379,8 @@ for (const [input, marker, error, length] of [
   ['return let x 1; in x;', '1', 'ExpectedAssign', 1],
   ['let x=1 in x;', 'in', 'ExpectedSemicolon', 2],
   ['{"retained";return let x=; in x;}', '; in', 'ExpectedExpression', 1],
+  ['{"retained";return let x:=1; in x;}', '=1', 'ExpectedType', 1],
+  ['return let x:ns::=1; in x;', '=1', 'ExpectedName', 1],
 ]) bad(input, 'Expression', input.indexOf(marker), length, error);
 let returnLet = expression('Integer', 7 + 46 * 7, 1);
 for (let index = 45; index >= 0; --index) returnLet = expression('Let', 7 + index * 7, 3, { right: returnLet });
@@ -584,6 +602,8 @@ for (const [input, status, error] of [
   ['{ int(1); byte(2); ns::call(); ns::Type value=seed; }', 0, ''],
   ['break;', 0, ''], ['if(1)return unknown;', 0, ''],
   ['{ auto result=let x=42; in x; return let in result; }', 0, ''],
+  ['return let answer:int=42; in answer;', 0, ''],
+  ['let x:=1; in x;', 65, 'statement:1:7: error: expected binding type\n'],
   ['let x=1 in x;', 65, "statement:1:9: error: expected ';' after binding\n"],
   ['', 65, 'statement:1:1: error: expected expression\n'],
   ['{', 65, 'statement:1:2: error: expected closing delimiter\n'],

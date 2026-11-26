@@ -11,8 +11,9 @@ complete grammar is not finalized or implemented. See
 [source syntax status](../README.md#source-syntax-status). Static typing, eager
 left-to-right evaluation, explicit module semantics and IR/bytecode **1.9** remain
 unchanged. Stage 1 additionally syntax-checks provisional `let name = value; … in
-body` expressions without resolving, typing or evaluating them. Stage 0 still
-treats `let`/`in` as identifiers and cannot compile binding expressions. The commands
+body` expressions, including optional `name: Type` annotations, without resolving,
+typing or evaluating them. Stage 0 still treats `let`/`in` as identifiers and
+cannot compile binding expressions. The commands
 below exercise the implemented grammar, not a complete replacement.
 
 ## Checkout and prerequisites
@@ -180,6 +181,7 @@ bytes, including NUL and values above 127; they do not perform text conversion.
 | Syntax-only Stage 1 frontend | 1.9 | Provisional in-memory ASTs; no serialized AST format. |
 | Stage 1 `let`/`in` keyword tokens | 1.9 unchanged | Token-only slice; reserved only in Stage 1 input. |
 | Stage 1 `let`/`in` expressions | 1.9 unchanged | Provisional syntax-only ASTs; Stage 0 source grammar is unchanged. |
+| Stage 1 binding type annotations | 1.9 unchanged | Optional primitive/qualified types are recorded, not checked or resolved. |
 | Complete source-syntax replacement | 1.9 unchanged | Not implemented; Stage 0 still accepts only legacy syntax. |
 
 The loader accepts only the current exact version, including for programs that do

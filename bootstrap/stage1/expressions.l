@@ -24,6 +24,18 @@ namespace kind {
     pub const int Convert = 13;
     pub const int Let = 14;
     pub const int Binding = 15;
+    pub const int Type = 16;
+}
+
+namespace type_kind {
+    pub const int Invalid = 0;
+    pub const int Int = 1;
+    pub const int Bool = 2;
+    pub const int Byte = 3;
+    pub const int String = 4;
+    pub const int Void = 5;
+    pub const int Auto = 6;
+    pub const int Named = 7;
 }
 
 namespace op {
@@ -51,7 +63,7 @@ namespace op {
 
 pub enum Error { None, Lexical, ExpectedExpression, ExpectedName, ExpectedOpen,
                  ExpectedClose, TrailingInput, TooDeep, TooManyNodes,
-                 ExpectedAssign, ExpectedSemicolon, ExpectedIn };
+                 ExpectedAssign, ExpectedSemicolon, ExpectedIn, ExpectedType };
 pub struct Diagnostic {
     Error kind;
     lexer::Error lexical;
@@ -67,7 +79,7 @@ pub struct Node {
     int length;
     int line;
     int column;
-    // Negative magnitude for Integer; 0/1 for Bool; otherwise zero.
+    // Negative magnitude for Integer; 0/1 for Bool; type_kind for Type; otherwise zero.
     int value;
     int text_length;
     int left;
@@ -252,7 +264,28 @@ int conversion(lexer::Token at) {
     return make_node(kind::Convert, operation(at.kind), at, value, -1);
 }
 
-// Provisional replacement slice: ordered bindings and a full expression body.
+int binding_type() {
+    lexer::Token at = look();
+    int type = type_kind::Invalid;
+    int name = -1;
+    switch (at.kind) {
+        case lexer::Kind::Int: type = type_kind::Int; break;
+        case lexer::Kind::Bool: type = type_kind::Bool; break;
+        case lexer::Kind::Byte: type = type_kind::Byte; break;
+        case lexer::Kind::String: type = type_kind::String; break;
+        case lexer::Kind::Void: type = type_kind::Void; break;
+        case lexer::Kind::Auto: type = type_kind::Auto; break;
+        case lexer::Kind::Name: type = type_kind::Named; break;
+    }
+    if (type == type_kind::Invalid) { reject(Error::ExpectedType, at); return -1; }
+    if (type == type_kind::Named) name = parse_name();
+    else advance();
+    int result = make_node(kind::Type, op::None, at, name, -1);
+    if (result != -1) values[result] = type;
+    return result;
+}
+
+// Provisional replacement slice: optionally annotated bindings and a full body.
 int let_expression(lexer::Token at) {
     int result = make_node(kind::Let, op::None, at, -1, -1);
     int last = -1;
@@ -264,10 +297,12 @@ int let_expression(lexer::Token at) {
             break;
         }
         advance();
+        int annotation = -1;
+        if (take(lexer::Kind::Colon)) annotation = binding_type();
         expect(lexer::Kind::Assign, Error::ExpectedAssign);
         int value = expression(1);
         expect(lexer::Kind::Semicolon, Error::ExpectedSemicolon);
-        int binding = make_node(kind::Binding, op::None, name, value, -1);
+        int binding = make_node(kind::Binding, op::None, name, value, annotation);
         if (binding == -1) break;
         if (last == -1) lefts[result] = binding;
         else nexts[last] = binding;
@@ -453,9 +488,10 @@ pub string error_message(Error error) {
         case Error::TrailingInput: return "unexpected token after expression";
         case Error::TooDeep: return "expression nesting exceeds 48";
         case Error::TooManyNodes: return "expression exceeds 2048 AST nodes";
-        case Error::ExpectedAssign: return "expected '=' after binding name";
+        case Error::ExpectedAssign: return "expected '=' after binding";
         case Error::ExpectedSemicolon: return "expected ';' after binding";
         case Error::ExpectedIn: return "expected 'in' after bindings";
+        case Error::ExpectedType: return "expected binding type";
         default: return "unknown expression error";
     }
 }

@@ -51,7 +51,7 @@ make stage1
 ./build/l run build/stage1-lexer.lbc < examples/answer.l
 ./build/l run build/stage1-lexer.lbc < bootstrap/stage1/lexer.l
 printf 'a = f(1, 2) + -3' | ./build/l run build/stage1-expression.lbc
-printf 'let answer = 42; in answer' | ./build/l run build/stage1-expression.lbc
+printf 'let answer: int = 42; in answer' | ./build/l run build/stage1-expression.lbc
 printf '{ int sum=0; for(int i=0;i<3;i++) sum=sum+i; return sum; }' | ./build/l run build/stage1-statement.lbc
 printf 'module app.main; import std.io; import app.types::{Pair as P,};' | ./build/l run build/stage1-header.lbc
 ./build/l run build/stage1-function.lbc < examples/answer.l
@@ -204,7 +204,7 @@ field identifier. These spans are **not whole-expression spans**. Grouping is
 discarded, while unary minus is retained rather than evaluated or folded.
 
 - `Integer.value` retains the lexer's nonpositive decimal magnitude; `Bool.value`
-  is 0/1. Other nodes use zero.
+  is 0/1. `Type.value` is its `type_kind` tag; other nodes use zero.
 - Qualified names use a `right` chain of individual `Name` segments.
 - Calls/struct literals use `left` for the callee/type expression and `right` for
   the first argument. Argument roots use `next` to link siblings. Other `next`
@@ -229,12 +229,16 @@ This provisional syntax-only slice accepts:
 
 ```text
 let-expression := "let" binding* "in" expression
-binding        := identifier "=" expression ";"
+binding        := identifier (":" type)? "=" expression ";"
+type           := primitive | identifier ("::" identifier)*
 ```
 
 Bindings are single unqualified names, each with an initializer and mandatory
 semicolon. Empty binding lists, nested `let` values/bodies and normal expression
-operands are accepted. Type annotations, dotted/qualified binding names,
+operands are accepted. Optional annotations record `int`, `bool`, `byte`, `string`,
+`void`, `auto` or an unqualified/`::`-qualified type name. `void`/`auto` and
+unresolved names are syntax-only forms, not claims of semantic validity.
+Array/function type annotations, dotted/qualified binding names,
 destructuring, `inherit`, records and function-binding syntax are not part of this
 slice. It does not finalize the rest of the replacement grammar or promise a
 permanent parallel grammar.
@@ -250,11 +254,18 @@ declaration and statement syntax remains legacy bootstrap syntax.
 - `kind::Let` refers to the `let` token. Its `left` is the first binding, or -1;
   its `right` is the body expression.
 - `kind::Binding` refers to its name token, which retains the source span without
-  allocating an extra `Name` node. Its `left` is its initializer, `right` is -1,
-  and `next` links the next binding in source order.
-- Both kinds use `op::None`, zero value/text metadata and the existing expression
-  arena. A `Let` root can still use `next` as an argument-list link independently
-  of its own bindings. Retained strings follow the existing ownership rules.
+  allocating an extra `Name` node. Its `left` is its initializer; `right` is its
+  optional `Type` node, or -1. `next` links the next binding in source order.
+- `kind::Type` refers to the primitive keyword or first named-type token. Its
+  `value` is an expressions-module `type_kind` tag (`Int`, `Bool`, `Byte`, `String`,
+  `Void`, `Auto` or `Named`). Named types use `left` for their existing `Name`
+  chain; primitives leave it absent. `right`/`next` are absent, and other metadata
+  is zero apart from the token span/location. It does not resolve a type or check
+  that the initializer has that type.
+- `Let`/`Binding` use `op::None` and zero value/text metadata. All three kinds use
+  the existing expression arena. A `Let` root can still use `next` as an
+  argument-list link independently of its own bindings. Retained strings follow
+  the existing ownership rules.
 
 No binding is evaluated, allocated as input-program storage, resolved or checked
 for types, duplicate names, recursion, visibility or use-before-definition. Syntax
@@ -269,6 +280,10 @@ fits 47 nested `let in` bodies plus one literal; 1023 flat integer bindings plus
 literal body exactly fill the 2048-node arena. Exhaustion and malformed bindings
 retain the first diagnostic and roll back under the same whole-parse transaction
 as other expressions, including retained string storage.
+Each annotation additionally consumes one `Type` node and, for named types, one
+`Name` per path segment; annotations add no recursive parse level. Thus 682 flat
+primitive-annotated integer bindings plus a literal body exactly fill the same
+arena. Type-name chains are iterative and consume this arena, not a separate one.
 
 ## Current statement and local-declaration contract
 
@@ -559,6 +574,10 @@ expressions are **parsed, never evaluated** by this test suite.
 Let models additionally check ordered binding links, nested values/bodies, body
 precedence, argument-list ownership, retained strings, delimiter diagnostics,
 empty/duplicate/unresolved bindings, and exact flat/nested resource boundaries.
+Annotation models check all seven written type kinds, mixed inferred/annotated
+bindings, qualified-name spans, malformed types, type-node/name-chain exhaustion,
+shared budgets across declarations and unchanged nesting limits. Large success
+and failure fixtures are isolated to stay within the existing VM instruction budget.
 Statement/file models check streaming handoff, shared depth and all-arena rollback
 when a binding fails after earlier declarations or retained strings.
 
