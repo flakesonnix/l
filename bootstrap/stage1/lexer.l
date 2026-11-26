@@ -11,7 +11,9 @@ pub enum Kind {
     LeftBrace, RightBrace, LeftParen, RightParen, LeftBracket, RightBracket,
     Semicolon, Colon, Comma, Dot, Plus, Minus, Star, Slash, Percent,
     Bang, Less, Greater, Assign, Equal, NotEqual, LessEqual, GreaterEqual,
-    And, Or, Increment, Decrement, Scope
+    And, Or, Increment, Decrement, Scope,
+    // Replacement-syntax keywords; existing token tags remain unchanged.
+    Let, In
 };
 
 pub enum Error {
@@ -149,7 +151,9 @@ Kind keyword() {
             if (word("int")) return Kind::Int;
             if (word("if")) return Kind::If;
             if (word("import")) return Kind::Import;
+            if (word("in")) return Kind::In;
             break;
+        case 108: if (word("let")) return Kind::Let; break;
         case 109: if (word("module")) return Kind::Module; break;
         case 110: if (word("namespace")) return Kind::Namespace; break;
         case 112: if (word("pub")) return Kind::Pub; break;

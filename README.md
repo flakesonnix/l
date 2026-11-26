@@ -27,8 +27,10 @@ runnable; the replacement grammar is not implemented yet.
 The approved direction is a **typed, Nix-inspired replacement**: declarative
 bindings, `let/in`, records and expression-oriented functions, with explicit
 modules. This is a breaking source migration, not a permanent second grammar.
-Concrete spellings and grammar are not finalized; this records the direction,
-not new accepted syntax or support for additional record types.
+Concrete spellings and grammar are not finalized. As the first implementation
+step, the Stage 1 lexer recognizes `let` and `in` as distinct keywords; its parsers
+do not yet accept binding expressions. Stage 0 still treats those spellings as
+identifiers. No replacement source grammar or additional record types are supported.
 
 Static typing, eager left-to-right evaluation and the
 [module-system semantics](spec/module-system-v0.1.1.md) stay intact. Nix-style lazy
@@ -126,7 +128,8 @@ Global initializers and static-array lengths are expression nodes, never evaluat
 the parser does not allocate or initialize the input's storage.
 **100% coverage gate still measures Stage 0 C code**, not L-source coverage. These
 frontend slices do not change the implemented source grammar or IR/bytecode
-format; artifacts remain at **1.9**.
+format; artifacts remain at **1.9**. The Stage 1 scanner additionally reserves
+`let`/`in` in preparation for the replacement grammar.
 
 ## Supported subset
 

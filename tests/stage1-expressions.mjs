@@ -115,6 +115,9 @@ const named = name => ({ kind: 'Name', name });
 for (const number of ['0', '0000', '42', '2147483647', '2147483648']) rendered(`integer ${number}`, integer(number));
 for (const bool of [false, true]) rendered(`bool ${bool}`, { kind: 'Bool', bool });
 rendered('qualified name', named('app::ns::item'));
+for (const name of ['let0', 'let_', '_let', 'Let', 'in0', 'in_', '_in', 'In', 'inlet', 'letin']) {
+  rendered(`replacement keyword boundary ${name}`, named(name));
+}
 rendered('empty call', { kind: 'Call', left: named('f'), arguments: [] });
 rendered('empty struct', { kind: 'Struct', left: named('P'), arguments: [] });
 rendered('trailing struct comma', { kind: 'Struct', left: named('P'), arguments: [integer(1), integer(2)], trailing: true });
@@ -159,6 +162,8 @@ for (const [input, error, marker] of [
   ['(1]', 'ExpectedClose', ']'], ['int 1', 'ExpectedOpen', '1'], ['int()', 'ExpectedExpression', ')'],
   ['int(1,2)', 'ExpectedClose', ',2'], ['bool(1)', 'ExpectedExpression', 'bool'],
   ['1+', 'ExpectedExpression', ''], ['a:::b', 'ExpectedName', ':b'], [' \n a + )', 'ExpectedExpression', ')'],
+  ['let', 'ExpectedExpression', 'let'], ['in', 'ExpectedExpression', 'in'],
+  ['a::let', 'ExpectedName', 'let'], ['a.in', 'ExpectedName', 'in'],
 ]) {
   const start = marker ? input.indexOf(marker) : input.length;
   const length = marker && /^[a-z0-9]/.test(marker) ? (/^[a-z0-9]+/.exec(marker)[0].length) : undefined;
@@ -312,6 +317,9 @@ command(0, ['compile', driver, '--manifest', driverManifest, '-o', output]);
 for (const [input, status, error] of [
   ['a = f(1, P{2,}).field[0] + -2147483648', 0, ''],
   ['1 + true', 0, ''], ['unknown(42)', 0, ''], ['2147483648', 0, ''],
+  ['inlet + let0', 0, ''],
+  ['let', 65, 'expression:1:1: error: expected expression\n'],
+  ['in', 65, 'expression:1:1: error: expected expression\n'],
   ['', 65, 'expression:1:1: error: expected expression\n'],
   ['a.', 65, 'expression:1:3: error: expected identifier\n'],
   ['int 1', 65, "expression:1:5: error: expected '(' after conversion type\n"],

@@ -16,7 +16,10 @@ currently implemented C-like grammar. The approved replacement is typed and
 Nix-inspired: declarative bindings, `let/in`, records and expression-oriented
 functions, with explicit modules. It is a breaking source migration, not a
 permanent dual grammar. The exact replacement grammar is not finalized or
-implemented; no new syntax is accepted by this documentation update.
+implemented. The scanner recognizes `let` and `in` as distinct keyword tokens,
+but the parsers do not yet accept binding expressions or a replacement grammar.
+These spellings are reserved in Stage 1 input, including in identifier positions;
+Stage 0 still accepts them as ordinary identifiers.
 
 Static typing, eager left-to-right evaluation and the normative
 [module-system semantics](../../spec/module-system-v0.1.1.md) are preserved.
@@ -155,9 +158,13 @@ Integer magnitudes are stored as **minus the written decimal value**, allowing
 Signs are separate tokens. The later semantic checker must decide where that boundary
 magnitude is legal; the lexer does not accept it as an ordinary positive int value.
 
-The recognized keywords, ASCII identifiers, decimal literals, punctuation,
-two-byte operators, comments and literal-backed string escapes match Stage 0's
-lexical subset. Comments are non-nesting and may contain high bytes, but not NUL.
+The recognized ASCII identifiers, decimal literals, punctuation, two-byte
+operators, comments and literal-backed string escapes match Stage 0's lexical
+subset. Keywords match Stage 0 plus `let` (`Kind::Let`) and `in` (`Kind::In`),
+reserved for the replacement grammar. Only exact, lowercase spellings are
+keywords: `let0`, `let_`, `_let`, `inlet` and `In` remain names. Existing token tags
+are unchanged; no token format is serialized.
+Comments are non-nesting and may contain high bytes, but not NUL.
 Raw string contents must be printable ASCII; escapes preserve all 256 byte values.
 Error kinds are internal diagnostics, not a serialized token or compiler-artifact
 format.

@@ -10,7 +10,9 @@ bootstrap syntax**. A breaking, typed Nix-inspired replacement is approved but i
 exact grammar is not finalized or implemented. See
 [source syntax status](../README.md#source-syntax-status). Static typing, eager
 left-to-right evaluation, explicit module semantics and IR/bytecode **1.9** remain
-unchanged. The commands below exercise the implemented grammar, not the replacement.
+unchanged. The Stage 1 lexer now recognizes reserved `let`/`in` tokens, but its
+parsers do not yet accept binding expressions; Stage 0 still treats them as
+identifiers. The commands below exercise the implemented grammar, not the replacement.
 
 ## Checkout and prerequisites
 
@@ -175,6 +177,7 @@ bytes, including NUL and values above 127; they do not perform text conversion.
 | Static arrays | 1.9 | Recompile older artifacts; globals gain length metadata. |
 | Models, observers, Nix and CI | 1.9 | No additional syntax or artifact-format change. |
 | Syntax-only Stage 1 frontend | 1.9 | Provisional in-memory ASTs; no serialized AST format. |
+| Stage 1 `let`/`in` keyword tokens | 1.9 unchanged | Reserved only in Stage 1 input; no binding-expression grammar yet. |
 | Approved source-syntax replacement | 1.9 unchanged | Not implemented; no replacement grammar accepted yet. |
 
 The loader accepts only the current exact version, including for programs that do
