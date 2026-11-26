@@ -25,6 +25,7 @@ namespace kind {
     pub const int Let = 14;
     pub const int Binding = 15;
     pub const int Type = 16;
+    pub const int Record = 17;
 }
 
 namespace type_kind {
@@ -285,14 +286,14 @@ int binding_type() {
     return result;
 }
 
-// Provisional replacement slice: optionally annotated bindings and a full body.
-int let_expression(lexer::Token at) {
-    int result = make_node(kind::Let, op::None, at, -1, -1);
+// Let bindings and record fields share syntax, ordering and the same arena.
+int binding_list(lexer::Kind closing, Error missing_close) {
+    int first = -1;
     int last = -1;
-    while (failure == Error::None && current_kind != lexer::Kind::In) {
+    while (failure == Error::None && current_kind != closing) {
         lexer::Token name = look();
         if (name.kind != lexer::Kind::Name) {
-            if (name.kind == lexer::Kind::End) reject(Error::ExpectedIn, name);
+            if (name.kind == lexer::Kind::End) reject(missing_close, name);
             else reject(Error::ExpectedName, name);
             break;
         }
@@ -304,14 +305,31 @@ int let_expression(lexer::Token at) {
         expect(lexer::Kind::Semicolon, Error::ExpectedSemicolon);
         int binding = make_node(kind::Binding, op::None, name, value, annotation);
         if (binding == -1) break;
-        if (last == -1) lefts[result] = binding;
+        if (last == -1) first = binding;
         else nexts[last] = binding;
         last = binding;
     }
-    expect(lexer::Kind::In, Error::ExpectedIn);
+    expect(closing, missing_close);
+    if (failure != Error::None) return -1;
+    return first;
+}
+
+// Provisional replacement slice: optionally annotated bindings and a full body.
+int let_expression(lexer::Token at) {
+    int result = make_node(kind::Let, op::None, at, -1, -1);
+    int first = binding_list(lexer::Kind::In, Error::ExpectedIn);
     int body = expression(1);
     if (failure != Error::None) return -1;
+    lefts[result] = first;
     rights[result] = body;
+    return result;
+}
+
+int record_expression(lexer::Token at) {
+    int result = make_node(kind::Record, op::None, at, -1, -1);
+    int fields = binding_list(lexer::Kind::RightBrace, Error::ExpectedClose);
+    if (failure != Error::None) return -1;
+    lefts[result] = fields;
     return result;
 }
 
@@ -345,6 +363,9 @@ int primary() {
     } else if (at.kind == lexer::Kind::Let) {
         advance();
         result = let_expression(at);
+    } else if (at.kind == lexer::Kind::LeftBrace) {
+        advance();
+        result = record_expression(at);
     } else if (take(lexer::Kind::LeftParen)) {
         result = expression(1);
         expect(lexer::Kind::RightParen, Error::ExpectedClose);

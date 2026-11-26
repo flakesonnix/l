@@ -45,8 +45,8 @@ function rendered(name, tree) {
       { value: -Number(BigInt(tree.number)) });
     if (tree.kind === 'Bool') return expression('Bool', put(String(tree.bool)), String(tree.bool).length, { value: Number(tree.bool) });
     if (tree.kind === 'Text') { const raw = quote(tree.text); return expression('Text', put(raw), raw.length, { text: tree.text }); }
-    if (tree.kind === 'Let') {
-      const result = expression('Let', put('let'), 3); let last = null;
+    if (tree.kind === 'Let' || tree.kind === 'Record') {
+      const result = expression(tree.kind, put(tree.kind === 'Record' ? '{' : 'let'), tree.kind === 'Record' ? 1 : 3); let last = null;
       for (const binding of tree.bindings) {
         put(' '); const current = expression('Binding', put(binding.name), binding.name.length);
         if (binding.type) {
@@ -60,7 +60,9 @@ function rendered(name, tree) {
         if (last) last.next = current; else result.left = current;
         last = current;
       }
-      put(' in '); result.right = expr(tree.body); return result;
+      if (tree.kind === 'Record') put('}');
+      else { put(' in '); result.right = expr(tree.body); }
+      return result;
     }
     if (tree.kind === 'Name') {
       let first = null, last = null;
@@ -175,6 +177,7 @@ const empty = () => ({ kind: 'Empty' });
 const block = children => ({ kind: 'Block', children });
 const declaration = (type, options = {}) => ({ kind: 'Declaration', type, name: 'local', value: integer(1), ...options });
 const letValue = (value, options = {}) => ({ kind: 'Let', bindings: [{ name: 'x', value, ...options }], body: named('x') });
+const recordValue = (value, options = {}) => ({ kind: 'Record', bindings: [{ name: 'x', value, ...options }] });
 // Check resumed name prefixes with every precedence pair, independently reduced.
 const binaryLevels = { '=': 1, '||': 2, '&&': 3, '==': 4, '!=': 4, '<': 5, '>': 5, '<=': 5, '>=': 5,
   '+': 6, '-': 6, '*': 7, '/': 7, '%': 7 };
@@ -227,6 +230,18 @@ rendered('annotations in local initializers and for headers', block([
   { kind: 'For', init: letValue(integer(0), { type: 'Int' }), condition: letValue(bool(true), { type: 'Bool' }),
     step: letValue(named('unknown'), { type: 'Named', typeName: 'pkg::Step' }), body: empty() },
 ]));
+rendered('records in initializers, calls and returns', block([
+  declaration('Auto', { value: recordValue({ kind: 'Text', text: 'retained\0\xff' }, { type: 'String' }) }),
+  { kind: 'Expression', value: { kind: 'Call', left: named('f'), arguments: [recordValue(integer(1)), recordValue(integer(2))] } },
+  { kind: 'Return', value: { kind: 'Field', left: recordValue(letValue(integer(42))), field: 'x' } },
+]));
+good('bare braces remain a legacy statement block', '{x=1;}', statement('Block', 0, 1, {
+  body: statement('Expression', 1, 1, { expression: expression('Assign', 2, 1, { op: 'Assign',
+    left: expression('Name', 1, 1), right: expression('Integer', 3, 1, { value: -1 }) }) }),
+}));
+good('parenthesized record expression statement', '({x=1;});', statement('Expression', 0, 1, {
+  expression: expression('Record', 1, 1, { left: expression('Binding', 2, 1, { left: expression('Integer', 4, 1, { value: -1 }) }) }),
+}));
 for (const type of ['Int', 'Bool', 'Byte', 'String', 'Void', 'Auto', 'Named']) {
   for (const immutable of [false, true]) for (const array of [null, integer(3)]) {
     rendered(`declaration ${type} ${immutable} ${!!array}`,
@@ -381,12 +396,21 @@ for (const [input, marker, error, length] of [
   ['{"retained";return let x=; in x;}', '; in', 'ExpectedExpression', 1],
   ['{"retained";return let x:=1; in x;}', '=1', 'ExpectedType', 1],
   ['return let x:ns::=1; in x;', '=1', 'ExpectedName', 1],
+  ['{"retained";return {x=1};}', '};}', 'ExpectedSemicolon', 1],
+  ['return {x:=1;};', '=1', 'ExpectedType', 1],
 ]) bad(input, 'Expression', input.indexOf(marker), length, error);
 let returnLet = expression('Integer', 7 + 46 * 7, 1);
 for (let index = 45; index >= 0; --index) returnLet = expression('Let', 7 + index * 7, 3, { right: returnLet });
 good('maximum shared statement and let depth', 'return ' + 'let in '.repeat(46) + '0;',
   statement('Return', 0, 6, { expression: returnLet }));
 bad('return ' + 'let in '.repeat(47) + '0;', 'TooDeep', 7 + 47 * 7, 1, 'TooDeep');
+let returnRecord = expression('Integer', 7 + 46 * 3, 1);
+for (let index = 45; index >= 0; --index) returnRecord = expression('Record', 7 + index * 3, 1, {
+  left: expression('Binding', 8 + index * 3, 1, { left: returnRecord }),
+});
+good('maximum shared statement and record depth', 'return ' + '{x='.repeat(46) + '0' + ';}'.repeat(46) + ';',
+  statement('Return', 0, 6, { expression: returnRecord }));
+bad('return ' + '{x='.repeat(47) + '0' + ';}'.repeat(47) + ';', 'TooDeep', 7 + 47 * 3, 1, 'TooDeep');
 let deep = statement('Empty', 47, 1);
 for (let index = 46; index >= 0; --index) deep = statement('Block', index, 1, { body: deep });
 good('maximum statement depth', '{'.repeat(47) + ';' + '}'.repeat(47), deep);
@@ -603,6 +627,9 @@ for (const [input, status, error] of [
   ['break;', 0, ''], ['if(1)return unknown;', 0, ''],
   ['{ auto result=let x=42; in x; return let in result; }', 0, ''],
   ['return let answer:int=42; in answer;', 0, ''],
+  ['{ auto value={answer:int=42;}; return value.answer; }', 0, ''],
+  ['({answer=42;});', 0, ''],
+  ['return {x=1};', 65, "statement:1:12: error: expected ';' after binding\n"],
   ['let x:=1; in x;', 65, 'statement:1:7: error: expected binding type\n'],
   ['let x=1 in x;', 65, "statement:1:9: error: expected ';' after binding\n"],
   ['', 65, 'statement:1:1: error: expected expression\n'],

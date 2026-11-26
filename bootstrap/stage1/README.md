@@ -13,13 +13,14 @@ lexer over its own source is **not self-hosting**.
 
 The implementation sources and legacy examples below use **legacy bootstrap
 syntax**, the C-like grammar still compiled by Stage 0. Stage 1 input additionally
-accepts the provisional [let/in expression slice](#letin-expressions).
+accepts the provisional [let/in](#letin-expressions) and
+[record](#record-expressions) expression slices.
 The approved replacement is typed and Nix-inspired: declarative bindings,
 `let/in`, records and expression-oriented functions, with explicit modules.
-It is a breaking source migration, not a
-permanent dual grammar. The complete replacement grammar is not finalized or
-implemented; only the `let/in` expression slice is syntax-checked so far.
-These spellings are reserved in Stage 1 input, including in identifier positions;
+It is a breaking source migration, not a permanent dual grammar. The complete
+replacement grammar is not finalized or implemented; only the `let/in` and record
+expression slices are syntax-checked so far.
+`let`/`in` are reserved in Stage 1 input, including in identifier positions;
 Stage 0 still accepts them as ordinary identifiers.
 
 Static typing, eager left-to-right evaluation and the normative
@@ -52,6 +53,7 @@ make stage1
 ./build/l run build/stage1-lexer.lbc < bootstrap/stage1/lexer.l
 printf 'a = f(1, 2) + -3' | ./build/l run build/stage1-expression.lbc
 printf 'let answer: int = 42; in answer' | ./build/l run build/stage1-expression.lbc
+printf '{ answer: int = 42; }.answer' | ./build/l run build/stage1-expression.lbc
 printf '{ int sum=0; for(int i=0;i<3;i++) sum=sum+i; return sum; }' | ./build/l run build/stage1-statement.lbc
 printf 'module app.main; import std.io; import app.types::{Pair as P,};' | ./build/l run build/stage1-header.lbc
 ./build/l run build/stage1-function.lbc < examples/answer.l
@@ -174,8 +176,8 @@ format.
 ## Current expression parser contract
 
 `expressions.l` is another internal module, with no serialized AST format or new
-standard-library API. It supports provisional `let/in` expressions alongside the
-existing expression syntax during migration: literals,
+standard-library API. It supports provisional `let/in` and record expressions
+alongside the existing expression syntax during migration: literals,
 qualified names, grouping, prefix `+`/`-`/`!`, all binary operators, right-associative
 assignment, calls, positional struct literals, field/index access, postfix updates
 and `int(...)`/`byte(...)` conversions. Calls reject a trailing comma; struct
@@ -239,7 +241,7 @@ operands are accepted. Optional annotations record `int`, `bool`, `byte`, `strin
 `void`, `auto` or an unqualified/`::`-qualified type name. `void`/`auto` and
 unresolved names are syntax-only forms, not claims of semantic validity.
 Array/function type annotations, dotted/qualified binding names,
-destructuring, `inherit`, records and function-binding syntax are not part of this
+destructuring, `inherit` and function-binding syntax are not part of this
 slice. It does not finalize the rest of the replacement grammar or promise a
 permanent parallel grammar.
 
@@ -284,6 +286,48 @@ Each annotation additionally consumes one `Type` node and, for named types, one
 `Name` per path segment; annotations add no recursive parse level. Thus 682 flat
 primitive-annotated integer bindings plus a literal body exactly fill the same
 arena. Type-name chains are iterative and consume this arena, not a separate one.
+
+### Record expressions
+
+The provisional expression parser also accepts:
+
+```text
+record-expression := "{" binding* "}"
+```
+
+Fields use the same single-name, optional `: Type`, `= value;` syntax as let
+bindings. The final field's semicolon is required; commas are not separators.
+Empty records, nested records and `let` values, retained strings and postfix
+`.field` syntax are accepted. For example, `let value={answer:int=42;}; in
+value.answer` is syntax-checked without evaluating the input.
+
+`kind::Record` refers to its opening `{` token. Its `left` is the first field's
+`Binding` node, or -1; `right` is absent. Fields preserve source order through
+`Binding.next` and reuse the annotation/initializer links above. The record uses
+`op::None` and zero value/text metadata. Its own `next` can link argument siblings
+independently of its fields. Field access uses the existing `kind::Field` node.
+All nodes share the expression arena; there is no separate record storage pool.
+
+Bare braces in a **statement** position still introduce a legacy block, not a
+record expression. Use `({answer=42;});` for a record expression statement.
+Initializers, returns, arguments and other expression positions accept the braces
+directly. Legacy positional `Type{1,2}` struct syntax remains distinct during
+migration; this does not promise a permanent parallel grammar.
+
+No record type is inferred or created, no field value is evaluated, and no input
+record is allocated. Duplicate fields, unknown names, semantically invalid
+annotations and missing fields are not checked. This adds no record runtime, Nix
+laziness, `rec`/`inherit` directives, quoted/dynamic/dotted field definitions,
+spread/update syntax, destructuring or structural type semantics. Stage 0 cannot
+compile these records.
+
+Each record consumes one node plus its bindings, annotations and values. Fields
+are parsed iteratively, while nested values share the 48-level syntax budget with
+lets, statements and namespaces. A standalone expression fits 47 nested field
+values around a literal. A record with 1023 integer fields, or 682
+primitive-annotated integer fields, uses 2047 nodes; one postfix field access fills
+the 2048-node arena. Malformed/exhausted records use the existing first-error and
+whole-parse rollback rules, including retained string storage.
 
 ## Current statement and local-declaration contract
 
@@ -578,6 +622,10 @@ Annotation models check all seven written type kinds, mixed inferred/annotated
 bindings, qualified-name spans, malformed types, type-node/name-chain exhaustion,
 shared budgets across declarations and unchanged nesting limits. Large success
 and failure fixtures are isolated to stay within the existing VM instruction budget.
+Record models check empty/nested/annotated fields, order and independent argument
+links, retained strings, let composition, field-access precedence, delimiter and
+lexical failures, exact arena/depth limits, block/record disambiguation and shared
+budgets/rollback through statement and file parsers.
 Statement/file models check streaming handoff, shared depth and all-arena rollback
 when a binding fails after earlier declarations or retained strings.
 

@@ -48,6 +48,7 @@ const storage = (kind, type, options = {}) => ({ kind, type, name: 'value', valu
 const parameter = (type, options = {}) => ({ type, name: 'p', ...options });
 const local = (type, options = {}) => ({ kind: 'Declaration', type, name: 'local', value: integer(1), ...options });
 const letValue = (value, options = {}) => ({ kind: 'Let', bindings: [{ name: 'x', value, ...options }], body: named('x') });
+const recordValue = (value, options = {}) => ({ kind: 'Record', bindings: [{ name: 'x', value, ...options }] });
 
 // Independent trees are emitted with exact spans, not reparsed into an oracle.
 function rendered(name, tree, options = {}) {
@@ -73,8 +74,8 @@ function rendered(name, tree, options = {}) {
     if (tree.kind === 'Bool') { const text = String(tree.value); return enode('Bool', put(text), text.length, { value: Number(tree.value) }); }
     if (tree.kind === 'Name') return chain(tree.name, '::', enode);
     if (tree.kind === 'Text') { const text = quote(tree.text); return enode('Text', put(text), text.length, { text: tree.text }); }
-    if (tree.kind === 'Let') {
-      const result = enode('Let', put('let'), 3); let last = null;
+    if (tree.kind === 'Let' || tree.kind === 'Record') {
+      const result = enode(tree.kind, put(tree.kind === 'Record' ? '{' : 'let'), tree.kind === 'Record' ? 1 : 3); let last = null;
       for (const binding of tree.bindings) {
         put(' '); const current = enode('Binding', put(binding.name), binding.name.length);
         if (binding.type) {
@@ -86,7 +87,13 @@ function rendered(name, tree, options = {}) {
         if (last) last.next = current; else result.left = current;
         last = current;
       }
-      put(' in '); result.right = expr(tree.body); return result;
+      if (tree.kind === 'Record') put('}');
+      else { put(' in '); result.right = expr(tree.body); }
+      return result;
+    }
+    if (tree.kind === 'Field') {
+      put('('); const left = expr(tree.left); put(').');
+      return enode('Field', put(tree.field), tree.field.length, { left });
     }
     if (tree.kind === 'Chain') {
       let result = enode('Name', put('x'), 1);
@@ -511,6 +518,19 @@ rendered('annotated bindings retain strings and qualified types across declarati
     fn({ body: block([local('Auto', { value: letValue(named('unknown'), { type: 'Named', typeName: 'types::Item' }) }),
       { kind: 'Return', value: letValue(named('unknown'), { type: 'Void' }) }]) })]),
 ] });
+rendered('records retain fields and strings across declarations', { functions: [
+  storage('Constant', 'Auto', { value: recordValue(integer(42), { type: 'Int' }) }),
+  namespace('n', [storage('Static', 'Named', { typeName: 'Record', value: recordValue({ kind: 'Text', text: 'saved\0\xff' }, { type: 'String' }) }),
+    fn({ body: block([local('Auto', { value: recordValue(recordValue(named('unknown'), { type: 'Named', typeName: 'types::Item' })) }),
+      { kind: 'Return', value: { kind: 'Field', left: recordValue(letValue(integer(42))), field: 'x' } }]) })]),
+] });
+rendered('records fill the shared file expression arena', { functions: [
+  storage('Constant', 'Auto', { value: recordValue({ kind: 'Chain', count: 2045 }) }), fn(),
+] });
+const recordArenaOverflow = rendered('record arena overflow into signature', { functions: [
+  storage('Constant', 'Auto', { value: recordValue({ kind: 'Chain', count: 2045 }) }), fn({ type: 'Named', typeName: 'T' }),
+] });
+fixtures.pop(); bad(recordArenaOverflow.input, 'Expression', recordArenaOverflow.tree.items.next.typeName.start, 1, { expressionError: 'TooManyNodes' });
 rendered('binding annotations fill the shared file expression arena', { functions: [
   storage('Constant', 'Int', { value: letValue({ kind: 'Chain', count: 2043 }, { type: 'Int' }) }), fn(),
 ] });
@@ -525,6 +545,9 @@ for (const [text, error, marker, nested] of [
   ['const int result=let x:=1; in x;', 'Expression', '=1', { expressionError: 'ExpectedType' }],
   ['const string text="old"; int f(){return let x:ns::=1; in x;}', 'Statement', '=1',
     { statementError: 'Expression', expressionError: 'ExpectedName' }],
+  ['const auto value={x:=1;};', 'Expression', '=1', { expressionError: 'ExpectedType' }],
+  ['const string text="old"; int f(){return {x=;};}', 'Statement', ';};',
+    { statementError: 'Expression', expressionError: 'ExpectedExpression' }],
 ]) {
   const input = 'module m; ' + text;
   bad(input, error, input.indexOf(marker, 10), 1, nested);
@@ -538,6 +561,15 @@ const letDepthOverflow = rendered('overflow namespace, body and let depth', { fu
 fixtures.pop(); let letLeaf = letDepthOverflow.tree.items.items.body.body.expression;
 while (letLeaf.kind === 'Let') letLeaf = letLeaf.right;
 bad(letDepthOverflow.input, 'Statement', letLeaf.start, 1, { statementError: 'TooDeep', expressionError: 'TooDeep' });
+let nestedRecords = integer(0);
+for (let index = 0; index < 44; index++) nestedRecords = recordValue(nestedRecords);
+rendered('maximum namespace, body and record depth', { functions: [namespace('n', [fn({ body: block([{ kind: 'Return', value: nestedRecords }]) })])] });
+const recordDepthOverflow = rendered('overflow namespace, body and record depth', { functions: [namespace('n', [fn({
+  body: block([{ kind: 'Return', value: recordValue(nestedRecords) }]),
+})])] });
+fixtures.pop(); let recordLeaf = recordDepthOverflow.tree.items.items.body.body.expression;
+while (recordLeaf.kind === 'Record') recordLeaf = recordLeaf.left.left;
+bad(recordDepthOverflow.input, 'Statement', recordLeaf.start, 1, { statementError: 'TooDeep', expressionError: 'TooDeep' });
 for (const [text, error, marker, nested] of [
   ['const int =1;', 'ExpectedGlobalName', '='], ['static int =1;', 'ExpectedGlobalName', '='],
   ['const int x;', 'ExpectedGlobalInitializer', ';'], ['static int x;', 'ExpectedGlobalInitializer', ';'],
@@ -769,6 +801,7 @@ for (const [input, status, error] of [
   ['module m; int main(){for(;;);}', 0, ''],
   ['module m; const int result=let x=42; in x; int f(){return let in unknown;}', 0, ''],
   ['module m; int f(){return let answer:int=42; record:pkg::Item=unknown; in answer;}', 0, ''],
+  ['module m; const auto value={answer:int=42;}; int f(){return {nested={answer=unknown;};}.nested.answer;}', 0, ''],
   [readFileSync(resolve(root, 'examples/answer.l')), 0, ''],
   [readFileSync(resolve(root, 'examples/io_demo.l')), 0, ''],
   [readFileSync(driver), 0, ''],

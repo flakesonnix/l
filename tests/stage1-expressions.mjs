@@ -77,8 +77,8 @@ function rendered(name, tree) {
     if (tree.kind === 'Integer') return mark('Integer', tree.number, { value: -Number(BigInt(tree.number)) });
     if (tree.kind === 'Bool') return mark('Bool', String(tree.bool), { value: Number(tree.bool) });
     if (tree.kind === 'Text') return mark('Text', quote(tree.text), { text: tree.text });
-    if (tree.kind === 'Let') {
-      put('('); const result = mark('Let', 'let'); let last = null;
+    if (tree.kind === 'Let' || tree.kind === 'Record') {
+      put('('); const result = mark(tree.kind, tree.kind === 'Record' ? '{' : 'let'); let last = null;
       for (const binding of tree.bindings) {
         put(' '); const current = mark('Binding', binding.name);
         if (binding.type) {
@@ -92,7 +92,9 @@ function rendered(name, tree) {
         if (last) last.next = current; else result.left = current;
         last = current;
       }
-      put(' in '); result.right = render(tree.body); put(')'); return result;
+      if (tree.kind === 'Record') put('}');
+      else { put(' in '); result.right = render(tree.body); }
+      put(')'); return result;
     }
     if (tree.kind === 'Unary') {
       put('('); const result = mark('Unary', tree.operator, { op: operators[tree.operator] });
@@ -132,6 +134,7 @@ const integer = number => ({ kind: 'Integer', number: String(number) });
 const named = name => ({ kind: 'Name', name });
 const binding = (name, value, options = {}) => ({ name, value, ...options });
 const letIn = (bindings, body) => ({ kind: 'Let', bindings, body });
+const record = bindings => ({ kind: 'Record', bindings });
 for (const number of ['0', '0000', '42', '2147483647', '2147483648']) rendered(`integer ${number}`, integer(number));
 for (const bool of [false, true]) rendered(`bool ${bool}`, { kind: 'Bool', bool });
 rendered('qualified name', named('app::ns::item'));
@@ -169,6 +172,22 @@ rendered('let roots retain separate argument and binding links', { kind: 'Call',
   letIn([binding('a', integer(1)), binding('b', integer(2))], named('a')),
   letIn([binding('c', integer(3))], named('c')), integer(4),
 ] });
+rendered('empty record', record([]));
+rendered('record fields retain source order and strings', record([
+  binding('first', { kind: 'Text', text: 'first\0\xff' }, { type: 'String' }),
+  binding('second', { kind: 'Text', text: 'second\x80' }), binding('nested', record([binding('answer', integer(42))])),
+]));
+for (const type of Object.keys(typeValues)) rendered(`record field annotation ${type}`,
+  record([binding('value', named('unknown'), { type, typeName: 'pkg::types::Item' })]));
+rendered('records and lets compose without evaluating input', letIn([
+  binding('value', record([binding('answer', letIn([binding('seed', integer(42))], named('seed')))])),
+], { kind: 'Field', left: named('value'), field: 'answer' }));
+rendered('record roots retain separate argument and field links', { kind: 'Call', left: named('f'), arguments: [
+  record([binding('a', integer(1)), binding('b', integer(2))]), record([]), record([binding('c', integer(3))]),
+] });
+rendered('duplicate fields and unresolved references remain syntax only', record([
+  binding('x', named('missing')), binding('x', named('x'), { type: 'Void' }),
+]));
 const chain = 'f(1,g(2))[3].field++';
 const call = node('Call', 1, 1, { left: node('Name', 0, 1), right: node('Integer', 2, 1, { value: -1 }) });
 call.right.next = node('Call', 5, 1, { left: node('Name', 4, 1), right: node('Integer', 6, 1, { value: -2 }) });
@@ -197,6 +216,14 @@ good('let comments and byte locations', '\nlet/*x*/a\t=1;\r\nin//body\n a', node
 good('unparenthesized typed binding', 'let x:int=1; in x', node('Let', 0, 3, {
   left: node('Binding', 4, 1, { left: node('Integer', 10, 1, { value: -1 }), right: node('Type', 6, 3, { value: typeValues.Int }) }),
   right: node('Name', 16, 1),
+}));
+good('unparenthesized record access and precedence', '{x=1;}.x+2*3', node('Binary', 8, 1, { op: 'Plus',
+  left: node('Field', 7, 1, { left: node('Record', 0, 1, {
+    left: node('Binding', 1, 1, { left: node('Integer', 3, 1, { value: -1 }) }),
+  }) }), right: node('Binary', 10, 1, { op: 'Star', left: node('Integer', 9, 1, { value: -2 }), right: node('Integer', 11, 1, { value: -3 }) }),
+}));
+good('record comments and byte locations', '\n{/*field*/x\r\n=1;\n}', node('Record', 1, 1, {
+  left: node('Binding', 11, 1, { left: node('Integer', 15, 1, { value: -1 }) }),
 }));
 let state = 0xc172e49b;
 function random(limit) { state = (Math.imul(state, 1664525) + 1013904223) >>> 0; return state % limit; }
@@ -232,6 +259,16 @@ for (let index = 0; index < 32; ++index) {
   rendered(`generated annotated bindings ${index}`, letIn(Array.from({ length: index % 4 + 1 }, (_, part) =>
     binding(`v${part}`, tree(2), { type: types[(index + part) % types.length], typeName: ['T', 'ns::T', 'pkg::nested::T'][index % 3] })), tree(2)));
 }
+for (let index = 0; index < 48; ++index) {
+  const types = Object.keys(typeValues);
+  const value = record(Array.from({ length: index % 4 }, (_, part) => binding(`f${part}`, tree(2),
+    part % 2 ? { type: types[(index + part) % types.length], typeName: 'types::Item' } : {})));
+  const contexts = [value, { kind: 'Field', left: value, field: 'member' },
+    { kind: 'Call', left: named('f'), arguments: [value, tree(1)] },
+    letIn([binding('value', value)], named('value')),
+    record([binding('nested', value)]), { kind: 'Index', left: value, right: integer(0) }];
+  rendered(`generated record context ${index}`, contexts[index % contexts.length]);
+}
 for (const [input, error, marker] of [
   ['', 'ExpectedExpression', ''], [')', 'ExpectedExpression', ')'], ['+', 'ExpectedExpression', ''],
   ['a b', 'TrailingInput', 'b'], ['a;', 'TrailingInput', ';'], ['a::', 'ExpectedName', ''],
@@ -255,6 +292,19 @@ for (const [input, error, marker] of [
 ]) {
   const start = marker ? input.indexOf(marker) : input.length;
   const length = marker === '::' ? 2 : marker && /^[a-z0-9]/.test(marker) ? (/^[a-z0-9]+/.exec(marker)[0].length) : undefined;
+  bad(input, error, start, length);
+}
+for (const [input, error, marker] of [
+  ['{', 'ExpectedClose', ''], ['{x=1;', 'ExpectedClose', ''], ['{x', 'ExpectedAssign', ''],
+  ['{x 1;}', 'ExpectedAssign', '1'], ['{x=}', 'ExpectedExpression', '}'], ['{x=1}', 'ExpectedSemicolon', '}'],
+  ['{x=1,y=2;}', 'ExpectedSemicolon', ','], ['{x=1;;}', 'ExpectedName', ';;'],
+  ['{int x=1;}', 'ExpectedName', 'int'], ['{x.y=1;}', 'ExpectedAssign', '.'],
+  ['{x::y=1;}', 'ExpectedAssign', '::'], ['{x:=1;}', 'ExpectedType', '='],
+  ['{x:ns::=1;}', 'ExpectedName', '='], ['{x={y=1;};', 'ExpectedClose', ''],
+  ['{x=let in 1}', 'ExpectedSemicolon', '}'], ['{x=1;}.', 'ExpectedName', ''],
+]) {
+  const start = marker ? input.indexOf(marker) + (marker === ';;' ? 1 : 0) : input.length;
+  const length = marker === '::' ? 2 : marker && /^[a-z]/.test(marker) ? /^[a-z]+/.exec(marker)[0].length : undefined;
   bad(input, error, start, length);
 }
 for (const [input, error, marker] of [
@@ -283,6 +333,9 @@ bad('let x="retained"; in +', 'ExpectedExpression');
 bad('let x:@', 'Lexical', 6, 1, 'UnsupportedCharacter');
 bad('let x:ns::@', 'Lexical', 10, 1, 'UnsupportedCharacter');
 bad('let x:int=@', 'Lexical', 10, 1, 'UnsupportedCharacter');
+bad('{@}', 'Lexical', 1, 1, 'UnsupportedCharacter');
+bad('{x=@}', 'Lexical', 3, 1, 'UnsupportedCharacter');
+bad('{x="retained";y="\\q";}', 'Lexical', 16, 3, 'UnsupportedEscape');
 good('maximum parenthesis depth', '('.repeat(47) + '1' + ')'.repeat(47), node('Integer', 47, 1, { value: -1 }));
 bad('('.repeat(48) + '1' + ')'.repeat(48), 'TooDeep', 48);
 let deep = node('Bool', 47, 4, { value: 1 });
@@ -323,6 +376,18 @@ for (let index = 46; index >= 0; --index) {
 }
 good('annotations share the existing initializer depth limit', typedInput, typedTree);
 bad('let x:int='.repeat(48) + '0' + '; in 0'.repeat(48), 'TooDeep', 48 * 10);
+let nestedRecord = node('Integer', 47 * 3, 1);
+for (let index = 46; index >= 0; --index) nestedRecord = node('Record', index * 3, 1, {
+  left: node('Binding', index * 3 + 1, 1, { left: nestedRecord }),
+});
+good('maximum nested record depth', '{x='.repeat(47) + '0' + ';}'.repeat(47), nestedRecord);
+bad('{x='.repeat(48) + '0' + ';}'.repeat(48), 'TooDeep', 48 * 3);
+let typedRecord = node('Integer', 47 * 7, 1);
+for (let index = 46; index >= 0; --index) typedRecord = node('Record', index * 7, 1, {
+  left: node('Binding', index * 7 + 1, 1, { left: typedRecord, right: node('Type', index * 7 + 3, 3, { value: typeValues.Int }) }),
+});
+good('maximum annotated record depth', '{x:int='.repeat(47) + '0' + ';}'.repeat(47), typedRecord);
+bad('{x:int='.repeat(48) + '0' + ';}'.repeat(48), 'TooDeep', 48 * 7);
 let large = node('Name', 0, 1);
 for (let index = 0; index < 2047; ++index) large = node('Postfix', 1 + index * 2, 2, { op: 'Increment', left: large });
 good('maximum arena', 'x' + '++'.repeat(2047), large);
@@ -366,6 +431,11 @@ for (let count = 2044; count <= 2048; ++count) {
   if (count === 2048) { at = bound.right.left; while (at.right) at = at.right; }
   bad(fixture.input, 'TooManyNodes', at.start, at.length);
 }
+for (const [count, typed] of [[1023, false], [682, true]]) {
+  const fields = Array.from({ length: count }, () => binding('x', integer(0), typed ? { type: 'Int' } : {}));
+  rendered(`full record arena and postfix access ${typed}`, { kind: 'Field', left: record(fields), field: 'x' });
+}
+bad('{' + 'x=0;'.repeat(1024) + '}', 'TooManyNodes', 1 + 1023 * 4);
 
 function flatten(tree) {
   const nodes = [], pending = [tree], ids = new Map();
@@ -482,6 +552,11 @@ for (const [input, status, error] of [
   ['let x=42; in x', 0, ''], ['let in unknown(42)', 0, ''],
   ['f(let a=1; in a, let b=2; in b)', 0, ''],
   ['let answer:int=42; text:string="value"; item:pkg::Item=unknown; in answer', 0, ''],
+  ['{}', 0, ''], ['{answer:int=42;}.answer', 0, ''],
+  ['let value={answer=42;}; in value.answer', 0, ''],
+  ['f({a=1;}, {b={};})', 0, ''], ['{x=let in 1;}', 0, ''],
+  ['{x=1;', 65, 'expression:1:6: error: expected closing delimiter\n'],
+  ['{x:=1;}', 65, 'expression:1:4: error: expected binding type\n'],
   ['let', 65, "expression:1:4: error: expected 'in' after bindings\n"],
   ['let x 1; in x', 65, "expression:1:7: error: expected '=' after binding\n"],
   ['let x:', 65, 'expression:1:7: error: expected binding type\n'],
