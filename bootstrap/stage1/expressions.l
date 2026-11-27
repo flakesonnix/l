@@ -370,6 +370,19 @@ int list_type(lexer::Token at) {
     return result;
 }
 
+// Parse one binding from the current name; callers own depth and rollback.
+pub int parse_binding() {
+    if (failure != Error::None) return -1;
+    lexer::Token name = look();
+    expect(lexer::Kind::Name, Error::ExpectedName);
+    int annotation = -1;
+    if (take(lexer::Kind::Colon)) annotation = annotated_type();
+    expect(lexer::Kind::Assign, Error::ExpectedAssign);
+    int value = expression(1);
+    expect(lexer::Kind::Semicolon, Error::ExpectedSemicolon);
+    return make_node(kind::Binding, op::None, name, value, annotation);
+}
+
 // Let bindings and record value fields share syntax, ordering and the same arena.
 int binding_list(lexer::Kind closing, Error missing_close) {
     int first = -1;
@@ -381,13 +394,7 @@ int binding_list(lexer::Kind closing, Error missing_close) {
             else reject(Error::ExpectedName, name);
             break;
         }
-        advance();
-        int annotation = -1;
-        if (take(lexer::Kind::Colon)) annotation = annotated_type();
-        expect(lexer::Kind::Assign, Error::ExpectedAssign);
-        int value = expression(1);
-        expect(lexer::Kind::Semicolon, Error::ExpectedSemicolon);
-        int binding = make_node(kind::Binding, op::None, name, value, annotation);
+        int binding = parse_binding();
         if (binding == -1) break;
         if (last == -1) first = binding;
         else nexts[last] = binding;

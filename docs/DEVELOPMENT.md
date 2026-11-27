@@ -16,6 +16,9 @@ annotations, recursive `fn(int): int` function types, `{ answer: int; }` record
 types and `[int]` list types, without resolving, typing or evaluating them. Stage 0
 still treats `let`/`in`/`then`/`fn` as identifiers and cannot compile these
 provisional expressions.
+Module/namespace files additionally accept provisional `[pub] let name: Type = value;`
+bindings, with optional annotations and no `in` body. They share the same syntax-only
+parsers and resource limits; legacy declarations remain unchanged.
 The commands below exercise the implemented grammar, not a complete replacement.
 
 ## Checkout and prerequisites
@@ -191,6 +194,7 @@ bytes, including NUL and values above 127; they do not perform text conversion.
 | Stage 1 record type annotations | 1.9 unchanged | Named field syntax descriptors; shared limits, no structural type checking. |
 | Stage 1 list expressions | 1.9 unchanged | Syntax-only ordered elements/indexing; no runtime allocation. |
 | Stage 1 list type annotations | 1.9 unchanged | Recursive element type descriptors; shared limits, no type checking. |
+| Stage 1 module/namespace bindings | 1.9 unchanged | Provisional `[pub] let name [:type] = value;`; syntax only, no evaluation/storage. |
 | Complete source-syntax replacement | 1.9 unchanged | Not implemented; Stage 0 still accepts only legacy syntax. |
 
 The loader accepts only the current exact version, including for programs that do

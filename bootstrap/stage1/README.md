@@ -2,8 +2,8 @@
 
 These are the first L-written implementation slices. Stage 0 compiles them to
 existing **1.9 bytecode**, and the Stage 0 VM executes them. The file parser accepts
-headers, functions, aliases, module constants, static storage and namespaces;
-struct/enum declarations remain unimplemented.
+headers, functions, aliases, module constants, static storage, provisional `let`
+bindings and namespaces; struct/enum declarations remain unimplemented.
 There is no semantic checker, code generator or complete compiler yet. The
 statement parser includes local declarations; the separate header driver handles
 module/import prefixes only. Running a
@@ -18,11 +18,13 @@ accepts the provisional [let/in](#letin-expressions), [record](#record-expressio
 plus provisional typed [function expressions](#function-expressions), including nested
 [function](#function-types), [record](#record-types) and [list](#list-types) type
 annotations.
+Module/namespace files also support provisional
+[file bindings](#provisional-file-bindings).
 The approved replacement is typed and Nix-inspired: declarative bindings,
 `let/in`, records and expression-oriented functions, with explicit modules.
 It is a breaking source migration, not a permanent dual grammar. The complete
-replacement grammar is not finalized or implemented; only these expression slices
-are syntax-checked so far.
+replacement grammar is not finalized or implemented; these expression and
+file-binding slices are syntax-checked so far.
 `let`/`in`/`then`/`fn` are reserved in Stage 1 input, including in identifier
 positions; Stage 0 still accepts them as ordinary identifiers.
 
@@ -45,7 +47,7 @@ silent on success; none prints tokens or an AST.
 | `expression_main.l` | `stage1-expression.lbc` | Exactly one expression, without a trailing semicolon. |
 | `statement_main.l` | `stage1-statement.lbc` | Exactly one statement or block, including local declarations. |
 | `header_main.l` | `stage1-header.lbc` | A module declaration and imports only, without a body. |
-| `function_main.l` | `stage1-function.lbc` | A module/import header and supported declarations, including namespaces, aliases and globals; no struct/enum definitions. |
+| `function_main.l` | `stage1-function.lbc` | A module/import header and supported declarations, including namespaces, aliases, globals and provisional `let` bindings; no struct/enum definitions. |
 
 From the repository root:
 
@@ -66,6 +68,7 @@ printf 'module app.main; import std.io; import app.types::{Pair as P,};' | ./bui
 ./build/l run build/stage1-function.lbc < examples/answer.l
 printf 'module app.main; pub using Count=int; namespace math{pub Count answer(){return 42;}}' | ./build/l run build/stage1-function.lbc
 printf 'module app.data; pub const int answer=42; namespace buffers{static byte data[8];}' | ./build/l run build/stage1-function.lbc
+printf 'module app.main; pub let answer: int = 42; namespace math{pub let inc = fn(x: int): int => x+1;}' | ./build/l run build/stage1-function.lbc
 node tests/stage1.mjs ./build/l
 node tests/stage1-expressions.mjs ./build/l
 node tests/stage1-statements.mjs ./build/l
@@ -233,6 +236,10 @@ Balanced `enter()`/`leave()` calls share the syntax-depth budget. Streaming call
 must check diagnostics and call `discard()` on failure; unlike standalone
 `parse()`, intermediate streaming operations are not whole-input transactions.
 `statements::parse()` owns that transaction and hides both arenas on failure.
+Internal `parse_binding()` parses one `name [:type] = expression;` from the current
+name token, returning an expression `Binding` node without requiring EOF or
+resetting arenas. Let/record parsers and provisional file declarations share it;
+its caller owns the enclosing depth level and rollback.
 
 ### Let/in expressions
 
@@ -261,8 +268,9 @@ operators, up to the surrounding delimiter. Thus `1 + let in 2 + 3` has a `Let`
 right operand whose body is `2 + 3`. Parenthesize the entire `let` expression to
 apply a following operator or postfix access to its result instead of its body.
 Statement/file parsers use this same streaming expression parser for initializers,
-array lengths, returns, conditions and other expression positions; their outer
-declaration and statement syntax remains legacy bootstrap syntax.
+array lengths, returns, conditions and other expression positions. Legacy
+declaration/statement syntax is unchanged; provisional file bindings below also
+reuse this binding parser, without introducing a new local-statement form.
 
 - `kind::Let` refers to the `let` token. Its `left` is the first binding, or -1;
   its `right` is the body expression.
@@ -461,8 +469,9 @@ following operators/calls belong to its body. Such calls are syntax-checked only
 
 These are expression-arena nodes, not function-file declaration/parameter IDs.
 Function expressions do not consume the file parser's 256-function declaration
-budget. Their enclosing declaration/statement syntax stays legacy; file-level
-`const auto callback=fn():int=>42;` is syntax-valid, not a Stage 0 program.
+budget. Both legacy `const auto callback=fn():int=>42;` and provisional file-level
+`let callback=fn():int=>42;` are syntax-valid, not Stage 0 programs. Legacy statement
+and declaration syntax is unchanged.
 
 No input function value, closure or capture environment is allocated. Names,
 captures, arity, annotations and return/body compatibility are not checked; bodies
@@ -742,7 +751,8 @@ For example, unknown named types, `void`/`auto` parameters, duplicate signatures
 and `break` outside a loop remain syntax-valid.
 
 The separate function arena permits **1024 nodes** (including the root,
-namespaces, parameters, aliases and globals), with **256 functions** per file.
+namespaces, parameters, aliases, globals and provisional bindings), with **256
+functions** per file.
 Other declaration kinds do not count as functions. Header, statement and expression
 arenas retain their existing limits; their budgets cover the entire file, **not
 each function separately**. Named declaration types also use expression
@@ -752,7 +762,7 @@ budget as nested statements/expressions. Thus 48 nested empty namespaces fit, or
 47 around an empty function block; the next level reports a normal diagnostic.
 
 Each function `Node` records its integer `kind` (`Module`, `Function`, `Parameter`,
-`Namespace`, `Alias`, `Constant`, `Static`),
+`Namespace`, `Alias`, `Constant`, `Static`, `Binding`),
 associated token's start/length/line/column, `declared_type`, `type_name`,
 `name_start`/`name_length`, `exported`, `external`, `immutable`, and the links below:
 
@@ -779,6 +789,12 @@ associated token's start/length/line/column, `declared_type`, `type_name`,
   `external` is false. `expression` is a scalar initializer's **expression-arena**
   ID, or -1 for an array. `array` is a static array length's **expression-arena**
   ID, or -1 for a scalar. `header`, `items` and `body` are absent.
+- A provisional file `Binding` records its name span and `exported` flag. Its
+  `expression` is an **expression-arena `Binding` node**, not the initializer
+  directly: that node's `left` is the initializer and `right` is its optional
+  `Type`. `declared_type` is `Invalid`, `type_name` and other links are absent;
+  `external`/`immutable` are false. The expression binding's `next` is absent.
+  The associated file token is the leading `let` or `pub`.
 - Other node kinds have absent `expression`/`array` links. All previous fields
   retain their meaning; these two appended links are internal AST data, not a
   new serialized format.
@@ -795,6 +811,52 @@ signatures, bodies and retained strings. `diagnostic()` records the first file,
 header, statement or expression failure with nested error kinds, lexer error and
 source location. Replay resets every failure and arena. Diagnostics still reflect
 streaming detection rather than Stage 0's full-file lexical prepass.
+
+### Provisional file bindings
+
+The replacement slice adds one optionally annotated binding per declaration at
+module or namespace scope:
+
+```text
+file-binding := "pub"? "let" identifier (":" type)? "=" expression ";"
+```
+
+For example, `module app.main; pub let answer:int=42;` or
+`namespace math{pub let inc:fn(int):int=fn(x:int):int=>x+1;}`. The existing explicit
+module/import header is still required and imports must precede declarations.
+Bindings can coexist with legacy functions, aliases, constants and statics during
+migration, including nested/reopened namespaces. `pub` is recorded per binding,
+never inherited from a namespace. There is no `extern`/`const`/`static` modifier on
+this form, no qualified/dotted/destructured binding name, and no array declarator.
+
+Each declaration has its own `let` and mandatory initializer/semicolon, with no
+`in` body. An initializer can itself be a complete `let … in` expression. All
+provisional primitive/named/function/record/list annotations are supported here;
+legacy signature/alias/declaration type grammar stays unchanged. This does not add
+a local declaration form: in a statement/expression position, `let x=42;` still
+requires an `in` body. Use the function-file driver, not the header-only driver.
+
+A file `kind::Binding` (8) uses one declaration-arena node and refers to one
+expression `Binding` node plus its initializer/type children. The two arenas have
+distinct ID spaces. There is no duplicate name-chain node or new AST field/format.
+`immutable=false` leaves the legacy `const` flag unused; it does not establish
+mutability semantics for provisional bindings. Separate file `next` links preserve
+declaration order without linking expression bindings from different declarations.
+
+File bindings share all existing file budgets. They do not count as function
+declarations or use statement nodes, even when their initializer is a function
+expression. Thus 1023 unannotated literal bindings fill the 1024-node declaration
+arena and use 2046 expression nodes. Each active binding owns one shared syntax
+level around its annotation/initializer. A literal initializer uses another level,
+so 46 surrounding namespaces fit; at 47, the initializer exceeds the 48-level
+budget. The entry/type/initializer limits and all arena failures report normal
+diagnostics and hide all four arenas, including earlier declarations and strings.
+
+This is syntax-only, not a finalized replacement module grammar. No names are
+resolved, duplicate/forward/recursive bindings checked, annotations type-checked,
+values evaluated or input storage allocated. `pub` does not perform export lookup,
+and no function value or capture environment is created. The intended language
+remains statically typed and eager; Stage 0 and bytecode 1.9 remain unchanged.
 
 ### Namespace syntax and limits
 
@@ -936,6 +998,13 @@ descriptors, independent parameter/element links, trivia, malformed constructors
 and lexical failures. Exact shared-depth and arena boundaries include root and
 element-type allocation failures, later statements/signatures and rollback after
 earlier strings. Legacy list-typed declarations/aliases remain rejected.
+File-binding models check optional primitive/named/compound annotations, independent
+declaration/expression links, raw names, visibility flags, mixed legacy declarations,
+nested/reopened namespaces, strings, duplicates and unresolved references. They
+exercise streaming binding handoff, malformed declarations, all-arena rollback,
+exact declaration/expression/depth limits and independence from function/statement
+budgets. The largest fixture uses wider generated assertion chunks and one parse
+per VM run to stay within unchanged bootstrap function/instruction limits.
 Statement/file models check streaming handoff, shared depth and all-arena rollback
 when a binding fails after earlier declarations or retained strings.
 

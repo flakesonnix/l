@@ -17,6 +17,7 @@ namespace kind {
     pub const int Alias = 5;
     pub const int Constant = 6;
     pub const int Static = 7;
+    pub const int Binding = 8;
 }
 pub enum Error { None, Header, Statement, Expression, ExpectedType, ExpectedName,
                  ExpectedOpen, ExpectedClose, ExpectedBody, ExpectedSemicolon,
@@ -304,6 +305,22 @@ int global_declaration(lexer::Token start, bool exported, bool is_static) {
     }
     return result;
 }
+int binding_declaration(lexer::Token start, bool exported) {
+    if (!expressions::enter()) { ok(); return -1; }
+    take(lexer::Kind::Let);
+    int binding = expressions::parse_binding();
+    expressions::leave();
+    if (!ok()) return -1;
+    expressions::Node name = expressions::node(binding);
+    int result = make_node(kind::Binding, start);
+    if (result != -1) {
+        name_starts[result] = name.start;
+        name_lengths[result] = name.length;
+        exports[result] = exported;
+        initializers[result] = binding;
+    }
+    return result;
+}
 int declaration() {
     if (!ok()) return -1;
     lexer::Token start = current();
@@ -313,6 +330,7 @@ int declaration() {
         return namespace_declaration();
     }
     if (take(lexer::Kind::Using)) return alias_declaration(start, exported);
+    if (ok() && current().kind == lexer::Kind::Let) return binding_declaration(start, exported);
     bool is_static = take(lexer::Kind::Static);
     if (is_static || take(lexer::Kind::Const)) return global_declaration(start, exported, is_static);
     if (ok() && (current().kind == lexer::Kind::Module || current().kind == lexer::Kind::Import)) {

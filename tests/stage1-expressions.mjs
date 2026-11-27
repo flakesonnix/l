@@ -676,6 +676,7 @@ bad('let @', 'Lexical', 4, 1, 'UnsupportedCharacter');
 bad('let x=@', 'Lexical', 6, 1, 'UnsupportedCharacter');
 bad('let x="ok"; in "\\q"', 'Lexical', 15, 3, 'UnsupportedEscape');
 bad('let x="retained"; in +', 'ExpectedExpression');
+bad('let x=42;', 'ExpectedIn');
 bad('let x:@', 'Lexical', 6, 1, 'UnsupportedCharacter');
 bad('let x:ns::@', 'Lexical', 10, 1, 'UnsupportedCharacter');
 bad('let x:int=@', 'Lexical', 10, 1, 'UnsupportedCharacter');
