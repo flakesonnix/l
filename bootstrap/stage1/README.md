@@ -16,7 +16,8 @@ syntax**, the C-like grammar still compiled by Stage 0. Stage 1 input additional
 accepts the provisional [let/in](#letin-expressions), [record](#record-expressions),
 [list](#list-expressions) and [conditional](#conditional-expressions) expressions,
 plus provisional typed [function expressions](#function-expressions), including nested
-[function](#function-types) and [record](#record-types) type annotations.
+[function](#function-types), [record](#record-types) and [list](#list-types) type
+annotations.
 The approved replacement is typed and Nix-inspired: declarative bindings,
 `let/in`, records and expression-oriented functions, with explicit modules.
 It is a breaking source migration, not a permanent dual grammar. The complete
@@ -59,7 +60,7 @@ printf '{ answer: int = 42; }.answer' | ./build/l run build/stage1-expression.lb
 printf 'if true then 42 else 0' | ./build/l run build/stage1-expression.lbc
 printf 'let inc: fn(int): int = fn(x: int): int => x+1; in inc(41)' | ./build/l run build/stage1-expression.lbc
 printf 'let value: { answer: int; } = { answer=42; }; in value.answer' | ./build/l run build/stage1-expression.lbc
-printf 'let values = [20, 22,]; in values[0] + values[1]' | ./build/l run build/stage1-expression.lbc
+printf 'let values: [int] = [20, 22,]; in values[0] + values[1]' | ./build/l run build/stage1-expression.lbc
 printf '{ int sum=0; for(int i=0;i<3;i++) sum=sum+i; return sum; }' | ./build/l run build/stage1-statement.lbc
 printf 'module app.main; import std.io; import app.types::{Pair as P,};' | ./build/l run build/stage1-header.lbc
 ./build/l run build/stage1-function.lbc < examples/answer.l
@@ -240,16 +241,17 @@ This provisional syntax-only slice accepts:
 ```text
 let-expression := "let" binding* "in" expression
 binding        := identifier (":" type)? "=" expression ";"
-type           := primitive | identifier ("::" identifier)* | function-type | record-type
+type           := primitive | identifier ("::" identifier)* | function-type | record-type | list-type
 ```
 
 Bindings are single unqualified names, each with an initializer and mandatory
 semicolon. Empty binding lists, nested `let` values/bodies and normal expression
 operands are accepted. Optional annotations record `int`, `bool`, `byte`, `string`,
-`void`, `auto`, an unqualified/`::`-qualified name, or a function/record type below.
+`void`, `auto`, an unqualified/`::`-qualified name, or a function/record/list type
+below.
 `void`/`auto` and unresolved names are syntax-only forms, not claims of semantic
 validity.
-Array type annotations, dotted/qualified binding names,
+Fixed-length array type annotations, dotted/qualified binding names,
 destructuring, `inherit` and function-declaration sugar are not part of this
 slice. It does not finalize the rest of the replacement grammar or promise a
 permanent parallel grammar.
@@ -268,10 +270,11 @@ declaration and statement syntax remains legacy bootstrap syntax.
   allocating an extra `Name` node. Its `left` is its initializer; `right` is its
   optional `Type` node, or -1. `next` links the next binding in source order.
 - `kind::Type` refers to the primitive keyword, first named-type token,
-  function-type `fn` or record-type `{`. Its `value` is an expressions-module
-  `type_kind` tag (`Int`, `Bool`, `Byte`, `String`, `Void`, `Auto`, `Named`,
-  `Function` or `Record`). Named types use `left` for their existing `Name` chain;
-  primitives leave it absent. Function and record type child links are below;
+  function-type `fn`, record-type `{` or list-type `[`. Its `value` is an
+  expressions-module `type_kind` tag (`Int`, `Bool`, `Byte`, `String`, `Void`,
+  `Auto`, `Named`, `Function`, `Record` or `List`). Named types use `left` for their
+  existing `Name` chain; primitives leave it absent. Function, record and list
+  type child links are below;
   only function types use `right`, for their result. `Type.next` links function-type
   parameter siblings only. Other metadata is zero apart from the token span/location.
   This does not resolve a type or check that the initializer has that type.
@@ -374,8 +377,9 @@ Malformed lists and exhausted limits retain the first diagnostic and follow the
 same whole-parse rollback rules, including strings.
 
 No input list is allocated or evaluated, and indexing is never executed. Element
-types, homogeneity, bounds and index types are not checked. This adds no list type
-annotations, comprehensions, spread/range syntax, concatenation or legacy array
+types, homogeneity, bounds and index types are not checked. Written list type
+annotations are recorded separately below, not inferred from elements. This adds
+no comprehensions, spread/range syntax, concatenation or legacy array
 initializers. The spelling is provisional, not Nix's whitespace-list grammar;
 the intended language stays statically typed and eager. Stage 0 and bytecode 1.9
 remain unchanged.
@@ -484,8 +488,8 @@ arrow or body:
 function-type := "fn" "(" (type ("," type)*)? ")" ":" type
 ```
 
-Parameter types are anonymous, comma-separated and may themselves be function
-or record types. A result type is mandatory. Empty parameter lists and nested
+Parameter types are anonymous, comma-separated and may themselves be function,
+record or list types. A result type is mandatory. Empty parameter lists and nested
 result types are accepted: `fn(int):fn(bool):string` has a function result. Names,
 defaults, trailing commas, array types, generic arguments and parenthesized type
 grouping are not part of this slice.
@@ -529,7 +533,7 @@ type-field  := identifier ":" type ";"
 ```
 
 Empty record types, single unqualified field names and nested primitive, named,
-function or record types are accepted. For example,
+function, record or list types are accepted. For example,
 `let value:{answer:int;}={answer=42;}; in value.answer` records a written shape,
 and `fn(x:{value:int;}):{value:int;}=>x` records record-typed parameters/results.
 These are syntax descriptors, not inferred or checked structural types.
@@ -564,6 +568,45 @@ to the last field too. Missing field semicolons report `expected ';' after type
 field`; first errors, retained strings and whole-parse rollback follow the existing
 contract. No input records are allocated or evaluated, and Stage 0/bytecode stay
 unchanged.
+
+### List types
+
+List type annotations reuse brackets in a type context, with exactly one mandatory
+element type rather than an expression sequence:
+
+```text
+list-type := "[" type "]"
+```
+
+Element types can be primitive, qualified named, function, record or nested list
+types. For example, `let values:[int]=[20,22]; in values[0]+values[1]` records a
+written element type. `fn(xs:[{value:int;}]):[[int]]=>[[1]]` composes record and
+nested-list descriptors with a function signature. All expression-side annotations
+use the same parser, including record type fields and function type
+parameters/results. Legacy declaration, alias and parameter type grammar stays
+unchanged.
+
+A list type is one `kind::Type` node with `type_kind::List` (10) in `value`,
+referring to its opening `[`. `left` is its mandatory element `Type`, `right` is
+absent, and its own `next` may link function-type parameter siblings. The element
+descriptor's `next` is absent. Other metadata follows the existing type contract;
+these are not `kind::List` value nodes or a new serialized/runtime type format.
+
+Every list-type constructor enters/leaves the same 48-level syntax budget as
+function/record types and surrounding expressions, statements and namespaces.
+Primitive/named types retain their previous depth behavior. Thus 47 nested list
+types around a primitive fit inside a standalone let expression; the 48th fails
+normally. Each constructor uses one shared arena node plus its element's type
+nodes. A let binding with a function type taking 1021 `[int]` parameters, a
+primitive result, literal initializer and name body fills the 2048-node arena.
+
+Empty `[]`, multiple element types, trailing commas, length expressions,
+parenthesized type grouping and type qualifiers are not supported. An empty list
+value is still `[]`; an empty list type is not accepted. No element compatibility,
+homogeneity, `void`/`auto` legality, type equivalence or initializer compatibility
+is checked. No input list is allocated or executed. First diagnostics, copied
+strings and whole-parse rollback follow the existing contract. Stage 0 arrays and
+bytecode 1.9 remain unchanged.
 
 ## Current statement and local-declaration contract
 
@@ -888,6 +931,11 @@ nested values, independent element/argument links, copied strings, trivia and
 postfix indexing. Exact arena/depth boundaries include nested empty lists,
 index-node exhaustion, shared statement/namespace limits and rollback after
 strings or in later declarations. No input list or index is evaluated.
+List-type models check all primitive/named elements, nested function/record/list
+descriptors, independent parameter/element links, trivia, malformed constructors
+and lexical failures. Exact shared-depth and arena boundaries include root and
+element-type allocation failures, later statements/signatures and rollback after
+earlier strings. Legacy list-typed declarations/aliases remain rejected.
 Statement/file models check streaming handoff, shared depth and all-arena rollback
 when a binding fails after earlier declarations or retained strings.
 

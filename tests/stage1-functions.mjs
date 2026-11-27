@@ -54,6 +54,7 @@ const functionValue = (parameters, body, result = { type: 'Int' }) => ({ kind: '
 const functionType = (parameters = [], result = { type: 'Int' }) => ({ type: 'Function', parameters, result });
 const recordType = (fields = []) => ({ type: 'Record', fields });
 const listValue = (elements = [], trailing = false) => ({ kind: 'List', elements, trailing });
+const listType = (element = { type: 'Int' }) => ({ type: 'List', element });
 
 // Independent trees are emitted with exact spans, not reparsed into an oracle.
 function rendered(name, tree, options = {}) {
@@ -75,6 +76,9 @@ function rendered(name, tree, options = {}) {
     put(tree.type.toLowerCase()); return null;
   }
   function annotation(tree) {
+    if (tree.type === 'List') {
+      const result = enode('Type', put('['), 1, { value: 10 }); result.left = annotation(tree.element); put(']'); return result;
+    }
     if (tree.type === 'Record') {
       const result = enode('Type', put('{'), 1, { value: 9 }); let last = null;
       for (const field of tree.fields) {
@@ -486,6 +490,7 @@ for (const [text, error, marker, nested] of [
   ['using T.U=int;', 'ExpectedAliasAssign', '.'], ['using T=', 'ExpectedType', ''],
   ['using T=;', 'ExpectedType', ';'], ['using T=const int;', 'ExpectedType', 'const'],
   ['using T={f:int;};', 'ExpectedType', '{'],
+  ['using T=[int];', 'ExpectedType', '['],
   ['using T=int', 'ExpectedAliasSemicolon', ''], ['using T=int[3];', 'ExpectedAliasSemicolon', '['],
   ['using T=int(1);', 'ExpectedAliasSemicolon', '('], ['using T=ns.Type;', 'ExpectedAliasSemicolon', '.'],
   ['using T=ns::;', 'Expression', ';', { expressionError: 'ExpectedName' }],
@@ -607,6 +612,24 @@ rendered('list element links and strings survive declarations and namespaces', {
     { kind: 'Return', value: listValue([conditional(named('ready'), listValue(), listValue([integer(0)])), functionValue([], listValue())]) },
   ]) })]),
 ] });
+rendered('list types retain strings and nested descriptors across declarations', { functions: [
+  storage('Constant', 'Auto', { value: letValue(listValue([{ kind: 'Text', text: 'saved\0\xff' }]), listType({ type: 'String' })) }),
+  namespace('n', [fn({ body: block([local('Auto', { value: recordValue(named('unknown'), listType(recordType([{ name: 'value', type: 'Named', typeName: 'types::Item' }]))) }),
+    { kind: 'Return', value: functionValue([{ name: 'items', ...listType() }], listValue([named('items')]), listType(listType())) },
+  ]) })]),
+] });
+rendered('list-type nodes fill the shared file arena', { functions: [
+  storage('Constant', 'Auto', { value: letValue({ kind: 'Chain', count: 2042 }, listType()) }), fn(),
+] });
+const listTypeArenaOverflow = rendered('list-type arena overflow into later signature', { functions: [
+  storage('Constant', 'Auto', { value: letValue({ kind: 'Chain', count: 2042 }, listType()) }), fn({ type: 'Named', typeName: 'T' }),
+] });
+fixtures.pop(); bad(listTypeArenaOverflow.input, 'Expression', listTypeArenaOverflow.tree.items.next.typeName.start, 1, { expressionError: 'TooManyNodes' });
+const listTypeRootOverflow = rendered('list-type root allocation overflow after earlier declarations', { functions: [
+  storage('Constant', 'Auto', { value: { kind: 'Chain', count: 2046 } }),
+  storage('Constant', 'Auto', { value: functionValue([], integer(0), listType()) }),
+] });
+fixtures.pop(); bad(listTypeRootOverflow.input, 'Expression', listTypeRootOverflow.tree.items.next.expression.right.left.start, 1, { expressionError: 'TooManyNodes' });
 rendered('lists fill the shared file expression arena', { functions: [
   storage('Constant', 'Auto', { value: listValue([{ kind: 'Chain', count: 2046 }]) }), fn(),
 ] });
@@ -692,6 +715,11 @@ for (const [text, error, marker, nested] of [
     { statementError: 'Expression', expressionError: 'ExpectedExpression' }],
   ['const string text="old"; int f(){return [1,@];}', 'Statement', '@',
     { statementError: 'Expression', expressionError: 'Lexical', lexical: 'UnsupportedCharacter' }],
+  ['const auto value=let x:[]=[]; in x;', 'Expression', ']', { expressionError: 'ExpectedType' }],
+  ['const string text="old"; int f(){return fn(x:[int,]):int=>0;}', 'Statement', ',',
+    { statementError: 'Expression', expressionError: 'ExpectedClose' }],
+  ['const string text="old"; int f(){return fn(x:[@]):int=>0;}', 'Statement', '@',
+    { statementError: 'Expression', expressionError: 'Lexical', lexical: 'UnsupportedCharacter' }],
 ]) {
   const input = 'module m; ' + text;
   bad(input, error, input.indexOf(marker, 10), 1, nested);
@@ -763,6 +791,17 @@ const recordTypeDepthOverflow = rendered('overflow namespace, body and record-ty
 fixtures.pop(); let recordTypeLeaf = recordTypeDepthOverflow.tree.items.items.body.body.expression.right.left;
 while (recordTypeLeaf.left.left.value === 9) recordTypeLeaf = recordTypeLeaf.left.left;
 bad(recordTypeDepthOverflow.input, 'Statement', recordTypeLeaf.start, 1, { statementError: 'TooDeep', expressionError: 'TooDeep' });
+let nestedListType = { type: 'Int' };
+for (let index = 0; index < 44; index++) nestedListType = listType(nestedListType);
+rendered('maximum namespace, body and list-type depth', { functions: [namespace('n', [fn({ body: block([
+  { kind: 'Return', value: functionValue([], integer(0), nestedListType) },
+]) })])] });
+const listTypeDepthOverflow = rendered('overflow namespace, body and list-type depth', { functions: [namespace('n', [fn({ body: block([
+  { kind: 'Return', value: functionValue([], integer(0), listType(nestedListType)) },
+]) })])] });
+fixtures.pop(); let listTypeLeaf = listTypeDepthOverflow.tree.items.items.body.body.expression.right.left;
+while (listTypeLeaf.left.value === 10) listTypeLeaf = listTypeLeaf.left;
+bad(listTypeDepthOverflow.input, 'Statement', listTypeLeaf.start, 1, { statementError: 'TooDeep', expressionError: 'TooDeep' });
 for (const [text, error, marker, nested] of [
   ['const int =1;', 'ExpectedGlobalName', '='], ['static int =1;', 'ExpectedGlobalName', '='],
   ['const int x;', 'ExpectedGlobalInitializer', ';'], ['static int x;', 'ExpectedGlobalInitializer', ';'],
@@ -1001,6 +1040,7 @@ for (const [input, status, error] of [
   ['module m; const auto value=let x:{answer:int;}={answer=42;}; in x; int f(){return fn(x:{value:int;}):{value:int;}=>x;}', 0, ''],
   ['module m; const auto value=let x:{f:int}=0; in x;', 65, "function:1:40: error: expected ';' after type field\n"],
   ['module m; const auto values=[1,2,]; int f(){auto items=[{answer=42;},[]]; return items[0].answer;}', 0, ''],
+  ['module m; const auto values=let xs:[int]=[20,22]; in xs; int f(){return fn(xs:[int]):[[int]]=>[xs];}', 0, ''],
   [readFileSync(resolve(root, 'examples/answer.l')), 0, ''],
   [readFileSync(resolve(root, 'examples/io_demo.l')), 0, ''],
   [readFileSync(driver), 0, ''],

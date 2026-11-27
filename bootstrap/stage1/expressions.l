@@ -46,6 +46,7 @@ namespace type_kind {
     pub const int Named = 7;
     pub const int Function = 8;
     pub const int Record = 9;
+    pub const int List = 10;
 }
 
 namespace op {
@@ -281,6 +282,7 @@ int annotated_type() {
     lexer::Token at = look();
     if (at.kind == lexer::Kind::Fn) return function_type(at);
     if (at.kind == lexer::Kind::LeftBrace) return record_type(at);
+    if (at.kind == lexer::Kind::LeftBracket) return list_type(at);
     int type = type_kind::Invalid;
     int name = -1;
     switch (at.kind) {
@@ -352,6 +354,19 @@ int record_type(lexer::Token at) {
     leave();
     if (failure != Error::None) return -1;
     lefts[result] = first;
+    return result;
+}
+
+int list_type(lexer::Token at) {
+    if (!enter_at(at)) return -1;
+    int result = make_node(kind::Type, op::None, at, -1, -1);
+    if (result != -1) values[result] = type_kind::List;
+    advance();
+    int element = annotated_type();
+    expect(lexer::Kind::RightBracket, Error::ExpectedClose);
+    leave();
+    if (failure != Error::None) return -1;
+    lefts[result] = element;
     return result;
 }
 

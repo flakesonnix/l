@@ -64,6 +64,9 @@ function rendered(name, tree) {
   const put = text => { const start = input.length; input += text; return start; };
   const mark = (kind, text, fields = {}) => node(kind, put(text), text.length, fields);
   function annotation(tree) {
+    if (tree.type === 'List') {
+      const result = mark('Type', '[', { value: 10 }); result.left = annotation(tree.element); put(']'); return result;
+    }
     if (tree.type === 'Record') {
       const result = mark('Type', '{', { value: 9 }); let last = null;
       for (const field of tree.fields) {
@@ -191,6 +194,7 @@ const functionValue = (parameters, body, result = { type: 'Int' }) => ({ kind: '
 const functionType = (parameters = [], result = { type: 'Int' }) => ({ type: 'Function', parameters, result });
 const recordType = (fields = []) => ({ type: 'Record', fields });
 const listValue = (elements = [], trailing = false) => ({ kind: 'List', elements, trailing });
+const listType = (element = { type: 'Int' }) => ({ type: 'List', element });
 for (const number of ['0', '0000', '42', '2147483647', '2147483648']) rendered(`integer ${number}`, integer(number));
 for (const bool of [false, true]) rendered(`bool ${bool}`, { kind: 'Bool', bool });
 rendered('qualified name', named('app::ns::item'));
@@ -327,6 +331,23 @@ rendered('list element roots retain their own child lists', listValue([
 rendered('list acceptance and indexing stay syntax only', { kind: 'Index', left: listValue([
   integer(1), { kind: 'Bool', bool: true }, named('missing'),
 ]), right: { kind: 'Text', text: 'not an index' } });
+for (const type of Object.keys(typeValues)) rendered(`list element type ${type}`, letIn([
+  binding('items', listValue(), listType({ type, typeName: 'pkg::types::Item' })),
+], named('items')));
+rendered('list types in record fields and function parameter/results', record([
+  binding('items', listValue([{ kind: 'Text', text: 'retained\0\xff' }]), listType({ type: 'String' })),
+  binding('transform', functionValue([{ name: 'items', ...listType(recordType([{ name: 'value', type: 'Int' }])) }],
+    listValue([listValue([integer(42)])]), listType(listType()))),
+]));
+rendered('list type sibling links do not overwrite element descriptors', letIn([
+  binding('callback', named('unknown'), functionType([
+    listType(functionType([listType({ type: 'Named', typeName: 'types::Item' })], listType())),
+    listType(recordType([{ name: 'items', ...listType() }])),
+  ], listType(recordType([{ name: 'next', ...listType(listType()) }])))),
+], named('callback')));
+rendered('list type acceptance does not check initializer or element compatibility', letIn([
+  binding('items', listValue([integer(1), { kind: 'Bool', bool: true }, named('missing')]), listType({ type: 'Void' })),
+], integer(0)));
 const chain = 'f(1,g(2))[3].field++';
 const call = node('Call', 1, 1, { left: node('Name', 0, 1), right: node('Integer', 2, 1, { value: -1 }) });
 call.right.next = node('Call', 5, 1, { left: node('Name', 4, 1), right: node('Integer', 6, 1, { value: -2 }) });
@@ -413,6 +434,15 @@ good('unparenthesized list indexing and postfix precedence', '[1,2][0]++', node(
 good('list comments and byte locations', '\n[/*first*/1,\r\n//next\n2,\t]', node('List', 1, 1, {
   left: node('Integer', 11, 1, { value: -1, next: node('Integer', 22, 1, { value: -2 }) }),
 }));
+const listTypeTrivia = '\nlet items: [/*element*/\r\nint\t] = []; in items';
+good('list type comments and byte locations', listTypeTrivia, node('Let', 1, 3, {
+  left: node('Binding', listTypeTrivia.indexOf('items:'), 5, {
+    left: node('List', listTypeTrivia.indexOf('[]'), 1),
+    right: node('Type', listTypeTrivia.indexOf('['), 1, { value: 10,
+      left: node('Type', listTypeTrivia.indexOf('int'), 3, { value: typeValues.Int }),
+    }),
+  }), right: node('Name', listTypeTrivia.lastIndexOf('items'), 5),
+}));
 let state = 0xc172e49b;
 function random(limit) { state = (Math.imul(state, 1664525) + 1013904223) >>> 0; return state % limit; }
 function tree(depth) {
@@ -498,16 +528,38 @@ for (let index = 0; index < 48; ++index) {
     letIn([binding('items', value)], named('items'))];
   rendered(`generated list context ${index}`, contexts[index % contexts.length]);
 }
+function generatedListType(depth) {
+  if (depth === 0) return generatedType(0);
+  switch (random(3)) {
+    case 0: return listType(generatedListType(depth - 1));
+    case 1: return recordType([{ name: 'items', ...generatedListType(depth - 1) }]);
+    default: return functionType([generatedListType(depth - 1), generatedListType(depth - 1)], generatedListType(depth - 1));
+  }
+}
+for (let index = 0; index < 32; ++index) rendered(`generated list type ${index}`, letIn([
+  binding('items', listValue([tree(1)]), listType(generatedListType(3))),
+], functionValue([{ name: 'items', ...listType(generatedListType(2)) }], named('items'), generatedListType(2))));
 for (const [input, error, marker] of [
   ['[', 'ExpectedExpression', ''], ['[1', 'ExpectedClose', ''], ['[1,', 'ExpectedExpression', ''],
   ['[,]', 'ExpectedExpression', ','], ['[1,,2]', 'ExpectedExpression', ',2'],
   ['[1 2]', 'ExpectedClose', '2'], ['[1;2]', 'ExpectedClose', ';'], ['[1}', 'ExpectedClose', '}'],
   ['[1,2)', 'ExpectedClose', ')'], ['[1],', 'TrailingInput', ','], ['[1][]', 'ExpectedExpression', ']'],
   ['[for]', 'ExpectedExpression', 'for'], ['[...x]', 'ExpectedExpression', '.'],
-  ['let x:[int]=[]; in x', 'ExpectedType', '['],
 ]) {
   const start = marker ? marker === ']' ? input.lastIndexOf(marker) : input.indexOf(marker) : input.length;
   bad(input, error, start, marker === 'for' ? 3 : marker ? 1 : 0);
+}
+for (const [input, error, marker] of [
+  ['let x:[', 'ExpectedType', ''], ['let x:[]=[]; in x', 'ExpectedType', ']'],
+  ['let x:[int', 'ExpectedClose', ''], ['let x:[int,]=[]; in x', 'ExpectedClose', ','],
+  ['let x:[int bool]=[]; in x', 'ExpectedClose', 'bool'], ['let x:[int;3]=[]; in x', 'ExpectedClose', ';'],
+  ['let x:[int}=[]; in x', 'ExpectedClose', '}'], ['let x:[int]=; in x', 'ExpectedExpression', ';'],
+  ['let x:[ns::]=[]; in x', 'ExpectedName', ']'], ['let x:[(int)]=[]; in x', 'ExpectedType', '('],
+  ['let x:[fn(int):]=[]; in x', 'ExpectedType', ']'], ['let x:[[int]=[]; in x', 'ExpectedClose', '='],
+  ['let x:[int] in x', 'ExpectedAssign', 'in'],
+]) {
+  const start = marker ? marker === 'in' ? input.lastIndexOf(marker) : input.indexOf(marker, 6) : input.length;
+  bad(input, error, start, marker && /^[a-z]+$/.test(marker) ? marker.length : marker ? 1 : 0);
 }
 for (const [input, error, marker] of [
   ['', 'ExpectedExpression', ''], [')', 'ExpectedExpression', ')'], ['+', 'ExpectedExpression', ''],
@@ -653,6 +705,11 @@ for (const input of ['[@]', '[1,@]', '[1,]@']) bad(input, 'Lexical', input.index
 const badListText = '["retained",["\\q"]]';
 bad(badListText, 'Lexical', badListText.indexOf('"\\q"'), 3, 'UnsupportedEscape');
 bad('["retained",[1;2]]', 'ExpectedClose', 14, 1);
+for (const input of ['let x:[@]=[]; in x', 'let x:[int@]=[]; in x', 'let x:[int]@']) {
+  bad(input, 'Lexical', input.indexOf('@'), 1, 'UnsupportedCharacter');
+}
+const badListTypeText = 'let saved="retained"; x:[int,]=[]; in x';
+bad(badListTypeText, 'ExpectedClose', badListTypeText.indexOf(','), 1);
 good('maximum parenthesis depth', '('.repeat(47) + '1' + ')'.repeat(47), node('Integer', 47, 1, { value: -1 }));
 bad('('.repeat(48) + '1' + ')'.repeat(48), 'TooDeep', 48);
 let deep = node('Bool', 47, 4, { value: 1 });
@@ -778,6 +835,31 @@ good('maximum record-type depth', recordTypeDepthInput, node('Let', 0, 3, {
   right: node('Name', recordTypeDepthInput.length - 1, 1),
 }));
 bad('let x:' + '{f:'.repeat(48) + 'int' + ';}'.repeat(48) + '=0; in x', 'TooDeep', 6 + 47 * 3, 1);
+let listTypeDepth = node('Type', 6 + 47, 3, { value: typeValues.Int });
+for (let index = 46; index >= 0; --index) listTypeDepth = node('Type', 6 + index, 1, { value: 10, left: listTypeDepth });
+const listTypeDepthInput = 'let x:' + '['.repeat(47) + 'int' + ']'.repeat(47) + '=0; in x';
+good('maximum list-type depth', listTypeDepthInput, node('Let', 0, 3, {
+  left: node('Binding', 4, 1, { left: node('Integer', listTypeDepthInput.indexOf('=') + 1, 1), right: listTypeDepth }),
+  right: node('Name', listTypeDepthInput.length - 1, 1),
+}));
+bad('let x:' + '['.repeat(48) + 'int' + ']'.repeat(48) + '=0; in x', 'TooDeep', 6 + 47, 1);
+let mixedListTypePrefix = 'let x:', mixedListTypeSuffix = '', mixedListTypeSpans = [];
+for (let index = 0; index < 47; ++index) {
+  mixedListTypeSpans.push(mixedListTypePrefix.length); mixedListTypePrefix += ['[', '{f:', 'fn():'][index % 3];
+}
+let mixedListType = node('Type', mixedListTypePrefix.length, 3, { value: typeValues.Int });
+for (let index = 46; index >= 0; --index) {
+  const start = mixedListTypeSpans[index];
+  if (index % 3 === 0) { mixedListType = node('Type', start, 1, { value: 10, left: mixedListType }); mixedListTypeSuffix += ']'; }
+  else if (index % 3 === 1) { mixedListType = node('Type', start, 1, { value: 9, left: node('TypeField', start + 1, 1, { left: mixedListType }) }); mixedListTypeSuffix += ';}'; }
+  else mixedListType = node('Type', start, 2, { value: 8, right: mixedListType });
+}
+const mixedListTypeInput = mixedListTypePrefix + 'int' + mixedListTypeSuffix + '=0; in x';
+good('list, record and function types share maximum depth', mixedListTypeInput, node('Let', 0, 3, {
+  left: node('Binding', 4, 1, { left: node('Integer', mixedListTypeInput.indexOf('=') + 1, 1), right: mixedListType }),
+  right: node('Name', mixedListTypeInput.length - 1, 1),
+}));
+bad(mixedListTypePrefix + '[int]' + mixedListTypeSuffix + '=0; in x', 'TooDeep', mixedListTypePrefix.length, 1);
 let mixedTypeInput = 'let x:', mixedTypeSpans = [];
 for (let index = 0; index < 47; ++index) {
   mixedTypeSpans.push(mixedTypeInput.length); mixedTypeInput += index % 2 ? 'fn():' : '{f:';
@@ -897,6 +979,21 @@ rendered('record-type field node allocation overflow', letIn([
 const typeFieldOverflow = fixtures.pop(); let finalTypeField = typeFieldOverflow.tree.left.next.right.left;
 while (finalTypeField.next) finalTypeField = finalTypeField.next;
 bad(typeFieldOverflow.input, 'TooManyNodes', finalTypeField.start, finalTypeField.length);
+const manyListTypes = count => functionType(Array.from({ length: count }, () => listType()));
+rendered('full list-type parameter arena', letIn([binding('x', integer(0), manyListTypes(1021))], named('x')));
+for (const count of [1022, 1023, 1024]) {
+  rendered('list-type arena overflow', letIn([binding('x', integer(0), manyListTypes(count))], named('x')));
+  const fixture = fixtures.pop(), bound = fixture.tree.left;
+  let at = count === 1022 ? bound : bound.right.right;
+  if (count === 1024) { at = bound.right.left; while (at.next) at = at.next; }
+  bad(fixture.input, 'TooManyNodes', at.start, at.length);
+}
+rendered('list element type allocation overflow after strings', letIn([
+  binding('saved', { kind: 'Text', text: 'retained\0\xff' }, { type: 'String' }), binding('x', integer(0), manyListTypes(1022)),
+], named('x')));
+const listElementTypeOverflow = fixtures.pop(); let lastListType = listElementTypeOverflow.tree.left.next.right.left;
+while (lastListType.next) lastListType = lastListType.next;
+bad(listElementTypeOverflow.input, 'TooManyNodes', lastListType.left.start, lastListType.left.length);
 
 function flatten(tree) {
   const nodes = [], pending = [tree], ids = new Map();
@@ -1032,6 +1129,9 @@ for (const [input, status, error] of [
   ['fn(x:{value:int;}):{value:int;}=>x', 0, ''],
   ['let x:{f:int}=0; in x', 65, "expression:1:13: error: expected ';' after type field\n"],
   ['[]', 0, ''], ['[1,2,3,][0]', 0, ''],
+  ['let values:[int]=[20,22]; in values[0]+values[1]', 0, ''],
+  ['fn(xs:[{value:int;}]):[[int]]=>[[1]]', 0, ''],
+  ['let x:[]=[]; in x', 65, 'expression:1:8: error: expected type\n'],
   ['let values=[1,if ready then 2 else 3,{answer=42;}]; in values[0]', 0, ''],
   ['[1 2]', 65, 'expression:1:4: error: expected closing delimiter\n'],
   ['[1,,]', 65, 'expression:1:4: error: expected expression\n'],
