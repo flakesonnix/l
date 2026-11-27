@@ -15,7 +15,8 @@ The implementation sources and legacy examples below use **legacy bootstrap
 syntax**, the C-like grammar still compiled by Stage 0. Stage 1 input additionally
 accepts the provisional [let/in](#letin-expressions), [record](#record-expressions)
 and [conditional](#conditional-expressions) expressions, plus provisional typed
-[function expressions](#function-expressions).
+[function expressions](#function-expressions), including nested
+[function](#function-types) and [record](#record-types) type annotations.
 The approved replacement is typed and Nix-inspired: declarative bindings,
 `let/in`, records and expression-oriented functions, with explicit modules.
 It is a breaking source migration, not a permanent dual grammar. The complete
@@ -57,6 +58,7 @@ printf 'let answer: int = 42; in answer' | ./build/l run build/stage1-expression
 printf '{ answer: int = 42; }.answer' | ./build/l run build/stage1-expression.lbc
 printf 'if true then 42 else 0' | ./build/l run build/stage1-expression.lbc
 printf 'let inc: fn(int): int = fn(x: int): int => x+1; in inc(41)' | ./build/l run build/stage1-expression.lbc
+printf 'let value: { answer: int; } = { answer=42; }; in value.answer' | ./build/l run build/stage1-expression.lbc
 printf '{ int sum=0; for(int i=0;i<3;i++) sum=sum+i; return sum; }' | ./build/l run build/stage1-statement.lbc
 printf 'module app.main; import std.io; import app.types::{Pair as P,};' | ./build/l run build/stage1-header.lbc
 ./build/l run build/stage1-function.lbc < examples/answer.l
@@ -215,8 +217,8 @@ discarded, while unary minus is retained rather than evaluated or folded.
 - Qualified names use a `right` chain of individual `Name` segments.
 - Calls/struct literals use `left` for the callee/type expression and `right` for
   the first argument. Argument roots use `next` to link siblings. Binding,
-  parameter and type-parameter lists below also use `next`. Index nodes use
-  `right` for the index expression.
+  parameter, type-field and type-parameter lists below also use `next`. Index
+  nodes use `right` for the index expression.
 - String bytes are copied before advancing the lexer. `text_byte(node, index)`
   returns a retained decoded byte, or -1 outside that text node. Rewinding or
   advancing the lexer does not replace those copies; parsing again does.
@@ -237,13 +239,13 @@ This provisional syntax-only slice accepts:
 ```text
 let-expression := "let" binding* "in" expression
 binding        := identifier (":" type)? "=" expression ";"
-type           := primitive | identifier ("::" identifier)* | function-type
+type           := primitive | identifier ("::" identifier)* | function-type | record-type
 ```
 
 Bindings are single unqualified names, each with an initializer and mandatory
 semicolon. Empty binding lists, nested `let` values/bodies and normal expression
 operands are accepted. Optional annotations record `int`, `bool`, `byte`, `string`,
-`void`, `auto`, an unqualified/`::`-qualified name or a function type below.
+`void`, `auto`, an unqualified/`::`-qualified name, or a function/record type below.
 `void`/`auto` and unresolved names are syntax-only forms, not claims of semantic
 validity.
 Array type annotations, dotted/qualified binding names,
@@ -264,14 +266,14 @@ declaration and statement syntax remains legacy bootstrap syntax.
 - `kind::Binding` refers to its name token, which retains the source span without
   allocating an extra `Name` node. Its `left` is its initializer; `right` is its
   optional `Type` node, or -1. `next` links the next binding in source order.
-- `kind::Type` refers to the primitive keyword, first named-type token or
-  function-type `fn`. Its `value` is an expressions-module `type_kind` tag
-  (`Int`, `Bool`, `Byte`, `String`,
-  `Void`, `Auto`, `Named` or `Function`). Named types use `left` for their existing
-  `Name` chain; primitives leave it absent. Primitive/named types have no `right`;
-  function types use it for their result. `Type.next` links function-type parameter
-  siblings only. Other metadata is zero apart from the token span/location. This
-  does not resolve a type or check that the initializer has that type.
+- `kind::Type` refers to the primitive keyword, first named-type token,
+  function-type `fn` or record-type `{`. Its `value` is an expressions-module
+  `type_kind` tag (`Int`, `Bool`, `Byte`, `String`, `Void`, `Auto`, `Named`,
+  `Function` or `Record`). Named types use `left` for their existing `Name` chain;
+  primitives leave it absent. Function and record type child links are below;
+  only function types use `right`, for their result. `Type.next` links function-type
+  parameter siblings only. Other metadata is zero apart from the token span/location.
+  This does not resolve a type or check that the initializer has that type.
 - `Let`/`Binding` use `op::None` and zero value/text metadata. All three kinds use
   the existing expression arena. A `Let` root can still use `next` as an
   argument-list link independently of its own bindings. Retained strings follow
@@ -322,12 +324,12 @@ Initializers, returns, arguments and other expression positions accept the brace
 directly. Legacy positional `Type{1,2}` struct syntax remains distinct during
 migration; this does not promise a permanent parallel grammar.
 
-No record type is inferred or created, no field value is evaluated, and no input
-record is allocated. Duplicate fields, unknown names, semantically invalid
-annotations and missing fields are not checked. This adds no record runtime, Nix
-laziness, `rec`/`inherit` directives, quoted/dynamic/dotted field definitions,
-spread/update syntax, destructuring or structural type semantics. Stage 0 cannot
-compile these records.
+No record type is inferred, no runtime type is created, and no field value is
+evaluated or input record allocated. Duplicate fields, unknown names, semantically
+invalid annotations and missing fields are not checked. This adds no record
+runtime, Nix laziness, `rec`/`inherit` directives, quoted/dynamic/dotted field
+definitions, spread/update syntax, destructuring or structural type semantics.
+Stage 0 cannot compile these records.
 
 Each record consumes one node plus its bindings, annotations and values. Fields
 are parsed iteratively, while nested values share the 48-level syntax budget with
@@ -442,13 +444,13 @@ function-type := "fn" "(" (type ("," type)*)? ")" ":" type
 ```
 
 Parameter types are anonymous, comma-separated and may themselves be function
-types. A result type is mandatory. Empty parameter lists and nested result types
-are accepted: `fn(int):fn(bool):string` has a function result. Names, defaults,
-trailing commas, array types, generic arguments and parenthesized type grouping
-are not part of this slice.
+or record types. A result type is mandatory. Empty parameter lists and nested
+result types are accepted: `fn(int):fn(bool):string` has a function result. Names,
+defaults, trailing commas, array types, generic arguments and parenthesized type
+grouping are not part of this slice.
 
-All expression-side annotations share this parser: let bindings, record fields,
-and function-expression parameters/results. For example,
+All expression-side annotations share this parser: let bindings, record value/type
+fields, and function-expression parameters/results. For example,
 `fn(f:fn(int):int,x:int):int=>f(x)` records a higher-order signature and body.
 Legacy declaration, alias and parameter type syntax is not expanded.
 
@@ -474,6 +476,53 @@ variance, captures or assignment/return compatibility is checked; no runtime typ
 closure or first-class function value is created. First diagnostics, retained
 strings and whole-parse rollback follow the existing contract. Stage 0 and
 bytecode remain unchanged.
+
+### Record types
+
+Record types use braces in an annotation context, with mandatory field types and
+semicolons rather than value initializers:
+
+```text
+record-type := "{" type-field* "}"
+type-field  := identifier ":" type ";"
+```
+
+Empty record types, single unqualified field names and nested primitive, named,
+function or record types are accepted. For example,
+`let value:{answer:int;}={answer=42;}; in value.answer` records a written shape,
+and `fn(x:{value:int;}):{value:int;}=>x` records record-typed parameters/results.
+These are syntax descriptors, not inferred or checked structural types.
+
+The same annotation parser is used in let bindings, record value/type fields and
+function-expression parameters/results, including inside function types. Legacy
+declaration/alias/parameter type syntax stays unchanged. In an expression context
+`{answer=42;}` remains a record value; `{answer:int;}` is not a value expression.
+In a statement context bare braces still introduce a legacy block.
+
+- A record type is one `kind::Type` with `type_kind::Record` (9) in `value`,
+  referring to its opening `{`. Its `left` is the first `kind::TypeField`, or -1;
+  `right` is absent. Its own `next` can link function-type parameter siblings.
+- A `TypeField` refers to its field-name token. `left` is its mandatory `Type`,
+  `right` is absent, and `next` links fields in source order. It uses `op::None`
+  and zero value/text metadata. Names retain raw source spans, without extra
+  `Name` nodes. These are not record value `Binding` or function `Parameter` nodes.
+
+Fields are iterative; each record-type constructor enters/leaves the existing
+48-level budget shared with function types, expressions, statements and namespaces.
+Thus 47 nested record types around a primitive field type fit inside a standalone
+let expression; the 48th is rejected. Each constructor uses one arena node, plus
+one `TypeField` and its type nodes per field. A let binding with 1021 primitive
+type fields, a unary literal initializer and a name body fills the 2048-node arena.
+No separate type arena or serialized format is introduced.
+
+Field presence, ordering equivalence, duplicate names, type compatibility and
+width/row polymorphism are not checked or defined by this slice. Initializers,
+optional/default fields, quoted/dynamic/dotted/qualified names, comma separators,
+row tails, spreads and destructuring are not supported. Required semicolons apply
+to the last field too. Missing field semicolons report `expected ';' after type
+field`; first errors, retained strings and whole-parse rollback follow the existing
+contract. No input records are allocated or evaluated, and Stage 0/bytecode stay
+unchanged.
 
 ## Current statement and local-declaration contract
 
@@ -788,6 +837,11 @@ anonymous parameter/result links, named types, malformed constructors, lexical
 errors, exact parameter/result recursion limits and arena-exhaustion stages.
 Statement/file models exercise shared depth, later-signature exhaustion and
 all-arena rollback after earlier strings and declarations.
+Record-type models check all primitive/named fields, empty/nested records,
+composition with function types, independent field/parameter links, raw spans,
+duplicates, malformed fields and lexical failures. Exact shared-depth and
+field/type-node exhaustion cases run through expression, statement and file
+parsers, including rollback after earlier strings and later declarations.
 Statement/file models check streaming handoff, shared depth and all-arena rollback
 when a binding fails after earlier declarations or retained strings.
 

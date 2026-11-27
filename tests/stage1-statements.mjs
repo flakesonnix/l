@@ -42,6 +42,15 @@ function rendered(name, tree) {
   const put = text => { const start = input.length; input += text; return start; };
   function annotation(tree) {
     const start = input.length;
+    if (tree.type === 'Record') {
+      const result = expression('Type', put('{'), 1, { value: 9 }); let last = null;
+      for (const field of tree.fields) {
+        const current = expression('TypeField', put(field.name), field.name.length); put(':'); current.left = annotation(field); put(';');
+        if (last) last.next = current; else result.left = current;
+        last = current;
+      }
+      put('}'); return result;
+    }
     if (tree.type === 'Function') {
       const result = expression('Type', put('fn'), 2, { value: 8 }); put('('); let last = null;
       for (const parameter of tree.parameters) {
@@ -211,6 +220,7 @@ const recordValue = (value, options = {}) => ({ kind: 'Record', bindings: [{ nam
 const conditional = (condition, yes, no) => ({ kind: 'If', condition, yes, no });
 const functionValue = (parameters, body, result = { type: 'Int' }) => ({ kind: 'Function', parameters, body, result });
 const functionType = (parameters = [], result = { type: 'Int' }) => ({ type: 'Function', parameters, result });
+const recordType = (fields = []) => ({ type: 'Record', fields });
 // Check resumed name prefixes with every precedence pair, independently reduced.
 const binaryLevels = { '=': 1, '||': 2, '&&': 3, '==': 4, '!=': 4, '<': 5, '>': 5, '<=': 5, '>=': 5,
   '+': 6, '-': 6, '*': 7, '/': 7, '%': 7 };
@@ -300,6 +310,12 @@ rendered('function expressions in declarations, statements and returns', block([
 rendered('function types in record fields and higher-order signatures', block([
   declaration('Auto', { value: recordValue(named('callback'), functionType([{ type: 'Named', typeName: 'pkg::Item' }], { type: 'Bool' })) }),
   { kind: 'Return', value: functionValue([{ name: 'callback', ...functionType([{ type: 'Int' }]) }], named('callback'), functionType([{ type: 'Int' }])) },
+]));
+rendered('record types in bindings, value fields and function signatures', block([
+  declaration('Auto', { value: letValue(recordValue({ kind: 'Text', text: 'retained\0\xff' }), recordType([{ name: 'x', type: 'String' }])) }),
+  { kind: 'Expression', value: letValue(recordValue(named('unknown'), recordType()), recordType([{ name: 'x', ...recordType() }])) },
+  { kind: 'Return', value: functionValue([{ name: 'input', ...recordType([{ name: 'callback', ...functionType([], recordType()) }]) }],
+    named('input'), recordType([{ name: 'output', type: 'Named', typeName: 'types::Item' }])) },
 ]));
 for (const type of ['Int', 'Bool', 'Byte', 'String', 'Void', 'Auto', 'Named']) {
   for (const immutable of [false, true]) for (const array of [null, integer(3)]) {
@@ -411,6 +427,7 @@ bad('T x;', 'ExpectedInitializer', 3);
 bad('for(int i;;);', 'ExpectedInitializer', 9);
 bad('const;', 'ExpectedType', 5);
 bad('const 1;', 'ExpectedType', 6);
+bad('const {f:int;} x=0;', 'ExpectedType', 6);
 bad('const int(1);', 'ExpectedName', 9);
 bad('int 1=2;', 'ExpectedName', 4);
 bad('ns::T var;', 'ExpectedInitializer', 9);
@@ -462,7 +479,11 @@ for (const [input, marker, error, length] of [
   ['return fn(x):int=>x;', ')', 'ExpectedColon', 1],
   ['{"retained";return fn(x:int):int=>;}', ';}', 'ExpectedExpression', 1],
   ['{"retained";return fn(f:fn(int,):int):int=>0;}', '):', 'ExpectedType', 1],
+  ['{"retained";return let x:{f:int}=0; in x;}', '}', 'ExpectedTypeSemicolon', 1],
+  ['return fn(x:{f:;}):int=>0;', ';}', 'ExpectedType', 1],
 ]) bad(input, 'Expression', input.indexOf(marker), length, error);
+const lexicalRecordType = '{"retained";return fn(x:{f:@;}):int=>0;}';
+bad(lexicalRecordType, 'Expression', lexicalRecordType.indexOf('@'), 1, 'Lexical', 'UnsupportedCharacter');
 let returnLet = expression('Integer', 7 + 46 * 7, 1);
 for (let index = 45; index >= 0; --index) returnLet = expression('Let', 7 + index * 7, 3, { right: returnLet });
 good('maximum shared statement and let depth', 'return ' + 'let in '.repeat(46) + '0;',
@@ -498,6 +519,13 @@ rendered('function-type depth overflow after statement', { kind: 'Return', value
 const typeDepthOverflow = fixtures.pop();
 let failingType = typeDepthOverflow.tree.expression.right.left; while (failingType.right.value === 8) failingType = failingType.right;
 bad(typeDepthOverflow.input, 'TooDeep', failingType.start, 2, 'TooDeep');
+let deepRecordType = { type: 'Int' };
+for (let index = 0; index < 46; ++index) deepRecordType = recordType([{ name: 'f', ...deepRecordType }]);
+rendered('maximum shared statement and record-type depth', { kind: 'Return', value: functionValue([], integer(0), deepRecordType) });
+rendered('record-type depth overflow after statement', { kind: 'Return', value: functionValue([], integer(0), recordType([{ name: 'f', ...deepRecordType }])) });
+const recordTypeDepthOverflow = fixtures.pop(); let failingRecordType = recordTypeDepthOverflow.tree.expression.right.left;
+while (failingRecordType.left.left.value === 9) failingRecordType = failingRecordType.left.left;
+bad(recordTypeDepthOverflow.input, 'TooDeep', failingRecordType.start, 1, 'TooDeep');
 let deep = statement('Empty', 47, 1);
 for (let index = 46; index >= 0; --index) deep = statement('Block', index, 1, { body: deep });
 good('maximum statement depth', '{'.repeat(47) + ';' + '}'.repeat(47), deep);
@@ -525,6 +553,14 @@ let large = expression('Name', 0, 1);
 for (let index = 0; index < 2047; ++index) large = expression('Postfix', index * 2 + 1, 2, { op: 'Increment', left: large });
 good('full shared expression arena', 'x' + '++'.repeat(2047) + ';', statement('Expression', 0, 1, { expression: large }));
 bad('x' + '++'.repeat(2048) + ';', 'Expression', 4095, 2, 'TooManyNodes');
+const fullRecordTypeBody = [
+  { kind: 'Expression', value: { kind: 'Text', text: 'retained\0\xff' } },
+  { kind: 'Return', value: letValue(integer(0), recordType(Array.from({ length: 1021 }, () => ({ name: 'f', type: 'Int' })))) },
+];
+rendered('record types fill the shared expression arena after strings', block(fullRecordTypeBody));
+rendered('record types exhaust the arena in a later statement', block([...fullRecordTypeBody, { kind: 'Return', value: named('missing') }]));
+const recordTypeArenaOverflow = fixtures.pop(), failedReturn = recordTypeArenaOverflow.tree.body.next.next;
+bad(recordTypeArenaOverflow.input, 'Expression', failedReturn.expression.start, failedReturn.expression.length, 'TooManyNodes');
 let declarations = statement('Block', 0, 1), previous = null;
 for (let index = 0; index < 1023; ++index) {
   const start = 1 + index * 8;
@@ -723,6 +759,9 @@ for (const [input, status, error] of [
   ['{ auto inc=fn(x:int):int=>x+1; return inc(41); }', 0, ''],
   ['fn():int=>42;', 0, ''],
   ['return fn(f:fn(int):int,x:int):int=>f(x);', 0, ''],
+  ['return let x:{answer:int;}={answer=42;}; in x.answer;', 0, ''],
+  ['return fn(x:{value:int;}):{value:int;}=>x;', 0, ''],
+  ['let x:{f:int}=0; in x;', 65, "statement:1:13: error: expected ';' after type field\n"],
   ['return {x=1};', 65, "statement:1:12: error: expected ';' after binding\n"],
   ['let x:=1; in x;', 65, 'statement:1:7: error: expected type\n'],
   ['let x=1 in x;', 65, "statement:1:9: error: expected ';' after binding\n"],

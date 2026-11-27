@@ -64,6 +64,15 @@ function rendered(name, tree) {
   const put = text => { const start = input.length; input += text; return start; };
   const mark = (kind, text, fields = {}) => node(kind, put(text), text.length, fields);
   function annotation(tree) {
+    if (tree.type === 'Record') {
+      const result = mark('Type', '{', { value: 9 }); let last = null;
+      for (const field of tree.fields) {
+        put(' '); const current = mark('TypeField', field.name); put(': '); current.left = annotation(field); put(';');
+        if (last) last.next = current; else result.left = current;
+        last = current;
+      }
+      put(' }'); return result;
+    }
     if (tree.type === 'Function') {
       const result = mark('Type', 'fn', { value: 8 }); put('('); let last = null;
       for (const parameter of tree.parameters) {
@@ -169,6 +178,7 @@ const conditional = (condition, yes, no) => ({ kind: 'If', condition, yes, no })
 const parameter = (name, type = 'Int', typeName = 'pkg::Item') => ({ name, type, typeName });
 const functionValue = (parameters, body, result = { type: 'Int' }) => ({ kind: 'Function', parameters, body, result });
 const functionType = (parameters = [], result = { type: 'Int' }) => ({ type: 'Function', parameters, result });
+const recordType = (fields = []) => ({ type: 'Record', fields });
 for (const number of ['0', '0000', '42', '2147483647', '2147483648']) rendered(`integer ${number}`, integer(number));
 for (const bool of [false, true]) rendered(`bool ${bool}`, { kind: 'Bool', bool });
 rendered('qualified name', named('app::ns::item'));
@@ -260,6 +270,29 @@ rendered('function type sibling links do not overwrite results', record([
   ], functionType([{ type: 'Byte' }], { type: 'Bool' }))),
 ]));
 rendered('zero-argument function type', letIn([binding('value', integer(0), functionType())], named('value')));
+rendered('empty record type', letIn([binding('value', record([]), recordType())], named('value')));
+for (const type of Object.keys(typeValues)) rendered(`record type field ${type}`, letIn([
+  binding('value', named('unknown'), recordType([{ name: 'field', type, typeName: 'pkg::types::Item' }])),
+], named('value')));
+rendered('record types in record fields and function signatures', record([
+  binding('value', record([binding('answer', integer(42))]), recordType([{ name: 'answer', type: 'Int' }])),
+  binding('transform', functionValue([{ name: 'input', ...recordType([{ name: 'saved', type: 'String' }]) }],
+    record([binding('text', { kind: 'Text', text: 'retained\0\xff' })]), recordType([{ name: 'text', type: 'String' }]))),
+]));
+rendered('record and function types keep independent sibling links', letIn([
+  binding('f', named('unknown'), functionType([
+    recordType([{ name: 'first', ...recordType() }, { name: 'next', ...functionType([], recordType()) }]),
+    recordType([{ name: 'other', type: 'Named', typeName: 'types::Item' }]),
+  ], recordType([{ name: 'result', ...recordType([{ name: 'value', type: 'Bool' }]) }]))),
+], named('f')));
+rendered('record type field duplicates and invalid types stay syntax only', letIn([
+  binding('value', integer(1), recordType([{ name: 'x', type: 'Void' }, { name: 'x', type: 'Auto' },
+    { name: '__proto__', type: 'Named', typeName: 'Unknown' }])),
+], named('missing')));
+rendered('wide record types balance nested constructor depth', letIn([
+  binding('value', named('unknown'), recordType(Array.from({ length: 128 }, (_, index) => ({ name: `f${index}`,
+    ...(index % 2 ? functionType([recordType()], recordType()) : recordType([{ name: 'nested', ...recordType() }])) })))),
+], named('value')));
 const chain = 'f(1,g(2))[3].field++';
 const call = node('Call', 1, 1, { left: node('Name', 0, 1), right: node('Integer', 2, 1, { value: -1 }) });
 call.right.next = node('Call', 5, 1, { left: node('Name', 4, 1), right: node('Integer', 6, 1, { value: -2 }) });
@@ -318,6 +351,17 @@ good('unparenthesized typed function body precedence', 'fn(x:int):int=>x+1*2', n
   right: node('Signature', 9, 1, { left: node('Type', 10, 3, { value: typeValues.Int }), right: node('Binary', 16, 1, { op: 'Plus',
     left: node('Name', 15, 1), right: node('Binary', 18, 1, { op: 'Star', left: node('Integer', 17, 1, { value: -1 }), right: node('Integer', 19, 1, { value: -2 }) }),
   }) }),
+}));
+const recordTypeTrivia = '\nlet x: {/*type*/field\r\n:/*value*/int;\n} = {}; in x';
+good('record type comments and byte locations', recordTypeTrivia, node('Let', 1, 3, {
+  left: node('Binding', recordTypeTrivia.indexOf('x:'), 1, {
+    left: node('Record', recordTypeTrivia.indexOf('{}'), 1),
+    right: node('Type', recordTypeTrivia.indexOf('{'), 1, { value: 9,
+      left: node('TypeField', recordTypeTrivia.indexOf('field'), 5, {
+        left: node('Type', recordTypeTrivia.indexOf('int'), 3, { value: typeValues.Int }),
+      }),
+    }),
+  }), right: node('Name', recordTypeTrivia.length - 1, 1),
 }));
 let state = 0xc172e49b;
 function random(limit) { state = (Math.imul(state, 1664525) + 1013904223) >>> 0; return state % limit; }
@@ -389,6 +433,14 @@ function generatedType(depth) {
 for (let index = 0; index < 32; ++index) rendered(`generated function type ${index}`, letIn([
   binding('value', named('unknown'), functionType([generatedType(2), generatedType(1)], generatedType(2))),
 ], functionValue([{ name: 'callback', ...generatedType(2) }], named('value'), generatedType(2))));
+function generatedRecordType(depth) {
+  if (depth === 0) return generatedType(0);
+  if (random(3) === 0) return functionType([generatedRecordType(depth - 1)], generatedRecordType(depth - 1));
+  return recordType(Array.from({ length: random(3) }, (_, index) => ({ name: `f${index}`, ...generatedRecordType(depth - 1) })));
+}
+for (let index = 0; index < 32; ++index) rendered(`generated record type ${index}`, letIn([
+  binding('value', tree(1), recordType([{ name: 'field', ...generatedRecordType(3) }])),
+], functionValue([{ name: 'input', ...generatedRecordType(2) }], named('value'), generatedRecordType(2))));
 for (const [input, error, marker] of [
   ['', 'ExpectedExpression', ''], [')', 'ExpectedExpression', ')'], ['+', 'ExpectedExpression', ''],
   ['a b', 'TrailingInput', 'b'], ['a;', 'TrailingInput', ';'], ['a::', 'ExpectedName', ''],
@@ -425,6 +477,23 @@ for (const [input, error, marker] of [
   bad(input, error, start, length);
 }
 for (const [input, error, marker] of [
+  ['let x:{', 'ExpectedClose', ''], ['let x:{field', 'ExpectedColon', ''],
+  ['let x:{field:', 'ExpectedType', ''], ['let x:{field:int', 'ExpectedTypeSemicolon', ''],
+  ['let x:{field:int;', 'ExpectedClose', ''], ['let x:{field int;}=0; in x', 'ExpectedColon', 'int'],
+  ['let x:{field:;}=0; in x', 'ExpectedType', ';'], ['let x:{field:int}=0; in x', 'ExpectedTypeSemicolon', '}'],
+  ['let x:{field:int,}=0; in x', 'ExpectedTypeSemicolon', ','], ['let x:{field:int=1;}=0; in x', 'ExpectedTypeSemicolon', '=1'],
+  ['let x:{field=1;}=0; in x', 'ExpectedColon', '=1'], ['let x:{field:int;;}=0; in x', 'ExpectedName', ';;'],
+  ['let x:{field.name:int;}=0; in x', 'ExpectedColon', '.'], ['let x:{field::name:int;}=0; in x', 'ExpectedColon', '::'],
+  ['let x:{int:int;}=0; in x', 'ExpectedName', 'int'], ['let x:{fn:int;}=0; in x', 'ExpectedName', 'fn'],
+  ['let x:{"field":int;}=0; in x', 'ExpectedName', '"field"'], ['let x:{field:ns::;}=0; in x', 'ExpectedName', ';'],
+  ['let x:{field:int[3];}=0; in x', 'ExpectedTypeSemicolon', '['], ['let x:{}', 'ExpectedAssign', ''],
+  ['let x:{field:{nested:int;};=0; in x', 'ExpectedName', '=0'],
+]) {
+  const start = marker ? input.indexOf(marker, 6) + (marker === ';;' ? 1 : 0) : input.length;
+  const length = marker === '::' ? 2 : marker === '"field"' ? 7 : /^[a-z]+$/.test(marker) ? marker.length : marker ? 1 : 0;
+  bad(input, error, start, length);
+}
+for (const [input, error, marker] of [
   ['if', 'ExpectedExpression', ''], ['if then 1 else 2', 'ExpectedExpression', 'then'],
   ['if a', 'ExpectedThen', ''], ['if a else b', 'ExpectedThen', 'else'],
   ['if a then', 'ExpectedExpression', ''], ['if a then else b', 'ExpectedExpression', 'else'],
@@ -456,6 +525,7 @@ for (const [input, error, marker] of [
   ['{x=1,y=2;}', 'ExpectedSemicolon', ','], ['{x=1;;}', 'ExpectedName', ';;'],
   ['{int x=1;}', 'ExpectedName', 'int'], ['{x.y=1;}', 'ExpectedAssign', '.'],
   ['{x::y=1;}', 'ExpectedAssign', '::'], ['{x:=1;}', 'ExpectedType', '='],
+  ['{x:int;}', 'ExpectedAssign', ';'],
   ['{x:ns::=1;}', 'ExpectedName', '='], ['{x={y=1;};', 'ExpectedClose', ''],
   ['{x=let in 1}', 'ExpectedSemicolon', '}'], ['{x=1;}.', 'ExpectedName', ''],
 ]) {
@@ -506,6 +576,11 @@ bad(badFunctionText, 'Lexical', badFunctionText.indexOf('"\\q"'), 3, 'Unsupporte
 for (const input of ['let x:fn(@):int=0; in x', 'let x:fn():@=0; in x']) {
   bad(input, 'Lexical', input.indexOf('@'), 1, 'UnsupportedCharacter');
 }
+for (const input of ['let x:{@}=0; in x', 'let x:{field:@;}=0; in x', 'let x:{field:int;@}=0; in x']) {
+  bad(input, 'Lexical', input.indexOf('@'), 1, 'UnsupportedCharacter');
+}
+const badRecordTypeText = 'let saved="retained"; x:{field:int}=0; in x';
+bad(badRecordTypeText, 'ExpectedTypeSemicolon', badRecordTypeText.indexOf('}'), 1);
 good('maximum parenthesis depth', '('.repeat(47) + '1' + ')'.repeat(47), node('Integer', 47, 1, { value: -1 }));
 bad('('.repeat(48) + '1' + ')'.repeat(48), 'TooDeep', 48);
 let deep = node('Bool', 47, 4, { value: 1 });
@@ -613,6 +688,33 @@ good('maximum function-type parameter depth', parameterTypeInput, node('Let', 0,
   right: node('Name', parameterTypeInput.length - 1, 1),
 }));
 bad('let x:' + 'fn('.repeat(48) + 'int' + '):int'.repeat(48) + '=0; in x', 'TooDeep', 6 + 47 * 3, 2);
+let recordTypeDepth = node('Type', 6 + 47 * 3, 3, { value: typeValues.Int });
+for (let index = 46; index >= 0; --index) recordTypeDepth = node('Type', 6 + index * 3, 1, { value: 9,
+  left: node('TypeField', 7 + index * 3, 1, { left: recordTypeDepth }),
+});
+const recordTypeDepthInput = 'let x:' + '{f:'.repeat(47) + 'int' + ';}'.repeat(47) + '=0; in x';
+good('maximum record-type depth', recordTypeDepthInput, node('Let', 0, 3, {
+  left: node('Binding', 4, 1, { left: node('Integer', recordTypeDepthInput.indexOf('=') + 1, 1), right: recordTypeDepth }),
+  right: node('Name', recordTypeDepthInput.length - 1, 1),
+}));
+bad('let x:' + '{f:'.repeat(48) + 'int' + ';}'.repeat(48) + '=0; in x', 'TooDeep', 6 + 47 * 3, 1);
+let mixedTypeInput = 'let x:', mixedTypeSpans = [];
+for (let index = 0; index < 47; ++index) {
+  mixedTypeSpans.push(mixedTypeInput.length); mixedTypeInput += index % 2 ? 'fn():' : '{f:';
+}
+let mixedType = node('Type', mixedTypeInput.length, 3, { value: typeValues.Int }); mixedTypeInput += 'int';
+for (let index = 46; index >= 0; --index) {
+  const start = mixedTypeSpans[index];
+  if (index % 2) mixedType = node('Type', start, 2, { value: 8, right: mixedType });
+  else { mixedType = node('Type', start, 1, { value: 9, left: node('TypeField', start + 1, 1, { left: mixedType }) }); mixedTypeInput += ';}'; }
+}
+mixedTypeInput += '=0; in x';
+good('record and function types share maximum depth', mixedTypeInput, node('Let', 0, 3, {
+  left: node('Binding', 4, 1, { left: node('Integer', mixedTypeInput.indexOf('=') + 1, 1), right: mixedType }),
+  right: node('Name', mixedTypeInput.length - 1, 1),
+}));
+const mixedTypeOverflow = 'let x:' + '{f:fn():'.repeat(24) + 'int' + ';}'.repeat(24) + '=0; in x';
+bad(mixedTypeOverflow, 'TooDeep', 6 + 23 * 8 + 3, 2);
 let large = node('Name', 0, 1);
 for (let index = 0; index < 2047; ++index) large = node('Postfix', 1 + index * 2, 2, { op: 'Increment', left: large });
 good('maximum arena', 'x' + '++'.repeat(2047), large);
@@ -695,6 +797,20 @@ for (let count = 2043; count <= 2047; ++count) {
   if (count === 2047) { at = bound.right.left; while (at.next) at = at.next; }
   bad(fixture.input, 'TooManyNodes', at.start, at.length);
 }
+const manyTypeFields = count => recordType(Array.from({ length: count }, () => ({ name: 'f', type: 'Int' })));
+rendered('full record-type field arena', letIn([binding('x', { kind: 'Unary', operator: '+', left: integer(0) }, manyTypeFields(1021))], named('x')));
+for (const count of [1022, 1023, 1024]) {
+  rendered('record-type arena overflow', letIn([binding('x', integer(0), manyTypeFields(count))], named('x')));
+  const fixture = fixtures.pop(); let at = count === 1022 ? fixture.tree.right : fixture.tree.left.left;
+  if (count === 1024) { at = fixture.tree.left.right.left; while (at.next) at = at.next; at = at.left; }
+  bad(fixture.input, 'TooManyNodes', at.start, at.length);
+}
+rendered('record-type field node allocation overflow', letIn([
+  binding('saved', { kind: 'Text', text: 'retained\0\xff' }, { type: 'String' }), binding('x', integer(0), manyTypeFields(1022)),
+], named('x')));
+const typeFieldOverflow = fixtures.pop(); let finalTypeField = typeFieldOverflow.tree.left.next.right.left;
+while (finalTypeField.next) finalTypeField = finalTypeField.next;
+bad(typeFieldOverflow.input, 'TooManyNodes', finalTypeField.start, finalTypeField.length);
 
 function flatten(tree) {
   const nodes = [], pending = [tree], ids = new Map();
@@ -826,6 +942,9 @@ for (const [input, status, error] of [
   ['let inc:fn(int):int=fn(x:int):int=>x+1; in inc(41)', 0, ''],
   ['fn(f:fn(int):int,x:int):int=>f(x)', 0, ''],
   ['fn(x:int):fn(int):int=>fn(y:int):int=>x+y', 0, ''],
+  ['let x:{answer:int;}={answer=42;}; in x.answer', 0, ''],
+  ['fn(x:{value:int;}):{value:int;}=>x', 0, ''],
+  ['let x:{f:int}=0; in x', 65, "expression:1:13: error: expected ';' after type field\n"],
   ['fn(x:int):int=>x+1', 0, ''], ['(fn(x:int):int=>x)(42)', 0, ''],
   ['let add=fn(x:int,y:int):int=>x+y; in add(20,22)', 0, ''],
   ['fn', 65, "expression:1:3: error: expected '(' after 'fn'\n"],

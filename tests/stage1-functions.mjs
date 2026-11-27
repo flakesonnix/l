@@ -52,6 +52,7 @@ const recordValue = (value, options = {}) => ({ kind: 'Record', bindings: [{ nam
 const conditional = (condition, yes, no) => ({ kind: 'If', condition, yes, no });
 const functionValue = (parameters, body, result = { type: 'Int' }) => ({ kind: 'Function', parameters, body, result });
 const functionType = (parameters = [], result = { type: 'Int' }) => ({ type: 'Function', parameters, result });
+const recordType = (fields = []) => ({ type: 'Record', fields });
 
 // Independent trees are emitted with exact spans, not reparsed into an oracle.
 function rendered(name, tree, options = {}) {
@@ -73,6 +74,15 @@ function rendered(name, tree, options = {}) {
     put(tree.type.toLowerCase()); return null;
   }
   function annotation(tree) {
+    if (tree.type === 'Record') {
+      const result = enode('Type', put('{'), 1, { value: 9 }); let last = null;
+      for (const field of tree.fields) {
+        const current = enode('TypeField', put(field.name), field.name.length); put(':'); current.left = annotation(field); put(';');
+        if (last) last.next = current; else result.left = current;
+        last = current;
+      }
+      put('}'); return result;
+    }
     if (tree.type === 'Function') {
       const result = enode('Type', put('fn'), 2, { value: 8 }); put('('); let last = null;
       for (const parameter of tree.parameters) {
@@ -463,6 +473,7 @@ for (const [text, error, marker, nested] of [
   ['using T;', 'ExpectedAliasAssign', ';'], ['using T::U=int;', 'ExpectedAliasAssign', '::'],
   ['using T.U=int;', 'ExpectedAliasAssign', '.'], ['using T=', 'ExpectedType', ''],
   ['using T=;', 'ExpectedType', ';'], ['using T=const int;', 'ExpectedType', 'const'],
+  ['using T={f:int;};', 'ExpectedType', '{'],
   ['using T=int', 'ExpectedAliasSemicolon', ''], ['using T=int[3];', 'ExpectedAliasSemicolon', '['],
   ['using T=int(1);', 'ExpectedAliasSemicolon', '('], ['using T=ns.Type;', 'ExpectedAliasSemicolon', '.'],
   ['using T=ns::;', 'Expression', ';', { expressionError: 'ExpectedName' }],
@@ -571,6 +582,24 @@ rendered('function types retain nested signatures across declarations', { functi
   namespace('n', [fn({ body: block([local('String', { value: { kind: 'Text', text: 'retained\0\xff' } }),
     { kind: 'Return', value: functionValue([{ name: 'callback', ...functionType([{ type: 'Int' }]) }], named('callback'), functionType([{ type: 'Int' }])) }]) })]),
 ] });
+rendered('record types retain fields and strings across declarations', { functions: [
+  storage('Constant', 'Auto', { value: letValue(recordValue({ kind: 'Text', text: 'saved\0\xff' }), recordType([{ name: 'x', type: 'String' }])) }),
+  namespace('n', [fn({ body: block([local('Auto', { value: recordValue(named('unknown'), recordType()) }),
+    { kind: 'Return', value: functionValue([{ name: 'input', ...recordType([{ name: 'callback', ...functionType([], recordType()) }]) }],
+      named('input'), recordType([{ name: 'x', type: 'Named', typeName: 'types::Item' }])) }]) })]),
+] });
+rendered('record-type nodes fill the shared file arena', { functions: [
+  storage('Constant', 'Auto', { value: letValue({ kind: 'Chain', count: 2041 }, recordType([{ name: 'f', type: 'Int' }])) }), fn(),
+] });
+const recordTypeArenaOverflow = rendered('record-type arena overflow into later signature', { functions: [
+  storage('Constant', 'Auto', { value: letValue({ kind: 'Chain', count: 2041 }, recordType([{ name: 'f', type: 'Int' }])) }), fn({ type: 'Named', typeName: 'T' }),
+] });
+fixtures.pop(); bad(recordTypeArenaOverflow.input, 'Expression', recordTypeArenaOverflow.tree.items.next.typeName.start, 1, { expressionError: 'TooManyNodes' });
+const recordTypeRootOverflow = rendered('record-type root allocation overflow after earlier declarations', { functions: [
+  storage('Constant', 'Auto', { value: { kind: 'Chain', count: 2046 } }),
+  storage('Constant', 'Auto', { value: functionValue([], integer(0), recordType()) }),
+] });
+fixtures.pop(); bad(recordTypeRootOverflow.input, 'Expression', recordTypeRootOverflow.tree.items.next.expression.right.left.start, 1, { expressionError: 'TooManyNodes' });
 rendered('function-type nodes fill the shared file arena', { functions: [
   storage('Constant', 'Auto', { value: letValue({ kind: 'Chain', count: 2042 }, functionType()) }), fn(),
 ] });
@@ -627,6 +656,11 @@ for (const [text, error, marker, nested] of [
     { statementError: 'Expression', expressionError: 'ExpectedExpression' }],
   ['const string text="old"; int f(){return fn(f:fn(int,):int):int=>0;}', 'Statement', '):',
     { statementError: 'Expression', expressionError: 'ExpectedType' }],
+  ['const auto value=let x:{f:int}=0; in x;', 'Expression', '}', { expressionError: 'ExpectedTypeSemicolon' }],
+  ['const string text="old"; int f(){return fn(x:{f:;}):int=>0;}', 'Statement', ';}',
+    { statementError: 'Expression', expressionError: 'ExpectedType' }],
+  ['const string text="old"; int f(){return fn(x:{f:@;}):int=>0;}', 'Statement', '@',
+    { statementError: 'Expression', expressionError: 'Lexical', lexical: 'UnsupportedCharacter' }],
 ]) {
   const input = 'module m; ' + text;
   bad(input, error, input.indexOf(marker, 10), 1, nested);
@@ -678,6 +712,17 @@ const typeDepthOverflow = rendered('overflow namespace, body and function-type d
 fixtures.pop(); let typeLeaf = typeDepthOverflow.tree.items.items.body.body.expression.right.left;
 while (typeLeaf.right.value === 8) typeLeaf = typeLeaf.right;
 bad(typeDepthOverflow.input, 'Statement', typeLeaf.start, 2, { statementError: 'TooDeep', expressionError: 'TooDeep' });
+let nestedRecordType = { type: 'Int' };
+for (let index = 0; index < 44; index++) nestedRecordType = recordType([{ name: 'f', ...nestedRecordType }]);
+rendered('maximum namespace, body and record-type depth', { functions: [namespace('n', [fn({ body: block([
+  { kind: 'Return', value: functionValue([], integer(0), nestedRecordType) },
+]) })])] });
+const recordTypeDepthOverflow = rendered('overflow namespace, body and record-type depth', { functions: [namespace('n', [fn({ body: block([
+  { kind: 'Return', value: functionValue([], integer(0), recordType([{ name: 'f', ...nestedRecordType }])) },
+]) })])] });
+fixtures.pop(); let recordTypeLeaf = recordTypeDepthOverflow.tree.items.items.body.body.expression.right.left;
+while (recordTypeLeaf.left.left.value === 9) recordTypeLeaf = recordTypeLeaf.left.left;
+bad(recordTypeDepthOverflow.input, 'Statement', recordTypeLeaf.start, 1, { statementError: 'TooDeep', expressionError: 'TooDeep' });
 for (const [text, error, marker, nested] of [
   ['const int =1;', 'ExpectedGlobalName', '='], ['static int =1;', 'ExpectedGlobalName', '='],
   ['const int x;', 'ExpectedGlobalInitializer', ';'], ['static int x;', 'ExpectedGlobalInitializer', ';'],
@@ -913,6 +958,8 @@ for (const [input, status, error] of [
   ['module m; const auto value=if true then 42 else unknown; int f(){if(a)return if b then 1 else 2;else return 3;}', 0, ''],
   ['module m; const auto inc=fn(x:int):int=>x+1; int f(){return inc(41);}', 0, ''],
   ['module m; const auto value=let f:fn(int):int=callback; in f; int g(){return fn(f:fn(int):int,x:int):int=>f(x);}', 0, ''],
+  ['module m; const auto value=let x:{answer:int;}={answer=42;}; in x; int f(){return fn(x:{value:int;}):{value:int;}=>x;}', 0, ''],
+  ['module m; const auto value=let x:{f:int}=0; in x;', 65, "function:1:40: error: expected ';' after type field\n"],
   [readFileSync(resolve(root, 'examples/answer.l')), 0, ''],
   [readFileSync(resolve(root, 'examples/io_demo.l')), 0, ''],
   [readFileSync(driver), 0, ''],

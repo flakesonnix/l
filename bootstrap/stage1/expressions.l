@@ -31,6 +31,7 @@ namespace kind {
     pub const int Function = 20;
     pub const int Signature = 21;
     pub const int Parameter = 22;
+    pub const int TypeField = 23;
 }
 
 namespace type_kind {
@@ -43,6 +44,7 @@ namespace type_kind {
     pub const int Auto = 6;
     pub const int Named = 7;
     pub const int Function = 8;
+    pub const int Record = 9;
 }
 
 namespace op {
@@ -71,7 +73,8 @@ namespace op {
 pub enum Error { None, Lexical, ExpectedExpression, ExpectedName, ExpectedOpen,
                  ExpectedClose, TrailingInput, TooDeep, TooManyNodes,
                  ExpectedAssign, ExpectedSemicolon, ExpectedIn, ExpectedType,
-                 ExpectedThen, ExpectedElse, ExpectedParameters, ExpectedColon, ExpectedArrow };
+                 ExpectedThen, ExpectedElse, ExpectedParameters, ExpectedColon, ExpectedArrow,
+                 ExpectedTypeSemicolon };
 pub struct Diagnostic {
     Error kind;
     lexer::Error lexical;
@@ -276,6 +279,7 @@ int annotated_type() {
     if (failure != Error::None) return -1;
     lexer::Token at = look();
     if (at.kind == lexer::Kind::Fn) return function_type(at);
+    if (at.kind == lexer::Kind::LeftBrace) return record_type(at);
     int type = type_kind::Invalid;
     int name = -1;
     switch (at.kind) {
@@ -323,7 +327,34 @@ int function_type(lexer::Token at) {
     return result;
 }
 
-// Let bindings and record fields share syntax, ordering and the same arena.
+int record_type(lexer::Token at) {
+    if (!enter_at(at)) return -1;
+    int result = make_node(kind::Type, op::None, at, -1, -1);
+    if (result != -1) values[result] = type_kind::Record;
+    advance();
+    int first = -1;
+    int last = -1;
+    while (failure == Error::None && current_kind != lexer::Kind::RightBrace) {
+        lexer::Token name = look();
+        if (name.kind == lexer::Kind::End) { reject(Error::ExpectedClose, name); break; }
+        expect(lexer::Kind::Name, Error::ExpectedName);
+        expect(lexer::Kind::Colon, Error::ExpectedColon);
+        int type = annotated_type();
+        expect(lexer::Kind::Semicolon, Error::ExpectedTypeSemicolon);
+        int field = make_node(kind::TypeField, op::None, name, type, -1);
+        if (field == -1) break;
+        if (last == -1) first = field;
+        else nexts[last] = field;
+        last = field;
+    }
+    expect(lexer::Kind::RightBrace, Error::ExpectedClose);
+    leave();
+    if (failure != Error::None) return -1;
+    lefts[result] = first;
+    return result;
+}
+
+// Let bindings and record value fields share syntax, ordering and the same arena.
 int binding_list(lexer::Kind closing, Error missing_close) {
     int first = -1;
     int last = -1;
@@ -608,6 +639,7 @@ pub string error_message(Error error) {
         case Error::ExpectedParameters: return "expected '(' after 'fn'";
         case Error::ExpectedColon: return "expected ':' before type";
         case Error::ExpectedArrow: return "expected '=>' before function body";
+        case Error::ExpectedTypeSemicolon: return "expected ';' after type field";
         default: return "unknown expression error";
     }
 }

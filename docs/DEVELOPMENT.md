@@ -12,9 +12,9 @@ complete grammar is not finalized or implemented. See
 left-to-right evaluation, explicit module semantics and IR/bytecode **1.9** remain
 unchanged. Stage 1 additionally syntax-checks provisional `let … in`, record,
 `if … then … else …` and typed `fn(x: int): int => x` expressions, including binding
-annotations and recursive `fn(int): int` function types, without resolving, typing
-or evaluating them. Stage 0 still treats `let`/`in`/`then`/`fn` as identifiers and
-cannot compile these provisional expressions.
+annotations, recursive `fn(int): int` function types and `{ answer: int; }` record
+types, without resolving, typing or evaluating them. Stage 0 still treats
+`let`/`in`/`then`/`fn` as identifiers and cannot compile these provisional expressions.
 The commands below exercise the implemented grammar, not a complete replacement.
 
 ## Checkout and prerequisites
@@ -187,6 +187,7 @@ bytes, including NUL and values above 127; they do not perform text conversion.
 | Stage 1 conditional expressions | 1.9 unchanged | Syntax-only branches; `then` is reserved only in Stage 1 input. |
 | Stage 1 typed function expressions | 1.9 unchanged | Syntax-only parameters/result/body; `fn` keyword and `=>` operator are Stage 1-only. |
 | Stage 1 function type annotations | 1.9 unchanged | Higher-order syntax descriptors; shared arena/depth limits, no type checking. |
+| Stage 1 record type annotations | 1.9 unchanged | Named field syntax descriptors; shared limits, no structural type checking. |
 | Complete source-syntax replacement | 1.9 unchanged | Not implemented; Stage 0 still accepts only legacy syntax. |
 
 The loader accepts only the current exact version, including for programs that do
