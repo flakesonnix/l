@@ -454,6 +454,7 @@ for (const [input, error, marker] of [
 }
 bad('', 'Expression', 0, 0, 'ExpectedExpression');
 bad('let x=42;', 'Expression', 9, 0, 'ExpectedIn');
+bad('type T=int;', 'Expression', 0, 4, 'ExpectedExpression');
 bad('int x;', 'ExpectedInitializer', 5);
 bad('T x;', 'ExpectedInitializer', 3);
 bad('for(int i;;);', 'ExpectedInitializer', 9);

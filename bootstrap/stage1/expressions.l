@@ -629,6 +629,7 @@ pub void begin() {
 pub lexer::Token current() { return look(); }
 pub bool consume(lexer::Kind kind) { return take(kind); }
 pub int parse_next() { return expression(1); }
+pub int parse_type() { return annotated_type(); }
 pub void discard() { used = 0; text_used = 0; }
 
 // Parse exactly one expression from the lexer's current source, replaying it.

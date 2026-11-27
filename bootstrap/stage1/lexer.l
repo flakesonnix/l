@@ -13,7 +13,7 @@ pub enum Kind {
     Bang, Less, Greater, Assign, Equal, NotEqual, LessEqual, GreaterEqual,
     And, Or, Increment, Decrement, Scope,
     // Replacement-syntax tokens; existing token tags remain unchanged.
-    Let, In, Then, Fn, Arrow
+    Let, In, Then, Fn, Arrow, Type
 };
 
 pub enum Error {
@@ -168,6 +168,7 @@ Kind keyword() {
         case 116:
             if (word("true")) return Kind::True;
             if (word("then")) return Kind::Then;
+            if (word("type")) return Kind::Type;
             break;
         case 117: if (word("using")) return Kind::Using; break;
         case 118: if (word("void")) return Kind::Void; break;

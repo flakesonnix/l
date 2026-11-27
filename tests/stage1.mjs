@@ -25,7 +25,7 @@ const quote = value => `"${[...bytes(value)].map(byte => `\\x${byte.toString(16)
 const keywords = new Map([
   'int', 'bool', 'void', 'auto', 'const', 'true', 'false', 'if', 'else', 'while', 'for',
   'return', 'module', 'break', 'continue', 'switch', 'case', 'default', 'import', 'as',
-  'pub', 'namespace', 'static', 'using', 'struct', 'enum', 'byte', 'string', 'extern', 'let', 'in', 'then', 'fn',
+  'pub', 'namespace', 'static', 'using', 'struct', 'enum', 'byte', 'string', 'extern', 'let', 'in', 'then', 'fn', 'type',
 ].map(word => [word, word[0].toUpperCase() + word.slice(1)]));
 const singles = Object.fromEntries([...('{}()[];:,.+-*/%!<>=')].map((value, index) => [value, [
   'LeftBrace', 'RightBrace', 'LeftParen', 'RightParen', 'LeftBracket', 'RightBracket',
@@ -91,6 +91,7 @@ good('replacement keyword boundaries', 'let0 let_ letx _let xlet LET Let in0 in_
 good('replacement keyword trivia', 'let/**/in;let(in)\nlet\tin\r\n"let in" // let in\n/* let in */ let in');
 good('conditional keyword boundaries and trivia', 'then then0 then_ _then Then THEN thenx xthen /* then */ "then"\nif/**/a\tthen//branch\n b else c');
 good('function keyword and arrow boundaries', 'fn fn0 fn_ _fn Fn FN fnx xfn => ==> >=> ===> = > /* fn => */ "fn =>"\nfn/**/()=>0');
+good('type keyword boundaries and trivia', 'type type0 type_ _type Type TYPE typex xtype /* type */ "type"\ntype/**/Item\t=\r\n[int];');
 for (const name of ['constructor', '__defineGetter__', '__defineSetter__', 'hasOwnProperty',
   '__lookupGetter__', '__lookupSetter__', 'isPrototypeOf', 'propertyIsEnumerable',
   'toString', 'valueOf', '__proto__', 'toLocaleString']) {
@@ -226,7 +227,7 @@ if (batch.length) runBatch(batch);
 
 // Stage 1's new keyword tags do not reserve identifiers in the Stage 0 compiler.
 const legacySource = resolve(work, 'legacy_keywords.l'), legacyOutput = resolve(work, 'legacy_keywords.lbc');
-writeFileSync(legacySource, 'module tests.legacy_keywords; int fn(int in){return in;} int then(int in){return fn(in);} int let(int in){return then(in);} int main(){return let(42);}\n');
+writeFileSync(legacySource, 'module tests.legacy_keywords; int type(int in){return in;} int fn(int in){return type(in);} int then(int in){return fn(in);} int let(int in){return then(in);} int main(){return let(42);}\n');
 command(42, ['run', legacySource, '--manifest', manifest]);
 command(0, ['compile', legacySource, '--manifest', manifest, '-o', legacyOutput]);
 command(0, ['check', legacyOutput]);

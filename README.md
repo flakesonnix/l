@@ -34,10 +34,12 @@ higher-order function types such as `fn(int): int`, record type annotations
 such as `{ answer: int; }` and list type annotations such as `[int]`.
 Module/namespace files also accept provisional `[pub] let name: Type = value;`
 bindings, with optional annotations and no `in` body.
+Provisional `[pub] type Name = Type;` declarations accept the same recursive type
+syntax, including record, list and function targets.
 It does not resolve, type-check or evaluate them. Stage 0 still uses the legacy
-grammar and treats `let`/`in`/`then`/`fn` as identifiers. These AST-only slices do
-not add a complete replacement source grammar, record/list runtime or first-class
-function execution.
+grammar and treats `let`/`in`/`then`/`fn`/`type` as identifiers. These AST-only
+slices do not add a complete replacement source grammar, record/list runtime or
+first-class function execution.
 
 Static typing, eager left-to-right evaluation and the
 [module-system semantics](spec/module-system-v0.1.1.md) stay intact. Nix-style lazy
@@ -86,7 +88,7 @@ expression parser, statement/local-declaration parser, module/import header pars
 function-file parser and stdin syntax-check drivers, compiled and executed by
 Stage 0. They use legacy bootstrap syntax. Function files support definitions,
 `extern` declarations, `using` aliases, module constants, scalar/static-array
-storage, provisional `let` bindings and nested/reopened namespaces;
+storage, provisional `let`/`type` declarations and nested/reopened namespaces;
 struct/enum declarations remain unimplemented.
 There is **no semantic checker, code generator or self-hosted compiler** yet.
 These drivers do not check types, resolve names or evaluate the input.
@@ -107,6 +109,7 @@ printf 'module app.main; import std.io; import app.types::{Pair as P,};' | ./bui
 printf 'module app.main; pub using Count=int; namespace math{pub Count answer(){return 42;}}' | ./build/l run build/stage1-function.lbc
 printf 'module app.data; pub const int answer=42; namespace buffers{static byte data[8];}' | ./build/l run build/stage1-function.lbc
 printf 'module app.main; pub let answer: int = 42; namespace math{pub let inc = fn(x: int): int => x+1;}' | ./build/l run build/stage1-function.lbc
+printf 'module app.data; pub type Item = { value: int; }; pub let items: [Item] = [{ value=42; }];' | ./build/l run build/stage1-function.lbc
 node tests/stage1.mjs ./build/l
 node tests/stage1-expressions.mjs ./build/l
 node tests/stage1-statements.mjs ./build/l
@@ -150,6 +153,8 @@ provisional [let/in](bootstrap/stage1/README.md#letin-expressions),
 [function](bootstrap/stage1/README.md#function-expressions) expression slices.
 Its [file bindings](bootstrap/stage1/README.md#provisional-file-bindings) reuse
 those expressions and annotations without changing legacy declaration syntax.
+[Type declarations](bootstrap/stage1/README.md#provisional-type-declarations)
+record recursive targets without resolving or expanding aliases.
 
 ## Supported subset
 

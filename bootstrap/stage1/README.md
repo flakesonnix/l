@@ -2,8 +2,8 @@
 
 These are the first L-written implementation slices. Stage 0 compiles them to
 existing **1.9 bytecode**, and the Stage 0 VM executes them. The file parser accepts
-headers, functions, aliases, module constants, static storage, provisional `let`
-bindings and namespaces; struct/enum declarations remain unimplemented.
+headers, functions, aliases, module constants, static storage, provisional
+`let`/`type` declarations and namespaces; struct/enum declarations remain unimplemented.
 There is no semantic checker, code generator or complete compiler yet. The
 statement parser includes local declarations; the separate header driver handles
 module/import prefixes only. Running a
@@ -19,13 +19,14 @@ plus provisional typed [function expressions](#function-expressions), including 
 [function](#function-types), [record](#record-types) and [list](#list-types) type
 annotations.
 Module/namespace files also support provisional
-[file bindings](#provisional-file-bindings).
+[file bindings](#provisional-file-bindings) and
+[type declarations](#provisional-type-declarations).
 The approved replacement is typed and Nix-inspired: declarative bindings,
 `let/in`, records and expression-oriented functions, with explicit modules.
 It is a breaking source migration, not a permanent dual grammar. The complete
 replacement grammar is not finalized or implemented; these expression and
-file-binding slices are syntax-checked so far.
-`let`/`in`/`then`/`fn` are reserved in Stage 1 input, including in identifier
+file-binding/type-declaration slices are syntax-checked so far.
+`let`/`in`/`then`/`fn`/`type` are reserved in Stage 1 input, including in identifier
 positions; Stage 0 still accepts them as ordinary identifiers.
 
 Static typing, eager left-to-right evaluation and the normative
@@ -47,7 +48,7 @@ silent on success; none prints tokens or an AST.
 | `expression_main.l` | `stage1-expression.lbc` | Exactly one expression, without a trailing semicolon. |
 | `statement_main.l` | `stage1-statement.lbc` | Exactly one statement or block, including local declarations. |
 | `header_main.l` | `stage1-header.lbc` | A module declaration and imports only, without a body. |
-| `function_main.l` | `stage1-function.lbc` | A module/import header and supported declarations, including namespaces, aliases, globals and provisional `let` bindings; no struct/enum definitions. |
+| `function_main.l` | `stage1-function.lbc` | A module/import header and supported declarations, including namespaces, aliases, globals and provisional `let`/`type` declarations; no struct/enum definitions. |
 
 From the repository root:
 
@@ -69,6 +70,7 @@ printf 'module app.main; import std.io; import app.types::{Pair as P,};' | ./bui
 printf 'module app.main; pub using Count=int; namespace math{pub Count answer(){return 42;}}' | ./build/l run build/stage1-function.lbc
 printf 'module app.data; pub const int answer=42; namespace buffers{static byte data[8];}' | ./build/l run build/stage1-function.lbc
 printf 'module app.main; pub let answer: int = 42; namespace math{pub let inc = fn(x: int): int => x+1;}' | ./build/l run build/stage1-function.lbc
+printf 'module app.data; pub type Item = { value: int; }; pub let items: [Item] = [{ value=42; }];' | ./build/l run build/stage1-function.lbc
 node tests/stage1.mjs ./build/l
 node tests/stage1-expressions.mjs ./build/l
 node tests/stage1-statements.mjs ./build/l
@@ -175,10 +177,11 @@ magnitude is legal; the lexer does not accept it as an ordinary positive int val
 ASCII identifiers, decimal literals, comments and literal-backed string escapes
 match Stage 0's lexical subset. Punctuation/operators additionally recognize `=>`
 as `Kind::Arrow` only in Stage 1. Keywords match Stage 0 plus `let` (`Kind::Let`),
-`in` (`Kind::In`), `then` (`Kind::Then`) and `fn` (`Kind::Fn`), reserved for the
-replacement grammar. Only exact, lowercase spellings are keywords: `let0`, `let_`,
-`_let`, `inlet`, `In`, `then0`, `Then`, `fn0` and `Fn` remain names. Existing token
-tags are unchanged; no token format is serialized. Stage 0 has no `=>` operator.
+`in` (`Kind::In`), `then` (`Kind::Then`), `fn` (`Kind::Fn`) and `type` (`Kind::Type`),
+reserved for the replacement grammar. Only exact, lowercase spellings are keywords:
+`let0`, `let_`, `_let`, `inlet`, `In`, `then0`, `Then`, `fn0`, `Fn`, `type0` and
+`Type` remain names. Existing token tags are unchanged; no token format is
+serialized. Stage 0 has no `=>` operator.
 Comments are non-nesting and may contain high bytes, but not NUL.
 Raw string contents must be printable ASCII; escapes preserve all 256 byte values.
 Error kinds are internal diagnostics, not a serialized token or compiler-artifact
@@ -240,6 +243,10 @@ Internal `parse_binding()` parses one `name [:type] = expression;` from the curr
 name token, returning an expression `Binding` node without requiring EOF or
 resetting arenas. Let/record parsers and provisional file declarations share it;
 its caller owns the enclosing depth level and rollback.
+Internal `parse_type()` parses one primitive/named/compound `Type` descriptor from
+the current token, without requiring EOF, resetting arenas or adding an enclosing
+depth level. Type constructors retain their own shared-depth guards; callers own
+the surrounding declaration level and rollback.
 
 ### Let/in expressions
 
@@ -751,8 +758,8 @@ For example, unknown named types, `void`/`auto` parameters, duplicate signatures
 and `break` outside a loop remain syntax-valid.
 
 The separate function arena permits **1024 nodes** (including the root,
-namespaces, parameters, aliases, globals and provisional bindings), with **256
-functions** per file.
+namespaces, parameters, aliases, globals and provisional `let`/`type` declarations),
+with **256 functions** per file.
 Other declaration kinds do not count as functions. Header, statement and expression
 arenas retain their existing limits; their budgets cover the entire file, **not
 each function separately**. Named declaration types also use expression
@@ -762,7 +769,7 @@ budget as nested statements/expressions. Thus 48 nested empty namespaces fit, or
 47 around an empty function block; the next level reports a normal diagnostic.
 
 Each function `Node` records its integer `kind` (`Module`, `Function`, `Parameter`,
-`Namespace`, `Alias`, `Constant`, `Static`, `Binding`),
+`Namespace`, `Alias`, `Constant`, `Static`, `Binding`, `TypeAlias`),
 associated token's start/length/line/column, `declared_type`, `type_name`,
 `name_start`/`name_length`, `exported`, `external`, `immutable`, and the links below:
 
@@ -795,6 +802,11 @@ associated token's start/length/line/column, `declared_type`, `type_name`,
   `Type`. `declared_type` is `Invalid`, `type_name` and other links are absent;
   `external`/`immutable` are false. The expression binding's `next` is absent.
   The associated file token is the leading `let` or `pub`.
+- A provisional `TypeAlias` records its name span and `exported` flag. Its
+  `expression` is the target's **expression-arena `Type` descriptor**, not an
+  initializer. `declared_type` is `Invalid`, `type_name` and other links are absent,
+  and `external`/`immutable` are false. The associated file token is the leading
+  `type` or `pub`. Legacy `using` aliases retain the separate `Alias` contract.
 - Other node kinds have absent `expression`/`array` links. All previous fields
   retain their meaning; these two appended links are internal AST data, not a
   new serialized format.
@@ -857,6 +869,55 @@ resolved, duplicate/forward/recursive bindings checked, annotations type-checked
 values evaluated or input storage allocated. `pub` does not perform export lookup,
 and no function value or capture environment is created. The intended language
 remains statically typed and eager; Stage 0 and bytecode 1.9 remain unchanged.
+
+### Provisional type declarations
+
+Type declarations extend the replacement file slice at module and namespace
+scope, using the same type parser as provisional annotations:
+
+```text
+type-declaration := "pub"? "type" identifier "=" type ";"
+```
+
+Targets include primitive and qualified names, records, lists and function types,
+including arbitrary nesting within the shared limit. For example,
+`pub type Item={value:int;};`, `type Items=[Item];` and
+`type Mapper=fn(Item):[Item];` record written targets without resolving them.
+An explicit module/import header is still required. Declarations coexist with
+provisional `let` and legacy declarations, including in nested/reopened namespaces.
+`pub` is recorded per declaration and does not change namespace visibility.
+
+Names are single identifiers and the target/semicolon are mandatory. Type
+parameters, opaque/nominal declarations, qualified/dotted declaration names,
+`extern`/`const`/`static` modifiers and initializer expressions are not supported.
+This does not add local type declarations: `type Item=int;` is rejected inside
+legacy statement bodies. Legacy `using` targets and function/declaration types
+remain primitive/qualified forms; this slice does not expand that grammar.
+
+`kind::TypeAlias` (9) uses one declaration-arena node with an `expression` link
+to the full target `Type`. The target's primitive/named/function/record/list tag
+is an `expressions::type_kind`, not a legacy `statements::type_kind`. No extra
+declaration-name node, new AST field or serialized format is added. Targets and
+their children share the 2048-node expression arena with earlier strings, bindings,
+bodies and later signatures. A function target with 2046 primitive parameter
+types and a primitive result fills it exactly.
+
+Type declarations use neither the 256-function budget nor statement nodes.
+1023 primitive type declarations fill the 1024-node declaration arena and use
+1023 expression nodes. Each active declaration enters one shared syntax level,
+plus levels for recursive target constructors. Thus 47 surrounding namespaces
+permit a primitive target; the next namespace makes declaration entry fail.
+Inside one namespace, 46 nested target constructors fit. Failures preserve the
+first nested diagnostic and hide all four arenas, including earlier strings.
+
+`type` is reserved only in Stage 1 input, including identifier positions; `type0`
+and `Type` remain names. Stage 0 still accepts `type` as an identifier. These are
+unresolved alias-form syntax nodes: targets are not expanded or checked for cycles,
+duplicates or structural equivalence. No nominal identity, layout or runtime type
+is created.
+Self-referential, mutually recursive, unresolved, `void` and `auto` targets can be
+syntax-valid without being semantically valid. Stage 0 and bytecode 1.9 are
+unchanged.
 
 ### Namespace syntax and limits
 
@@ -1005,6 +1066,11 @@ exercise streaming binding handoff, malformed declarations, all-arena rollback,
 exact declaration/expression/depth limits and independence from function/statement
 budgets. The largest fixture uses wider generated assertion chunks and one parse
 per VM run to stay within unchanged bootstrap function/instruction limits.
+Type-declaration models check all target forms, visibility/name metadata,
+compound child links, mixed legacy/provisional declarations, namespaces, strings,
+unresolved cycles, malformed targets and lexical failures. Exact declaration,
+target-arena and depth boundaries include later signatures and rollback. Lexer
+models additionally check `type` boundaries and Stage 0 identifier compatibility.
 Statement/file models check streaming handoff, shared depth and all-arena rollback
 when a binding fails after earlier declarations or retained strings.
 

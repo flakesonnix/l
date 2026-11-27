@@ -201,6 +201,10 @@ rendered('qualified name', named('app::ns::item'));
 for (const name of ['let0', 'let_', '_let', 'Let', 'in0', 'in_', '_in', 'In', 'inlet', 'letin', 'then0', 'then_', '_then', 'Then', 'fn0', 'fn_', '_fn', 'Fn']) {
   rendered(`replacement keyword boundary ${name}`, named(name));
 }
+for (const name of ['type0', 'type_', '_type', 'Type', 'TYPE', 'xtype']) rendered(`type keyword boundary ${name}`, named(name));
+bad('type', 'ExpectedExpression', 0, 4);
+bad('item.type', 'ExpectedName', 5, 4);
+bad('let x:type=0; in x', 'ExpectedType', 6, 4);
 rendered('empty call', { kind: 'Call', left: named('f'), arguments: [] });
 rendered('empty struct', { kind: 'Struct', left: named('P'), arguments: [] });
 rendered('trailing struct comma', { kind: 'Struct', left: named('P'), arguments: [integer(1), integer(2)], trailing: true });

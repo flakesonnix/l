@@ -56,6 +56,7 @@ const recordType = (fields = []) => ({ type: 'Record', fields });
 const listValue = (elements = [], trailing = false) => ({ kind: 'List', elements, trailing });
 const listType = (element = { type: 'Int' }) => ({ type: 'List', element });
 const fileBinding = (options = {}) => ({ kind: 'Binding', name: 'value', value: integer(42), ...options });
+const typeDeclaration = (type = 'Int', options = {}) => ({ kind: 'TypeAlias', name: 'Item', type, ...options });
 
 // Independent trees are emitted with exact spans, not reparsed into an oracle.
 function rendered(name, tree, options = {}) {
@@ -242,6 +243,14 @@ function rendered(name, tree, options = {}) {
         item.nameStart = binding.start; item.nameLength = binding.length;
         if (functionTree.type) { put(':'); binding.right = annotation(functionTree); }
         put('='); binding.left = expr(functionTree.value); put(';'); item.expression = binding;
+        if (last) last.next = item; else first = item;
+        last = item; continue;
+      }
+      if (functionTree.kind === 'TypeAlias') {
+        const item = fnode('TypeAlias', input.length, functionTree.exported ? 3 : 4, { exported: !!functionTree.exported });
+        if (functionTree.exported) put(`pub${gap}`);
+        put(`type${gap}`); item.nameStart = put(functionTree.name); item.nameLength = functionTree.name.length;
+        put('='); item.expression = annotation(functionTree); put(';');
         if (last) last.next = item; else first = item;
         last = item; continue;
       }
@@ -1003,6 +1012,125 @@ for (const type of ['List', 'Record', 'Function']) {
   bad(overflow.input, 'TooDeep', leaf.start, type === 'Function' ? 2 : 1, { expressionError: 'TooDeep' });
 }
 
+for (const type of types) for (const exported of [false, true]) for (const scoped of [false, true]) {
+  const item = typeDeclaration(type, { typeName: 'pkg::types::Item', exported });
+  rendered(`type declaration ${type} ${exported} ${scoped}`, { functions: [scoped ? namespace('n', [item]) : item] });
+}
+for (const target of [recordType(), listType(), functionType(),
+  recordType([{ name: 'items', ...listType(recordType([{ name: 'value', type: 'Int' }])) },
+    { name: 'callback', ...functionType([listType()], listType({ type: 'Named', typeName: 'types::Item' })) }])]) {
+  for (const exported of [false, true]) rendered(`compound type declaration ${target.type} ${exported}`, { functions: [namespace('n', [typeDeclaration(target.type, { ...target, exported })])] });
+}
+rendered('type declarations compose with provisional bindings and legacy declarations', { imports: [{ path: 'missing.types', alias: 'types' }], functions: [
+  fileBinding({ name: 'saved', type: 'String', value: { kind: 'Text', text: 'saved\0\xff' } }),
+  typeDeclaration('Record', { ...recordType([{ name: 'value', type: 'Int' }]), exported: true }),
+  fileBinding({ name: 'items', ...listType({ type: 'Named', typeName: 'Item' }), value: listValue([recordValue(integer(42))]) }),
+  namespace('n', [typeDeclaration('Function', { name: 'Mapper', ...functionType([{ type: 'Named', typeName: 'Item' }], listType({ type: 'Named', typeName: 'types::Result' })) }),
+    alias('Named', { typeName: 'Mapper' }), storage('Static', 'Byte', { array: integer(3) }), fn({ type: 'Named', typeName: 'Item' })]),
+  namespace('n', [typeDeclaration('List', { name: 'Items', ...listType({ type: 'Named', typeName: 'Item' }), exported: true })]),
+] });
+rendered('type declarations do not resolve forward, duplicate or recursive targets', { functions: [
+  typeDeclaration('Named', { name: 'First', typeName: 'Later' }), typeDeclaration('Named', { name: 'Later', typeName: 'First' }),
+  typeDeclaration('Named', { name: 'Self', typeName: 'Self' }), typeDeclaration('Void', { name: 'First' }),
+  typeDeclaration('Auto', { name: 'Later' }), typeDeclaration('Named', { typeName: 'missing::Type' }),
+] });
+for (const name of ['constructor', '__proto__', 'Type', 'type0', 'type_']) rendered(`type declaration identifier ${name}`, { functions: [typeDeclaration('Int', { name })] });
+for (const gap of ['\n', '\t', '\r', '/*gap*/', '//gap\n']) rendered(`type declaration trivia ${JSON.stringify(gap)}`, { functions: [
+  typeDeclaration('Named', { typeName: 'types::Item', exported: true }), namespace('n', [typeDeclaration('List', { ...listType() })]),
+] }, { gap, leading: '\n/*before\xff*/\t', trailing: '\n//after\xff' });
+for (let index = 0; index < 32; ++index) {
+  const element = { type: types[index % types.length], typeName: 'types::Item' };
+  const targets = [element, listType(element), recordType([{ name: 'field', ...element }]), functionType([listType(element)], recordType([{ name: 'result', ...element }]))];
+  rendered(`generated type declarations ${index}`, { functions: [
+    fileBinding({ value: { kind: 'Text', text: `saved${String.fromCharCode(random(256))}` } }),
+    ...targets.map((target, part) => namespace(`n${part % 2}`, [typeDeclaration(target.type, { ...target, name: `T${part}`, exported: !!random(2) })])),
+    fn({ type: 'Named', typeName: 'n0::T0' }),
+  ] });
+}
+for (const [text, error, marker, nested] of [
+  ['type', 'ExpectedAliasName', ''], ['type int=int;', 'ExpectedAliasName', 'int'],
+  ['type type=int;', 'ExpectedAliasName', 'type=int'], ['type T', 'ExpectedAliasAssign', ''],
+  ['type T::U=int;', 'ExpectedAliasAssign', '::'], ['type T.U=int;', 'ExpectedAliasAssign', '.'],
+  ['type T:int;', 'ExpectedAliasAssign', ':'], ['type T=;', 'Expression', ';', { expressionError: 'ExpectedType' }],
+  ['type T=int', 'ExpectedAliasSemicolon', ''], ['type T=int[3];', 'ExpectedAliasSemicolon', '['],
+  ['type T=int(1);', 'ExpectedAliasSemicolon', '('], ['type T=fn():int=>42;', 'ExpectedAliasSemicolon', '=>'],
+  ['type T={value=1;};', 'Expression', '=', { expressionError: 'ExpectedColon' }],
+  ['type T={value:int};', 'Expression', '}', { expressionError: 'ExpectedTypeSemicolon' }],
+  ['type T={value:int=1;};', 'Expression', '=1', { expressionError: 'ExpectedTypeSemicolon' }],
+  ['type T=fn(int,):int;', 'Expression', ')', { expressionError: 'ExpectedType' }],
+  ['type T=fn(x:int):int;', 'Expression', ':', { expressionError: 'ExpectedClose' }],
+  ['type T=[];', 'Expression', ']', { expressionError: 'ExpectedType' }],
+  ['type T=[int,];', 'Expression', ',', { expressionError: 'ExpectedClose' }],
+  ['type T="value";', 'Expression', '"value"', { expressionError: 'ExpectedType' }],
+  ['type T=42;', 'Expression', '42', { expressionError: 'ExpectedType' }],
+  ['type T=const int;', 'Expression', 'const', { expressionError: 'ExpectedType' }],
+  ['type T=ns::;', 'Expression', ';', { expressionError: 'ExpectedName' }],
+  ['type T=ns::type;', 'Expression', 'type;', { expressionError: 'ExpectedName' }],
+  ['const type T=int;', 'ExpectedType', 'type'], ['extern type T=int;', 'ExpectedType', 'type'],
+  ['using T=fn(int):int;', 'ExpectedType', 'fn'],
+  ['type T=int; import p;', 'MisplacedHeader', 'import'], ['type T=int; module n;', 'MisplacedHeader', 'module'],
+  ['namespace n{type T=int;', 'ExpectedNamespaceClose', ''],
+  ['int f(){type T=int;}', 'Statement', 'type', { statementError: 'Expression', expressionError: 'ExpectedExpression' }],
+  ['let type=1;', 'Expression', 'type', { expressionError: 'ExpectedName' }],
+  ['using type=int;', 'ExpectedAliasName', 'type'], ['int type(){}', 'ExpectedName', 'type'],
+  ['namespace type{}', 'ExpectedNamespaceName', 'type'],
+  ['let saved="old"; type T=@;', 'Expression', '@', { expressionError: 'Lexical', lexical: 'UnsupportedCharacter' }],
+  ['type @', 'Expression', '@', { expressionError: 'Lexical', lexical: 'UnsupportedCharacter' }],
+  ['let saved="old"; type T=[@];', 'Expression', '@', { expressionError: 'Lexical', lexical: 'UnsupportedCharacter' }],
+]) {
+  const input = 'module m; ' + text;
+  let start = marker ? input.indexOf(marker, 10) : input.length;
+  if (text === 'type T={value=1;};') start = input.indexOf('=1');
+  const length = marker === '::' || marker === '=>' || marker === '42' ? 2 : marker === '"value"' ? 7 : marker?.startsWith('type') ? 4 : marker && /^[A-Za-z]+$/.test(marker) ? marker.length : marker ? 1 : 0;
+  bad(input, error, start, length, nested);
+}
+const fullTypeDeclarationArena = rendered('full declaration arena with primitive type declarations', { functions: Array.from({ length: 1023 }, () => typeDeclaration()) });
+fullTypeDeclarationArena.passes = 1;
+const typeDeclarationArenaOverflow = rendered('overflow type declaration arena', { functions: Array.from({ length: 1024 }, () => typeDeclaration()) });
+fixtures.pop(); let finalTypeDeclaration = typeDeclarationArenaOverflow.tree.items; while (finalTypeDeclaration.next) finalTypeDeclaration = finalTypeDeclaration.next;
+bad(typeDeclarationArenaOverflow.input, 'TooManyNodes', finalTypeDeclaration.start, 4); fixtures.at(-1).passes = 1;
+rendered('type declarations do not consume function count', { functions: [typeDeclaration('Function', { ...functionType() }),
+  ...Array.from({ length: 256 }, (_, i) => fn({ name: `f${i}`, external: true })),
+] });
+rendered('type declarations do not consume statement arena', { functions: [typeDeclaration(), fn({ body: block(Array.from({ length: 1023 }, empty)) })] });
+rendered('type declaration target fills the expression arena', { functions: [typeDeclaration('Function', {
+  ...functionType(Array.from({ length: 2046 }, () => ({ type: 'Int' }))),
+})] });
+const typeTargetOverflow = rendered('overflow type declaration result allocation', { functions: [typeDeclaration('Function', {
+  ...functionType(Array.from({ length: 2047 }, () => ({ type: 'Int' }))),
+})] });
+fixtures.pop(); bad(typeTargetOverflow.input, 'Expression', typeTargetOverflow.tree.items.expression.right.start, 3, { expressionError: 'TooManyNodes' });
+rendered('named type declaration target fills the expression arena', { functions: [typeDeclaration('Named', { typeName: Array(2047).fill('T').join('::') })] });
+const namedTypeTargetOverflow = rendered('overflow named target descriptor allocation', { functions: [typeDeclaration('Named', { typeName: Array(2048).fill('T').join('::') })] });
+fixtures.pop(); bad(namedTypeTargetOverflow.input, 'Expression', namedTypeTargetOverflow.tree.items.expression.start, 1, { expressionError: 'TooManyNodes' });
+const fullTargetsAfterStrings = [fileBinding({ value: { kind: 'Text', text: 'retained\0\xff' } }), typeDeclaration('Function', {
+  ...functionType(Array.from({ length: 2044 }, () => ({ type: 'Int' }))),
+})];
+rendered('type targets share the arena after strings', { functions: fullTargetsAfterStrings });
+const laterTypeTargetOverflow = rendered('overflow type target after earlier declarations', { functions: [...fullTargetsAfterStrings, typeDeclaration()] });
+fixtures.pop(); bad(laterTypeTargetOverflow.input, 'Expression', laterTypeTargetOverflow.tree.items.next.next.expression.start, 3, { expressionError: 'TooManyNodes' });
+const laterSignatureTypeOverflow = rendered('overflow signature after type target', { functions: [typeDeclaration('Function', {
+  ...functionType(Array.from({ length: 2046 }, () => ({ type: 'Int' }))),
+}), fn({ type: 'Named', typeName: 'T' })] });
+fixtures.pop(); bad(laterSignatureTypeOverflow.input, 'Expression', laterSignatureTypeOverflow.tree.items.next.typeName.start, 1, { expressionError: 'TooManyNodes' });
+let deepestTypeDeclaration = typeDeclaration();
+for (let index = 0; index < 47; ++index) deepestTypeDeclaration = namespace('n', [deepestTypeDeclaration]);
+rendered('primitive type declaration at maximum namespace depth', { functions: [deepestTypeDeclaration] });
+const typeEntryDepthOverflow = rendered('overflow type declaration entry after namespaces', { functions: [namespace('n', [deepestTypeDeclaration])] });
+fixtures.pop(); let enteredType = typeEntryDepthOverflow.tree.items; while (enteredType.kind === 'Namespace') enteredType = enteredType.items;
+bad(typeEntryDepthOverflow.input, 'TooDeep', enteredType.start, 4, { expressionError: 'TooDeep' });
+for (const type of ['List', 'Record', 'Function']) {
+  let target = { type: 'Int' };
+  for (let index = 0; index < 46; ++index) target = type === 'List' ? listType(target) : type === 'Record' ? recordType([{ name: 'f', ...target }]) : functionType([], target);
+  rendered(`maximum namespace and ${type} declaration depth`, { functions: [namespace('n', [typeDeclaration(type, target)])] });
+  const extra = type === 'List' ? listType(target) : type === 'Record' ? recordType([{ name: 'f', ...target }]) : functionType([], target);
+  const overflow = rendered(`overflow ${type} declaration target depth`, { functions: [namespace('n', [typeDeclaration(type, extra)])] });
+  fixtures.pop(); let leaf = overflow.tree.items.items.expression;
+  const child = node => type === 'List' ? node.left : type === 'Record' ? node.left.left : node.right;
+  while (child(leaf).value !== 1) leaf = child(leaf);
+  bad(overflow.input, 'TooDeep', leaf.start, type === 'Function' ? 2 : 1, { expressionError: 'TooDeep' });
+}
+
 function flatten(roots, links) {
   const nodes = [], ids = new Map(), pending = [...roots].reverse();
   while (pending.length) {
@@ -1082,6 +1210,13 @@ bool check_e(int index,int kind,int op,int start,int length,int line,int column,
     return expressions::text_byte(id,-1)==-1&&expressions::text_byte(id,text.length)==-1;
 }
 bool stream() {
+    if(!load("fn([int]):{f:[bool];} int"))return false;
+    expressions::begin();if(!expressions::enter())return false;
+    int target=expressions::parse_type();expressions::leave();
+    if(target==-1||expressions::node(target).kind!=expressions::kind::Type||expressions::node(target).value!=expressions::type_kind::Function||
+       expressions::node_count()!=7||expressions::node(target).next!=-1||expressions::current().kind!=lexer::Kind::Int)return false;
+    int primitive=expressions::parse_type();
+    if(primitive==-1||primitive==target||expressions::node_count()!=8||expressions::current().kind!=lexer::Kind::End)return false;
     if(!load("first:[int]=[1]; second=2;"))return false;
     expressions::begin();
     if(!expressions::enter())return false;
@@ -1186,6 +1321,10 @@ for (const [input, status, error] of [
   ['module m; let result=let x=42; in {answer=x;}; int main(){return unknown;}', 0, ''],
   ['module m; let', 65, 'function:1:14: error: expected identifier\n'],
   ['module m; let x=1', 65, "function:1:18: error: expected ';' after binding\n"],
+  ['module m; pub type Item={value:int;}; let items:[Item]=[{value=42;}]; namespace n{pub type Mapper=fn(Item):[Item];}', 0, ''],
+  ['module m; type', 65, 'function:1:15: error: expected type alias name\n'],
+  ['module m; type T=;', 65, 'function:1:18: error: expected type\n'],
+  ['module m; type T=int', 65, "function:1:21: error: expected ';' after type alias\n"],
   [bindingInitializerDepthOverflow.input, 65, `function:1:${deepBinding.expression.left.start + 1}: error: syntax nesting exceeds 48\n`],
   [readFileSync(resolve(root, 'examples/answer.l')), 0, ''],
   [readFileSync(resolve(root, 'examples/io_demo.l')), 0, ''],
