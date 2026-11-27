@@ -14,14 +14,15 @@ lexer over its own source is **not self-hosting**.
 The implementation sources and legacy examples below use **legacy bootstrap
 syntax**, the C-like grammar still compiled by Stage 0. Stage 1 input additionally
 accepts the provisional [let/in](#letin-expressions), [record](#record-expressions)
-and [conditional](#conditional-expressions) expression slices.
+and [conditional](#conditional-expressions) expressions, plus provisional typed
+[function expressions](#function-expressions).
 The approved replacement is typed and Nix-inspired: declarative bindings,
 `let/in`, records and expression-oriented functions, with explicit modules.
 It is a breaking source migration, not a permanent dual grammar. The complete
 replacement grammar is not finalized or implemented; only these expression slices
 are syntax-checked so far.
-`let`/`in`/`then` are reserved in Stage 1 input, including in identifier positions;
-Stage 0 still accepts them as ordinary identifiers.
+`let`/`in`/`then`/`fn` are reserved in Stage 1 input, including in identifier
+positions; Stage 0 still accepts them as ordinary identifiers.
 
 Static typing, eager left-to-right evaluation and the normative
 [module-system semantics](../../spec/module-system-v0.1.1.md) are preserved.
@@ -55,6 +56,7 @@ printf 'a = f(1, 2) + -3' | ./build/l run build/stage1-expression.lbc
 printf 'let answer: int = 42; in answer' | ./build/l run build/stage1-expression.lbc
 printf '{ answer: int = 42; }.answer' | ./build/l run build/stage1-expression.lbc
 printf 'if true then 42 else 0' | ./build/l run build/stage1-expression.lbc
+printf 'let inc=fn(x: int): int => x+1; in inc(41)' | ./build/l run build/stage1-expression.lbc
 printf '{ int sum=0; for(int i=0;i<3;i++) sum=sum+i; return sum; }' | ./build/l run build/stage1-statement.lbc
 printf 'module app.main; import std.io; import app.types::{Pair as P,};' | ./build/l run build/stage1-header.lbc
 ./build/l run build/stage1-function.lbc < examples/answer.l
@@ -163,12 +165,13 @@ Integer magnitudes are stored as **minus the written decimal value**, allowing
 Signs are separate tokens. The later semantic checker must decide where that boundary
 magnitude is legal; the lexer does not accept it as an ordinary positive int value.
 
-The recognized ASCII identifiers, decimal literals, punctuation, two-byte
-operators, comments and literal-backed string escapes match Stage 0's lexical
-subset. Keywords match Stage 0 plus `let` (`Kind::Let`), `in` (`Kind::In`) and
-`then` (`Kind::Then`), reserved for the replacement grammar. Only exact, lowercase
-spellings are keywords: `let0`, `let_`, `_let`, `inlet`, `In`, `then0` and `Then`
-remain names. Existing token tags are unchanged; no token format is serialized.
+ASCII identifiers, decimal literals, comments and literal-backed string escapes
+match Stage 0's lexical subset. Punctuation/operators additionally recognize `=>`
+as `Kind::Arrow` only in Stage 1. Keywords match Stage 0 plus `let` (`Kind::Let`),
+`in` (`Kind::In`), `then` (`Kind::Then`) and `fn` (`Kind::Fn`), reserved for the
+replacement grammar. Only exact, lowercase spellings are keywords: `let0`, `let_`,
+`_let`, `inlet`, `In`, `then0`, `Then`, `fn0` and `Fn` remain names. Existing token
+tags are unchanged; no token format is serialized. Stage 0 has no `=>` operator.
 Comments are non-nesting and may contain high bytes, but not NUL.
 Raw string contents must be printable ASCII; escapes preserve all 256 byte values.
 Error kinds are internal diagnostics, not a serialized token or compiler-artifact
@@ -177,13 +180,14 @@ format.
 ## Current expression parser contract
 
 `expressions.l` is another internal module, with no serialized AST format or new
-standard-library API. It supports provisional `let/in`, record and conditional
-expressions alongside the existing expression syntax during migration: literals,
-qualified names, grouping, prefix `+`/`-`/`!`, all binary operators, right-associative
-assignment, calls, positional struct literals, field/index access, postfix updates
-and `int(...)`/`byte(...)` conversions. Calls reject a trailing comma; struct
-literals permit one, matching Stage 0. Syntax acceptance does not imply semantic
-validity (for example, assigning to a literal is not type/lvalue checked here).
+standard-library API. It supports provisional `let/in`, record, conditional and
+typed function expressions alongside existing expression syntax during migration:
+literals, qualified names, grouping, prefix `+`/`-`/`!`, all binary operators,
+right-associative assignment, calls, positional struct literals, field/index
+access, postfix updates and `int(...)`/`byte(...)` conversions. Calls reject a
+trailing comma; struct literals permit one, matching Stage 0. Syntax acceptance
+does not imply semantic validity (for example, assigning to a literal is not
+type/lvalue checked here).
 
 Load bytes through the existing lexer API, then call `expressions::parse()`:
 
@@ -242,7 +246,7 @@ operands are accepted. Optional annotations record `int`, `bool`, `byte`, `strin
 `void`, `auto` or an unqualified/`::`-qualified type name. `void`/`auto` and
 unresolved names are syntax-only forms, not claims of semantic validity.
 Array/function type annotations, dotted/qualified binding names,
-destructuring, `inherit` and function-binding syntax are not part of this
+destructuring, `inherit` and function-declaration sugar are not part of this
 slice. It does not finalize the rest of the replacement grammar or promise a
 permanent parallel grammar.
 
@@ -371,6 +375,58 @@ surrounding statements/namespaces. A standalone expression fits 47 nested
 conditionals in any of the three positions, with leaf expressions at level 48.
 Arena exhaustion, missing separators and lexical errors retain the first
 diagnostic and use the same whole-parse rollback rules as other expressions.
+
+### Function expressions
+
+This is a provisional typed, expression-bodied function form, not a finalized
+replacement grammar:
+
+```text
+function-expression := "fn" "(" (parameter ("," parameter)*)? ")" ":" type "=>" expression
+parameter           := identifier ":" type
+```
+
+Parameters have single unqualified names and mandatory primitive/qualified type
+annotations. The result type is mandatory too, including for zero parameters.
+Types use the same syntax as binding annotations; syntactic `void`/`auto`, unknown
+types and duplicate names are recorded without semantic validation. Defaults,
+trailing commas, array/function type syntax, generic parameters and destructuring
+are not supported.
+
+The body is one full expression, including lets, records, conditionals and nested
+functions. It is not a legacy statement block: `{answer=42;}` is a record body,
+and `return 42;` is not a function-expression body. Parenthesize the entire
+function to call its value, as in `(fn(x:int):int=>x+1)(41)`; without that grouping,
+following operators/calls belong to its body. Such calls are syntax-checked only.
+
+- Expression `kind::Function` refers to `fn`. Its `left` is the first parameter,
+  or -1, and `right` is a `kind::Signature` node.
+- Expression `kind::Parameter` refers to its name token. Its `left` is its `Type`
+  descriptor, `right` is absent, and `next` links parameters in source order.
+- `kind::Signature` refers to the result-type `:` token. Its `left` is the result
+  `Type`, `right` is the body and `next` is absent.
+- All three use `op::None` and zero value/text metadata. A function root's `next`
+  remains available for argument siblings independently of its parameters. Names
+  retain raw source spans, and strings follow existing ownership rules.
+
+These are expression-arena nodes, not function-file declaration/parameter IDs.
+Function expressions do not consume the file parser's 256-function declaration
+budget. Their enclosing declaration/statement syntax stays legacy; file-level
+`const auto callback=fn():int=>42;` is syntax-valid, not a Stage 0 program.
+
+No input function value, closure or capture environment is allocated. Names,
+captures, arity, annotations and return/body compatibility are not checked; bodies
+and calls are never evaluated. This adds no first-class function runtime, closure
+conversion, self-hosting or new bytecode. Stage 0 still accepts `fn` as an identifier
+and cannot compile this expression form.
+
+Parameters are iterative and use the existing expression arena. Each function
+uses a root, signature and result `Type`, plus its body and two nodes per primitive
+parameter (`Parameter` and `Type`); named types add one `Name` per path segment.
+Thus 1022 primitive parameters plus a literal body fill the 2048-node arena.
+Annotations add no syntax depth; 47 nested zero-parameter function bodies plus a
+literal fit the 48-level budget. Shared limits, first errors and whole-parse
+rollback, including strings, follow the existing expression contract.
 
 ## Current statement and local-declaration contract
 
@@ -674,6 +730,12 @@ retained strings, nearest-else association, full alternative precedence, keyword
 boundaries, mixed legacy statements, separator/lexical diagnostics, all three
 nesting boundaries, branch-pair allocation failure and arena budgets shared with
 records, declarations and later signatures. No input branch is executed.
+Function-expression models check all seven parameter/result type forms, ordered
+parameters, qualified type spans, independent argument links, nested bodies,
+strings, calls, unresolved captures/duplicates and malformed signatures/bodies.
+Exact limits cover parameters, late signature allocation, nesting shared with
+statements/namespaces and arena exhaustion in later declarations. Declaration
+function counts stay independent; all tests parse input functions, never run them.
 Statement/file models check streaming handoff, shared depth and all-arena rollback
 when a binding fails after earlier declarations or retained strings.
 

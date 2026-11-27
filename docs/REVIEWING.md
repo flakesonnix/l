@@ -126,8 +126,9 @@ documentation changes do not waive the merge gates above.
 The user approved a **typed, Nix-inspired replacement**, not a permanent parallel
 grammar. Declarative bindings, `let/in`, records and expression-oriented functions
 are the direction; the complete grammar is not finalized or implemented. Stage 1
-has provisional syntax-only `let/in`, record and conditional expression slices;
-the compiler and other parser contracts still use legacy bootstrap syntax.
+has provisional syntax-only `let/in`, record, conditional and typed function
+expression slices. The compiler and other parser contracts still use legacy
+bootstrap syntax.
 Expanding that grammar with Stage 1 enum/struct declarations is deferred behind
 replacement.
 

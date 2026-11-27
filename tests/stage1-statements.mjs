@@ -40,6 +40,14 @@ function bad(input, error, start = input.length, length = start === input.length
 function rendered(name, tree) {
   let input = '';
   const put = text => { const start = input.length; input += text; return start; };
+  function annotation(type, typeName) {
+    const start = input.length;
+    if (type === 'Named') {
+      const name = expr({ kind: 'Name', name: typeName });
+      return expression('Type', start, typeName.split('::')[0].length, { value: typeValues.Named, left: name });
+    }
+    return expression('Type', put(type.toLowerCase()), type.length, { value: typeValues[type] });
+  }
   function expr(tree) {
     if (tree.kind === 'Integer') return expression('Integer', put(tree.number), tree.number.length,
       { value: -Number(BigInt(tree.number)) });
@@ -50,16 +58,23 @@ function rendered(name, tree) {
       put(' '); const branches = expression('Branches', put('then'), 4); put(' '); branches.left = expr(tree.yes);
       put(' else '); branches.right = expr(tree.no); result.right = branches; return result;
     }
+    if (tree.kind === 'Function') {
+      const result = expression('Function', put('fn'), 2); put('('); let last = null;
+      for (const parameter of tree.parameters) {
+        if (last) put(',');
+        const current = expression('Parameter', put(parameter.name), parameter.name.length); put(':'); current.left = annotation(parameter.type, parameter.typeName);
+        if (last) last.next = current; else result.left = current;
+        last = current;
+      }
+      put(')'); const signature = expression('Signature', put(':'), 1); signature.left = annotation(tree.result.type, tree.result.typeName);
+      put('=>'); signature.right = expr(tree.body); result.right = signature; return result;
+    }
     if (tree.kind === 'Let' || tree.kind === 'Record') {
       const result = expression(tree.kind, put(tree.kind === 'Record' ? '{' : 'let'), tree.kind === 'Record' ? 1 : 3); let last = null;
       for (const binding of tree.bindings) {
         put(' '); const current = expression('Binding', put(binding.name), binding.name.length);
         if (binding.type) {
-          put(':'); const start = input.length;
-          if (binding.type === 'Named') {
-            const name = expr({ kind: 'Name', name: binding.typeName });
-            current.right = expression('Type', start, binding.typeName.split('::')[0].length, { value: typeValues.Named, left: name });
-          } else current.right = expression('Type', put(binding.type.toLowerCase()), binding.type.length, { value: typeValues[binding.type] });
+          put(':'); current.right = annotation(binding.type, binding.typeName);
         }
         put('='); current.left = expr(binding.value); put(';');
         if (last) last.next = current; else result.left = current;
@@ -184,6 +199,7 @@ const declaration = (type, options = {}) => ({ kind: 'Declaration', type, name: 
 const letValue = (value, options = {}) => ({ kind: 'Let', bindings: [{ name: 'x', value, ...options }], body: named('x') });
 const recordValue = (value, options = {}) => ({ kind: 'Record', bindings: [{ name: 'x', value, ...options }] });
 const conditional = (condition, yes, no) => ({ kind: 'If', condition, yes, no });
+const functionValue = (parameters, body, result = { type: 'Int' }) => ({ kind: 'Function', parameters, body, result });
 // Check resumed name prefixes with every precedence pair, independently reduced.
 const binaryLevels = { '=': 1, '||': 2, '&&': 3, '==': 4, '!=': 4, '<': 5, '>': 5, '<=': 5, '>=': 5,
   '+': 6, '-': 6, '*': 7, '/': 7, '%': 7 };
@@ -265,6 +281,11 @@ good('conditional and legacy statement elses stay distinct', 'if(a)return if b t
     }),
   }) }), other: statement('Return', 36, 6, { expression: expression('Integer', 43, 1, { value: -3 }) }),
 }));
+rendered('function expressions in declarations, statements and returns', block([
+  declaration('Auto', { value: functionValue([{ name: 'x', type: 'Named', typeName: 'types::Item' }], named('x'), { type: 'Named', typeName: 'types::Item' }) }),
+  { kind: 'Expression', value: functionValue([], { kind: 'Text', text: 'retained\0\xff' }, { type: 'String' }) },
+  { kind: 'Return', value: functionValue([{ name: 'x', type: 'Int' }], conditional(named('ready'), named('x'), integer(0))) },
+]));
 for (const type of ['Int', 'Bool', 'Byte', 'String', 'Void', 'Auto', 'Named']) {
   for (const immutable of [false, true]) for (const array of [null, integer(3)]) {
     rendered(`declaration ${type} ${immutable} ${!!array}`,
@@ -423,6 +444,8 @@ for (const [input, marker, error, length] of [
   ['return {x:=1;};', '=1', 'ExpectedType', 1],
   ['return if a 1 else 2;', '1', 'ExpectedThen', 1],
   ['{"retained";return if a then "yes";}', ';}', 'ExpectedElse', 1],
+  ['return fn(x):int=>x;', ')', 'ExpectedColon', 1],
+  ['{"retained";return fn(x:int):int=>;}', ';}', 'ExpectedExpression', 1],
 ]) bad(input, 'Expression', input.indexOf(marker), length, error);
 let returnLet = expression('Integer', 7 + 46 * 7, 1);
 for (let index = 45; index >= 0; --index) returnLet = expression('Let', 7 + index * 7, 3, { right: returnLet });
@@ -446,6 +469,12 @@ for (let index = 45; index >= 0; --index) {
 }
 good('maximum shared statement and conditional depth', conditionalDepthInput + ';', statement('Return', 0, 6, { expression: conditionalDepth }));
 bad('return ' + 'if a then '.repeat(47) + '0' + ' else 0'.repeat(47) + ';', 'TooDeep', 7 + 46 * 10 + 3, 1, 'TooDeep');
+let functionDepth = expression('Integer', 7 + 46 * 10, 1);
+for (let index = 45; index >= 0; --index) functionDepth = expression('Function', 7 + index * 10, 2, { right: expression('Signature', 11 + index * 10, 1, {
+  left: expression('Type', 12 + index * 10, 3, { value: typeValues.Int }), right: functionDepth,
+}) });
+good('maximum shared statement and function depth', 'return ' + 'fn():int=>'.repeat(46) + '0;', statement('Return', 0, 6, { expression: functionDepth }));
+bad('return ' + 'fn():int=>'.repeat(47) + '0;', 'TooDeep', 7 + 47 * 10, 1, 'TooDeep');
 let deep = statement('Empty', 47, 1);
 for (let index = 46; index >= 0; --index) deep = statement('Block', index, 1, { body: deep });
 good('maximum statement depth', '{'.repeat(47) + ';' + '}'.repeat(47), deep);
@@ -668,8 +697,10 @@ for (const [input, status, error] of [
   ['(if a then b else c);', 0, ''],
   ['if a then b else c;', 65, 'statement:1:4: error: expected opening delimiter\n'],
   ['return if a then b;', 65, "statement:1:19: error: expected 'else' after conditional branch\n"],
+  ['{ auto inc=fn(x:int):int=>x+1; return inc(41); }', 0, ''],
+  ['fn():int=>42;', 0, ''],
   ['return {x=1};', 65, "statement:1:12: error: expected ';' after binding\n"],
-  ['let x:=1; in x;', 65, 'statement:1:7: error: expected binding type\n'],
+  ['let x:=1; in x;', 65, 'statement:1:7: error: expected primitive or qualified type\n'],
   ['let x=1 in x;', 65, "statement:1:9: error: expected ';' after binding\n"],
   ['', 65, 'statement:1:1: error: expected expression\n'],
   ['{', 65, 'statement:1:2: error: expected closing delimiter\n'],

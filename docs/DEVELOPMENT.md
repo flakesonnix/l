@@ -10,10 +10,11 @@ bootstrap syntax**. A breaking, typed Nix-inspired replacement is approved but i
 complete grammar is not finalized or implemented. See
 [source syntax status](../README.md#source-syntax-status). Static typing, eager
 left-to-right evaluation, explicit module semantics and IR/bytecode **1.9** remain
-unchanged. Stage 1 additionally syntax-checks provisional `let … in`, record and
-`if … then … else …` expressions, including optional `name: Type` binding
+unchanged. Stage 1 additionally syntax-checks provisional `let … in`, record,
+`if … then … else …` and typed `fn(x: int): int => x` expressions, including binding
 annotations, without resolving, typing or evaluating them. Stage 0 still treats
-`let`/`in`/`then` as identifiers and cannot compile these provisional expressions.
+`let`/`in`/`then`/`fn` as identifiers and cannot compile these provisional
+expressions.
 The commands below exercise the implemented grammar, not a complete replacement.
 
 ## Checkout and prerequisites
@@ -184,6 +185,7 @@ bytes, including NUL and values above 127; they do not perform text conversion.
 | Stage 1 binding type annotations | 1.9 unchanged | Optional primitive/qualified types are recorded, not checked or resolved. |
 | Stage 1 record expressions | 1.9 unchanged | Syntax-only ordered fields and access; no record typing or runtime support. |
 | Stage 1 conditional expressions | 1.9 unchanged | Syntax-only branches; `then` is reserved only in Stage 1 input. |
+| Stage 1 typed function expressions | 1.9 unchanged | Syntax-only parameters/result/body; `fn` keyword and `=>` operator are Stage 1-only. |
 | Complete source-syntax replacement | 1.9 unchanged | Not implemented; Stage 0 still accepts only legacy syntax. |
 
 The loader accepts only the current exact version, including for programs that do

@@ -28,6 +28,9 @@ namespace kind {
     pub const int Record = 17;
     pub const int If = 18;
     pub const int Branches = 19;
+    pub const int Function = 20;
+    pub const int Signature = 21;
+    pub const int Parameter = 22;
 }
 
 namespace type_kind {
@@ -67,7 +70,7 @@ namespace op {
 pub enum Error { None, Lexical, ExpectedExpression, ExpectedName, ExpectedOpen,
                  ExpectedClose, TrailingInput, TooDeep, TooManyNodes,
                  ExpectedAssign, ExpectedSemicolon, ExpectedIn, ExpectedType,
-                 ExpectedThen, ExpectedElse };
+                 ExpectedThen, ExpectedElse, ExpectedParameters, ExpectedColon, ExpectedArrow };
 pub struct Diagnostic {
     Error kind;
     lexer::Error lexical;
@@ -268,7 +271,7 @@ int conversion(lexer::Token at) {
     return make_node(kind::Convert, operation(at.kind), at, value, -1);
 }
 
-int binding_type() {
+int annotated_type() {
     lexer::Token at = look();
     int type = type_kind::Invalid;
     int name = -1;
@@ -302,7 +305,7 @@ int binding_list(lexer::Kind closing, Error missing_close) {
         }
         advance();
         int annotation = -1;
-        if (take(lexer::Kind::Colon)) annotation = binding_type();
+        if (take(lexer::Kind::Colon)) annotation = annotated_type();
         expect(lexer::Kind::Assign, Error::ExpectedAssign);
         int value = expression(1);
         expect(lexer::Kind::Semicolon, Error::ExpectedSemicolon);
@@ -351,6 +354,38 @@ int if_expression(lexer::Token at) {
     return result;
 }
 
+int function_expression(lexer::Token at) {
+    int result = make_node(kind::Function, op::None, at, -1, -1);
+    expect(lexer::Kind::LeftParen, Error::ExpectedParameters);
+    int first = -1;
+    int last = -1;
+    if (!take(lexer::Kind::RightParen)) {
+        while (failure == Error::None) {
+            lexer::Token name = look();
+            expect(lexer::Kind::Name, Error::ExpectedName);
+            expect(lexer::Kind::Colon, Error::ExpectedColon);
+            int type = annotated_type();
+            int parameter = make_node(kind::Parameter, op::None, name, type, -1);
+            if (parameter == -1) break;
+            if (last == -1) first = parameter;
+            else nexts[last] = parameter;
+            last = parameter;
+            if (!take(lexer::Kind::Comma)) break;
+        }
+        expect(lexer::Kind::RightParen, Error::ExpectedClose);
+    }
+    lexer::Token separator = look();
+    expect(lexer::Kind::Colon, Error::ExpectedColon);
+    int type = annotated_type();
+    expect(lexer::Kind::Arrow, Error::ExpectedArrow);
+    int body = expression(1);
+    int signature = make_node(kind::Signature, op::None, separator, type, body);
+    if (failure != Error::None) return -1;
+    lefts[result] = first;
+    rights[result] = signature;
+    return result;
+}
+
 int primary() {
     if (failure != Error::None) return -1;
     lexer::Token at = look();
@@ -387,6 +422,9 @@ int primary() {
     } else if (at.kind == lexer::Kind::If) {
         advance();
         result = if_expression(at);
+    } else if (at.kind == lexer::Kind::Fn) {
+        advance();
+        result = function_expression(at);
     } else if (take(lexer::Kind::LeftParen)) {
         result = expression(1);
         expect(lexer::Kind::RightParen, Error::ExpectedClose);
@@ -533,9 +571,12 @@ pub string error_message(Error error) {
         case Error::ExpectedAssign: return "expected '=' after binding";
         case Error::ExpectedSemicolon: return "expected ';' after binding";
         case Error::ExpectedIn: return "expected 'in' after bindings";
-        case Error::ExpectedType: return "expected binding type";
+        case Error::ExpectedType: return "expected primitive or qualified type";
         case Error::ExpectedThen: return "expected 'then' after condition";
         case Error::ExpectedElse: return "expected 'else' after conditional branch";
+        case Error::ExpectedParameters: return "expected '(' after 'fn'";
+        case Error::ExpectedColon: return "expected ':' before type";
+        case Error::ExpectedArrow: return "expected '=>' before function body";
         default: return "unknown expression error";
     }
 }

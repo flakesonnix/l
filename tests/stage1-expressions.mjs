@@ -63,6 +63,13 @@ function rendered(name, tree) {
   let input = '';
   const put = text => { const start = input.length; input += text; return start; };
   const mark = (kind, text, fields = {}) => node(kind, put(text), text.length, fields);
+  function annotation(type, typeName) {
+    if (type === 'Named') {
+      const start = input.length, name = render({ kind: 'Name', name: typeName });
+      return node('Type', start, typeName.split('::')[0].length, { value: typeValues.Named, left: name });
+    }
+    return mark('Type', type.toLowerCase(), { value: typeValues[type] });
+  }
   function render(tree) {
     if (tree.kind === 'Name') {
       let first = null, last = null;
@@ -82,16 +89,24 @@ function rendered(name, tree) {
       put(' '); const branches = mark('Branches', 'then'); put(' '); branches.left = render(tree.yes);
       put(' else '); branches.right = render(tree.no); result.right = branches; put(')'); return result;
     }
+    if (tree.kind === 'Function') {
+      put('('); const result = mark('Function', 'fn'); put('('); let last = null;
+      for (const parameter of tree.parameters) {
+        if (last) put(', ');
+        const current = mark('Parameter', parameter.name); put(': '); current.left = annotation(parameter.type, parameter.typeName);
+        if (last) last.next = current; else result.left = current;
+        last = current;
+      }
+      put(')'); const signature = mark('Signature', ':'); put(' '); signature.left = annotation(tree.result.type, tree.result.typeName);
+      put(' => '); signature.right = render(tree.body); result.right = signature; put(')'); return result;
+    }
     if (tree.kind === 'Let' || tree.kind === 'Record') {
       put('('); const result = mark(tree.kind, tree.kind === 'Record' ? '{' : 'let'); let last = null;
       for (const binding of tree.bindings) {
         put(' '); const current = mark('Binding', binding.name);
         if (binding.type) {
           put(': ');
-          if (binding.type === 'Named') {
-            const start = input.length, name = render({ kind: 'Name', name: binding.typeName });
-            current.right = node('Type', start, binding.typeName.split('::')[0].length, { value: typeValues.Named, left: name });
-          } else current.right = mark('Type', binding.type.toLowerCase(), { value: typeValues[binding.type] });
+          current.right = annotation(binding.type, binding.typeName);
         }
         put(' = '); current.left = render(binding.value); put(';');
         if (last) last.next = current; else result.left = current;
@@ -141,10 +156,12 @@ const binding = (name, value, options = {}) => ({ name, value, ...options });
 const letIn = (bindings, body) => ({ kind: 'Let', bindings, body });
 const record = bindings => ({ kind: 'Record', bindings });
 const conditional = (condition, yes, no) => ({ kind: 'If', condition, yes, no });
+const parameter = (name, type = 'Int', typeName = 'pkg::Item') => ({ name, type, typeName });
+const functionValue = (parameters, body, result = { type: 'Int' }) => ({ kind: 'Function', parameters, body, result });
 for (const number of ['0', '0000', '42', '2147483647', '2147483648']) rendered(`integer ${number}`, integer(number));
 for (const bool of [false, true]) rendered(`bool ${bool}`, { kind: 'Bool', bool });
 rendered('qualified name', named('app::ns::item'));
-for (const name of ['let0', 'let_', '_let', 'Let', 'in0', 'in_', '_in', 'In', 'inlet', 'letin', 'then0', 'then_', '_then', 'Then']) {
+for (const name of ['let0', 'let_', '_let', 'Let', 'in0', 'in_', '_in', 'In', 'inlet', 'letin', 'then0', 'then_', '_then', 'Then', 'fn0', 'fn_', '_fn', 'Fn']) {
   rendered(`replacement keyword boundary ${name}`, named(name));
 }
 rendered('empty call', { kind: 'Call', left: named('f'), arguments: [] });
@@ -204,6 +221,21 @@ rendered('conditional roots retain independent argument links', { kind: 'Call', 
   conditional(named('a'), integer(1), integer(2)), conditional(named('b'), integer(3), integer(4)), integer(5),
 ] });
 rendered('conditional acceptance is syntax only', conditional(integer(1), named('missing'), { kind: 'Bool', bool: true }));
+rendered('zero-parameter function expression', functionValue([], integer(42)));
+for (const type of Object.keys(typeValues)) rendered(`function parameter and result types ${type}`, functionValue([
+  parameter('value', type), parameter('other', 'Named', 'types::Nested::Item'),
+], named('value'), { type, typeName: 'pkg::Result' }));
+rendered('nested functions and retained strings', functionValue([parameter('outer', 'String')], record([
+  binding('saved', { kind: 'Text', text: 'retained\0\xff' }),
+  binding('callback', functionValue([parameter('inner')], conditional(named('ready'), named('outer'), { kind: 'Text', text: 'other\x80' }))),
+]), { type: 'Named', typeName: 'types::Record' }));
+rendered('function roots retain parameter and argument links', { kind: 'Call', left: named('f'), arguments: [
+  functionValue([parameter('a'), parameter('b')], named('a')), functionValue([], integer(0)), integer(1),
+] });
+rendered('calling a function value is syntax only', { kind: 'Call', left: functionValue([parameter('x')], named('x')), arguments: [integer(42)] });
+rendered('captures, duplicate names and invalid types stay syntax only', functionValue([
+  parameter('x', 'Void'), parameter('x', 'Auto'),
+], named('unresolved_capture'), { type: 'Bool' }));
 const chain = 'f(1,g(2))[3].field++';
 const call = node('Call', 1, 1, { left: node('Name', 0, 1), right: node('Integer', 2, 1, { value: -1 }) });
 call.right.next = node('Call', 5, 1, { left: node('Name', 4, 1), right: node('Integer', 6, 1, { value: -2 }) });
@@ -257,6 +289,12 @@ good('conditional alternative keeps full precedence', '1+if a then 2 else 3+4*5'
 good('conditional comments and byte locations', '\nif/*cond*/a\r\nthen//yes\n b else c', node('If', 1, 2, {
   left: node('Name', 11, 1), right: node('Branches', 14, 4, { left: node('Name', 25, 1), right: node('Name', 32, 1) }),
 }));
+good('unparenthesized typed function body precedence', 'fn(x:int):int=>x+1*2', node('Function', 0, 2, {
+  left: node('Parameter', 3, 1, { left: node('Type', 5, 3, { value: typeValues.Int }) }),
+  right: node('Signature', 9, 1, { left: node('Type', 10, 3, { value: typeValues.Int }), right: node('Binary', 16, 1, { op: 'Plus',
+    left: node('Name', 15, 1), right: node('Binary', 18, 1, { op: 'Star', left: node('Integer', 17, 1, { value: -1 }), right: node('Integer', 19, 1, { value: -2 }) }),
+  }) }),
+}));
 let state = 0xc172e49b;
 function random(limit) { state = (Math.imul(state, 1664525) + 1013904223) >>> 0; return state % limit; }
 function tree(depth) {
@@ -309,6 +347,14 @@ for (let index = 0; index < 48; ++index) {
     { kind: 'Field', left: value, field: 'member' }];
   rendered(`generated conditional context ${index}`, contexts[index % contexts.length]);
 }
+for (let index = 0; index < 32; ++index) {
+  const types = Object.keys(typeValues);
+  const value = functionValue(Array.from({ length: index % 4 }, (_, part) => parameter(`p${part}`, types[(index + part) % types.length])),
+    tree(2), { type: types[index % types.length], typeName: 'pkg::Result' });
+  const contexts = [value, record([binding('callback', value)]), letIn([binding('callback', value)], named('callback')),
+    { kind: 'Call', left: named('f'), arguments: [value, tree(1)] }];
+  rendered(`generated function expression ${index}`, contexts[index % contexts.length]);
+}
 for (const [input, error, marker] of [
   ['', 'ExpectedExpression', ''], [')', 'ExpectedExpression', ')'], ['+', 'ExpectedExpression', ''],
   ['a b', 'TrailingInput', 'b'], ['a;', 'TrailingInput', ';'], ['a::', 'ExpectedName', ''],
@@ -344,6 +390,21 @@ for (const [input, error, marker] of [
 ]) {
   const start = marker ? input.indexOf(marker) : input.length;
   bad(input, error, start, marker ? marker.length : 0);
+}
+for (const [input, error, marker] of [
+  ['fn', 'ExpectedParameters', ''], ['fn x', 'ExpectedParameters', 'x'],
+  ['fn(', 'ExpectedName', ''], ['fn(x)', 'ExpectedColon', ')'],
+  ['fn(x:)', 'ExpectedType', ')'], ['fn(x:int', 'ExpectedClose', ''],
+  ['fn(x:int,):int=>x', 'ExpectedName', ')'], ['fn(x:int=0):int=>x', 'ExpectedClose', '=0'],
+  ['fn(x:int y:int):int=>x', 'ExpectedClose', 'y'], ['fn(int):int=>0', 'ExpectedName', 'int'],
+  ['fn(x::T):int=>x', 'ExpectedColon', '::'], ['fn():', 'ExpectedType', ''],
+  ['fn()=>0', 'ExpectedColon', '=>'], ['fn():int', 'ExpectedArrow', ''],
+  ['fn():int=0', 'ExpectedArrow', '='], ['fn():int=>', 'ExpectedExpression', ''],
+  ['fn():int=>return 0', 'ExpectedExpression', 'return'], ['a.fn', 'ExpectedName', 'fn'],
+]) {
+  const start = marker ? input.indexOf(marker, 2) : input.length;
+  const length = ['::', '=>'].includes(marker) ? 2 : marker && /^[a-z]/.test(marker) ? marker.length : marker ? 1 : 0;
+  bad(input, error, start, length);
 }
 for (const [input, error, marker] of [
   ['{', 'ExpectedClose', ''], ['{x=1;', 'ExpectedClose', ''], ['{x', 'ExpectedAssign', ''],
@@ -393,6 +454,11 @@ bad(badConditionalText, 'Lexical', badConditionalText.indexOf('"\\q"'), 3, 'Unsu
 bad('if a then "retained" else +', 'ExpectedExpression');
 const badUnselectedBranch = 'if true then 42 else @';
 bad(badUnselectedBranch, 'Lexical', badUnselectedBranch.indexOf('@'), 1, 'UnsupportedCharacter');
+for (const input of ['fn(@):int=>0', 'fn(x:@):int=>0', 'fn():@=>0', 'fn():int=>@']) {
+  bad(input, 'Lexical', input.indexOf('@'), 1, 'UnsupportedCharacter');
+}
+const badFunctionText = 'fn():string=>f("retained","\\q")';
+bad(badFunctionText, 'Lexical', badFunctionText.indexOf('"\\q"'), 3, 'UnsupportedEscape');
 good('maximum parenthesis depth', '('.repeat(47) + '1' + ')'.repeat(47), node('Integer', 47, 1, { value: -1 }));
 bad('('.repeat(48) + '1' + ')'.repeat(48), 'TooDeep', 48);
 let deep = node('Bool', 47, 4, { value: 1 });
@@ -473,6 +539,12 @@ for (let index = 46; index >= 0; --index) {
 }
 good('maximum nested condition depth', conditionDepthInput, conditionDepth);
 bad('if '.repeat(48) + 'a' + ' then 0 else 0'.repeat(48), 'TooDeep', 48 * 3);
+let functionDepth = node('Integer', 47 * 10, 1);
+for (let index = 46; index >= 0; --index) functionDepth = node('Function', index * 10, 2, { right: node('Signature', index * 10 + 4, 1, {
+  left: node('Type', index * 10 + 5, 3, { value: typeValues.Int }), right: functionDepth,
+}) });
+good('maximum nested function body depth', 'fn():int=>'.repeat(47) + '0', functionDepth);
+bad('fn():int=>'.repeat(48) + '0', 'TooDeep', 48 * 10);
 let large = node('Name', 0, 1);
 for (let index = 0; index < 2047; ++index) large = node('Postfix', 1 + index * 2, 2, { op: 'Increment', left: large });
 good('maximum arena', 'x' + '++'.repeat(2047), large);
@@ -533,6 +605,20 @@ rendered('conditional field arena overflow', record(Array.from({ length: 342 }, 
 const conditionalOverflow = fixtures.pop();
 let finalConditionalField = conditionalOverflow.tree.left; while (finalConditionalField.next) finalConditionalField = finalConditionalField.next;
 bad(conditionalOverflow.input, 'TooManyNodes', finalConditionalField.left.left.start, 1);
+rendered('full function parameter arena', functionValue(Array.from({ length: 1022 }, () => parameter('x')), integer(0)));
+rendered('function parameter arena overflow', functionValue(Array.from({ length: 1023 }, () => parameter('x')), integer(0)));
+const parameterOverflow = fixtures.pop();
+bad(parameterOverflow.input, 'TooManyNodes', parameterOverflow.tree.right.right.start, 1);
+rendered('parameter node allocation overflow', functionValue(Array.from({ length: 1024 }, () => parameter('x')), integer(0)));
+const parameterNodeOverflow = fixtures.pop();
+let finalParameter = parameterNodeOverflow.tree.left; while (finalParameter.next) finalParameter = finalParameter.next;
+bad(parameterNodeOverflow.input, 'TooManyNodes', finalParameter.start, finalParameter.length);
+let fullFunctionBody = node('Name', 10, 1);
+for (let index = 0; index < 2044; ++index) fullFunctionBody = node('Postfix', 11 + index * 2, 2, { op: 'Increment', left: fullFunctionBody });
+good('function signature fills the arena', 'fn():int=>x' + '++'.repeat(2044), node('Function', 0, 2, { right: node('Signature', 4, 1, {
+  left: node('Type', 5, 3, { value: typeValues.Int }), right: fullFunctionBody,
+}) }));
+bad('fn():int=>x' + '++'.repeat(2045), 'TooManyNodes', 4, 1);
 
 function flatten(tree) {
   const nodes = [], pending = [tree], ids = new Map();
@@ -657,10 +743,15 @@ for (const [input, status, error] of [
   ['if a', 65, "expression:1:5: error: expected 'then' after condition\n"],
   ['if a then b', 65, "expression:1:12: error: expected 'else' after conditional branch\n"],
   ['{x=1;', 65, 'expression:1:6: error: expected closing delimiter\n'],
-  ['{x:=1;}', 65, 'expression:1:4: error: expected binding type\n'],
+  ['{x:=1;}', 65, 'expression:1:4: error: expected primitive or qualified type\n'],
   ['let', 65, "expression:1:4: error: expected 'in' after bindings\n"],
   ['let x 1; in x', 65, "expression:1:7: error: expected '=' after binding\n"],
-  ['let x:', 65, 'expression:1:7: error: expected binding type\n'],
+  ['let x:', 65, 'expression:1:7: error: expected primitive or qualified type\n'],
+  ['fn(x:int):int=>x+1', 0, ''], ['(fn(x:int):int=>x)(42)', 0, ''],
+  ['let add=fn(x:int,y:int):int=>x+y; in add(20,22)', 0, ''],
+  ['fn', 65, "expression:1:3: error: expected '(' after 'fn'\n"],
+  ['fn(x)', 65, "expression:1:5: error: expected ':' before type\n"],
+  ['fn():int', 65, "expression:1:9: error: expected '=>' before function body\n"],
   ['let x=1 in x', 65, "expression:1:9: error: expected ';' after binding\n"],
   ['in', 65, 'expression:1:1: error: expected expression\n'],
   ['', 65, 'expression:1:1: error: expected expression\n'],

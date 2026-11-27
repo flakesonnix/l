@@ -12,8 +12,8 @@ pub enum Kind {
     Semicolon, Colon, Comma, Dot, Plus, Minus, Star, Slash, Percent,
     Bang, Less, Greater, Assign, Equal, NotEqual, LessEqual, GreaterEqual,
     And, Or, Increment, Decrement, Scope,
-    // Replacement-syntax keywords; existing token tags remain unchanged.
-    Let, In, Then
+    // Replacement-syntax tokens; existing token tags remain unchanged.
+    Let, In, Then, Fn, Arrow
 };
 
 pub enum Error {
@@ -146,6 +146,7 @@ Kind keyword() {
         case 102:
             if (word("false")) return Kind::False;
             if (word("for")) return Kind::For;
+            if (word("fn")) return Kind::Fn;
             break;
         case 105:
             if (word("int")) return Kind::Int;
@@ -220,6 +221,7 @@ Token text() {
 
 Kind pair(int first, int second) {
     if (first == 61 && second == 61) return Kind::Equal;
+    if (first == 61 && second == 62) return Kind::Arrow;
     if (first == 33 && second == 61) return Kind::NotEqual;
     if (first == 60 && second == 61) return Kind::LessEqual;
     if (first == 62 && second == 61) return Kind::GreaterEqual;
