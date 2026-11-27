@@ -56,7 +56,7 @@ printf 'a = f(1, 2) + -3' | ./build/l run build/stage1-expression.lbc
 printf 'let answer: int = 42; in answer' | ./build/l run build/stage1-expression.lbc
 printf '{ answer: int = 42; }.answer' | ./build/l run build/stage1-expression.lbc
 printf 'if true then 42 else 0' | ./build/l run build/stage1-expression.lbc
-printf 'let inc=fn(x: int): int => x+1; in inc(41)' | ./build/l run build/stage1-expression.lbc
+printf 'let inc: fn(int): int = fn(x: int): int => x+1; in inc(41)' | ./build/l run build/stage1-expression.lbc
 printf '{ int sum=0; for(int i=0;i<3;i++) sum=sum+i; return sum; }' | ./build/l run build/stage1-statement.lbc
 printf 'module app.main; import std.io; import app.types::{Pair as P,};' | ./build/l run build/stage1-header.lbc
 ./build/l run build/stage1-function.lbc < examples/answer.l
@@ -214,9 +214,9 @@ discarded, while unary minus is retained rather than evaluated or folded.
   is 0/1. `Type.value` is its `type_kind` tag; other nodes use zero.
 - Qualified names use a `right` chain of individual `Name` segments.
 - Calls/struct literals use `left` for the callee/type expression and `right` for
-  the first argument. Argument roots use `next` to link siblings. Other `next`
-  links are absent except binding-list links below. Index nodes use `right` for
-  the index expression.
+  the first argument. Argument roots use `next` to link siblings. Binding,
+  parameter and type-parameter lists below also use `next`. Index nodes use
+  `right` for the index expression.
 - String bytes are copied before advancing the lexer. `text_byte(node, index)`
   returns a retained decoded byte, or -1 outside that text node. Rewinding or
   advancing the lexer does not replace those copies; parsing again does.
@@ -237,15 +237,16 @@ This provisional syntax-only slice accepts:
 ```text
 let-expression := "let" binding* "in" expression
 binding        := identifier (":" type)? "=" expression ";"
-type           := primitive | identifier ("::" identifier)*
+type           := primitive | identifier ("::" identifier)* | function-type
 ```
 
 Bindings are single unqualified names, each with an initializer and mandatory
 semicolon. Empty binding lists, nested `let` values/bodies and normal expression
 operands are accepted. Optional annotations record `int`, `bool`, `byte`, `string`,
-`void`, `auto` or an unqualified/`::`-qualified type name. `void`/`auto` and
-unresolved names are syntax-only forms, not claims of semantic validity.
-Array/function type annotations, dotted/qualified binding names,
+`void`, `auto`, an unqualified/`::`-qualified name or a function type below.
+`void`/`auto` and unresolved names are syntax-only forms, not claims of semantic
+validity.
+Array type annotations, dotted/qualified binding names,
 destructuring, `inherit` and function-declaration sugar are not part of this
 slice. It does not finalize the rest of the replacement grammar or promise a
 permanent parallel grammar.
@@ -263,12 +264,14 @@ declaration and statement syntax remains legacy bootstrap syntax.
 - `kind::Binding` refers to its name token, which retains the source span without
   allocating an extra `Name` node. Its `left` is its initializer; `right` is its
   optional `Type` node, or -1. `next` links the next binding in source order.
-- `kind::Type` refers to the primitive keyword or first named-type token. Its
-  `value` is an expressions-module `type_kind` tag (`Int`, `Bool`, `Byte`, `String`,
-  `Void`, `Auto` or `Named`). Named types use `left` for their existing `Name`
-  chain; primitives leave it absent. `right`/`next` are absent, and other metadata
-  is zero apart from the token span/location. It does not resolve a type or check
-  that the initializer has that type.
+- `kind::Type` refers to the primitive keyword, first named-type token or
+  function-type `fn`. Its `value` is an expressions-module `type_kind` tag
+  (`Int`, `Bool`, `Byte`, `String`,
+  `Void`, `Auto`, `Named` or `Function`). Named types use `left` for their existing
+  `Name` chain; primitives leave it absent. Primitive/named types have no `right`;
+  function types use it for their result. `Type.next` links function-type parameter
+  siblings only. Other metadata is zero apart from the token span/location. This
+  does not resolve a type or check that the initializer has that type.
 - `Let`/`Binding` use `op::None` and zero value/text metadata. All three kinds use
   the existing expression arena. A `Let` root can still use `next` as an
   argument-list link independently of its own bindings. Retained strings follow
@@ -287,8 +290,8 @@ fits 47 nested `let in` bodies plus one literal; 1023 flat integer bindings plus
 literal body exactly fill the 2048-node arena. Exhaustion and malformed bindings
 retain the first diagnostic and roll back under the same whole-parse transaction
 as other expressions, including retained string storage.
-Each annotation additionally consumes one `Type` node and, for named types, one
-`Name` per path segment; annotations add no recursive parse level. Thus 682 flat
+Primitive/named annotations consume one `Type` node and, for named types, one
+`Name` per path segment. They add no recursive parse level. Thus 682 flat
 primitive-annotated integer bindings plus a literal body exactly fill the same
 arena. Type-name chains are iterative and consume this arena, not a separate one.
 
@@ -386,11 +389,11 @@ function-expression := "fn" "(" (parameter ("," parameter)*)? ")" ":" type "=>" 
 parameter           := identifier ":" type
 ```
 
-Parameters have single unqualified names and mandatory primitive/qualified type
-annotations. The result type is mandatory too, including for zero parameters.
+Parameters have single unqualified names and mandatory type annotations. The
+result type is mandatory too, including for zero parameters.
 Types use the same syntax as binding annotations; syntactic `void`/`auto`, unknown
 types and duplicate names are recorded without semantic validation. Defaults,
-trailing commas, array/function type syntax, generic parameters and destructuring
+trailing commas, array type syntax, generic parameters and destructuring
 are not supported.
 
 The body is one full expression, including lets, records, conditionals and nested
@@ -424,9 +427,53 @@ Parameters are iterative and use the existing expression arena. Each function
 uses a root, signature and result `Type`, plus its body and two nodes per primitive
 parameter (`Parameter` and `Type`); named types add one `Name` per path segment.
 Thus 1022 primitive parameters plus a literal body fill the 2048-node arena.
-Annotations add no syntax depth; 47 nested zero-parameter function bodies plus a
-literal fit the 48-level budget. Shared limits, first errors and whole-parse
-rollback, including strings, follow the existing expression contract.
+Primitive/named annotations add no syntax depth; 47 nested zero-parameter function
+bodies with primitive results plus a literal fit the 48-level budget. Shared
+limits, first errors and whole-parse rollback, including strings, follow the
+existing expression contract.
+
+### Function types
+
+Function types use the existing `fn` token in an annotation context, without an
+arrow or body:
+
+```text
+function-type := "fn" "(" (type ("," type)*)? ")" ":" type
+```
+
+Parameter types are anonymous, comma-separated and may themselves be function
+types. A result type is mandatory. Empty parameter lists and nested result types
+are accepted: `fn(int):fn(bool):string` has a function result. Names, defaults,
+trailing commas, array types, generic arguments and parenthesized type grouping
+are not part of this slice.
+
+All expression-side annotations share this parser: let bindings, record fields,
+and function-expression parameters/results. For example,
+`fn(f:fn(int):int,x:int):int=>f(x)` records a higher-order signature and body.
+Legacy declaration, alias and parameter type syntax is not expanded.
+
+A function type is one `kind::Type` node with `type_kind::Function` (8) in `value`,
+referring to its `fn` token. `left` is the first parameter `Type`, or -1; `right`
+is the result `Type`. Parameter types use `next` to link siblings independently
+of their own nested result types and qualified-name chains. A result type's
+`next` is absent. No extra `Parameter` or `Signature` nodes are allocated for a
+type: those describe function expressions, not anonymous type arguments.
+
+Each function-type constructor enters the same 48-level syntax budget as its
+surrounding expressions/statements/namespaces and leaves it on success or failure.
+Primitive and named types remain iterative/nonrecursive at this level; function
+type parameters are iterated, while nested parameter/result constructors share
+the bound. Thus 47 nested function types fit inside a standalone let expression;
+the 48th fails normally rather than reaching the VM's call-depth trap. Parameter
+and result types consume the same 2048-node arena. A let binding with a function
+type taking 2042 primitive parameters, a primitive result, literal initializer and
+name body exactly fills it.
+
+These are unresolved syntax descriptors. No function-type equivalence, arity,
+variance, captures or assignment/return compatibility is checked; no runtime type,
+closure or first-class function value is created. First diagnostics, retained
+strings and whole-parse rollback follow the existing contract. Stage 0 and
+bytecode remain unchanged.
 
 ## Current statement and local-declaration contract
 
@@ -730,12 +777,17 @@ retained strings, nearest-else association, full alternative precedence, keyword
 boundaries, mixed legacy statements, separator/lexical diagnostics, all three
 nesting boundaries, branch-pair allocation failure and arena budgets shared with
 records, declarations and later signatures. No input branch is executed.
-Function-expression models check all seven parameter/result type forms, ordered
+Function-expression models check primitive/named parameter/result types, ordered
 parameters, qualified type spans, independent argument links, nested bodies,
 strings, calls, unresolved captures/duplicates and malformed signatures/bodies.
 Exact limits cover parameters, late signature allocation, nesting shared with
 statements/namespaces and arena exhaustion in later declarations. Declaration
 function counts stay independent; all tests parse input functions, never run them.
+Function-type models additionally check higher-order and curried signatures,
+anonymous parameter/result links, named types, malformed constructors, lexical
+errors, exact parameter/result recursion limits and arena-exhaustion stages.
+Statement/file models exercise shared depth, later-signature exhaustion and
+all-arena rollback after earlier strings and declarations.
 Statement/file models check streaming handoff, shared depth and all-arena rollback
 when a binding fails after earlier declarations or retained strings.
 

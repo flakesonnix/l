@@ -51,6 +51,7 @@ const letValue = (value, options = {}) => ({ kind: 'Let', bindings: [{ name: 'x'
 const recordValue = (value, options = {}) => ({ kind: 'Record', bindings: [{ name: 'x', value, ...options }] });
 const conditional = (condition, yes, no) => ({ kind: 'If', condition, yes, no });
 const functionValue = (parameters, body, result = { type: 'Int' }) => ({ kind: 'Function', parameters, body, result });
+const functionType = (parameters = [], result = { type: 'Int' }) => ({ type: 'Function', parameters, result });
 
 // Independent trees are emitted with exact spans, not reparsed into an oracle.
 function rendered(name, tree, options = {}) {
@@ -72,6 +73,16 @@ function rendered(name, tree, options = {}) {
     put(tree.type.toLowerCase()); return null;
   }
   function annotation(tree) {
+    if (tree.type === 'Function') {
+      const result = enode('Type', put('fn'), 2, { value: 8 }); put('('); let last = null;
+      for (const parameter of tree.parameters) {
+        if (last) put(',');
+        const current = annotation(parameter);
+        if (last) last.next = current; else result.left = current;
+        last = current;
+      }
+      put('):'); result.right = annotation(tree.result); return result;
+    }
     const start = input.length, name = type(tree);
     return enode('Type', start, tree.type === 'Named' ? (tree.typeName ?? 'ns::T').split('::')[0].length : tree.type.length,
       { value: typeValues[tree.type], left: name });
@@ -555,6 +566,18 @@ rendered('function values stay in the expression arena across declarations', { f
   namespace('n', [fn({ body: block([local('Auto', { value: functionValue([], { kind: 'Text', text: 'retained\0\xff' }, { type: 'String' }) }),
     { kind: 'Return', value: functionValue([{ name: 'x', type: 'Int' }], conditional(named('ready'), named('x'), integer(0))) }]) })]),
 ] });
+rendered('function types retain nested signatures across declarations', { functions: [
+  storage('Constant', 'Auto', { value: letValue(named('callback'), functionType([functionType([{ type: 'Int' }]), { type: 'Named', typeName: 'types::Item' }])) }),
+  namespace('n', [fn({ body: block([local('String', { value: { kind: 'Text', text: 'retained\0\xff' } }),
+    { kind: 'Return', value: functionValue([{ name: 'callback', ...functionType([{ type: 'Int' }]) }], named('callback'), functionType([{ type: 'Int' }])) }]) })]),
+] });
+rendered('function-type nodes fill the shared file arena', { functions: [
+  storage('Constant', 'Auto', { value: letValue({ kind: 'Chain', count: 2042 }, functionType()) }), fn(),
+] });
+const typeArenaOverflow = rendered('function-type arena overflow into signature', { functions: [
+  storage('Constant', 'Auto', { value: letValue({ kind: 'Chain', count: 2042 }, functionType()) }), fn({ type: 'Named', typeName: 'T' }),
+] });
+fixtures.pop(); bad(typeArenaOverflow.input, 'Expression', typeArenaOverflow.tree.items.next.typeName.start, 1, { expressionError: 'TooManyNodes' });
 rendered('function signatures fill the shared file arena', { functions: [
   storage('Constant', 'Auto', { value: functionValue([], { kind: 'Chain', count: 2044 }) }), fn(),
 ] });
@@ -602,6 +625,8 @@ for (const [text, error, marker, nested] of [
   ['const auto value=fn(x):int=>x;', 'Expression', ')', { expressionError: 'ExpectedColon' }],
   ['const string text="old"; int f(){return fn():int=>;}', 'Statement', ';}',
     { statementError: 'Expression', expressionError: 'ExpectedExpression' }],
+  ['const string text="old"; int f(){return fn(f:fn(int,):int):int=>0;}', 'Statement', '):',
+    { statementError: 'Expression', expressionError: 'ExpectedType' }],
 ]) {
   const input = 'module m; ' + text;
   bad(input, error, input.indexOf(marker, 10), 1, nested);
@@ -642,6 +667,17 @@ const functionDepthOverflow = rendered('overflow namespace, body and function ex
 fixtures.pop(); let functionLeaf = functionDepthOverflow.tree.items.items.body.body.expression;
 while (functionLeaf.kind === 'Function') functionLeaf = functionLeaf.right.right;
 bad(functionDepthOverflow.input, 'Statement', functionLeaf.start, 1, { statementError: 'TooDeep', expressionError: 'TooDeep' });
+let nestedFunctionType = { type: 'Int' };
+for (let index = 0; index < 44; index++) nestedFunctionType = functionType([], nestedFunctionType);
+rendered('maximum namespace, body and function-type depth', { functions: [namespace('n', [fn({ body: block([
+  { kind: 'Return', value: functionValue([], integer(0), nestedFunctionType) },
+]) })])] });
+const typeDepthOverflow = rendered('overflow namespace, body and function-type depth', { functions: [namespace('n', [fn({ body: block([
+  { kind: 'Return', value: functionValue([], integer(0), functionType([], nestedFunctionType)) },
+]) })])] });
+fixtures.pop(); let typeLeaf = typeDepthOverflow.tree.items.items.body.body.expression.right.left;
+while (typeLeaf.right.value === 8) typeLeaf = typeLeaf.right;
+bad(typeDepthOverflow.input, 'Statement', typeLeaf.start, 2, { statementError: 'TooDeep', expressionError: 'TooDeep' });
 for (const [text, error, marker, nested] of [
   ['const int =1;', 'ExpectedGlobalName', '='], ['static int =1;', 'ExpectedGlobalName', '='],
   ['const int x;', 'ExpectedGlobalInitializer', ';'], ['static int x;', 'ExpectedGlobalInitializer', ';'],
@@ -876,6 +912,7 @@ for (const [input, status, error] of [
   ['module m; const auto value={answer:int=42;}; int f(){return {nested={answer=unknown;};}.nested.answer;}', 0, ''],
   ['module m; const auto value=if true then 42 else unknown; int f(){if(a)return if b then 1 else 2;else return 3;}', 0, ''],
   ['module m; const auto inc=fn(x:int):int=>x+1; int f(){return inc(41);}', 0, ''],
+  ['module m; const auto value=let f:fn(int):int=callback; in f; int g(){return fn(f:fn(int):int,x:int):int=>f(x);}', 0, ''],
   [readFileSync(resolve(root, 'examples/answer.l')), 0, ''],
   [readFileSync(resolve(root, 'examples/io_demo.l')), 0, ''],
   [readFileSync(driver), 0, ''],

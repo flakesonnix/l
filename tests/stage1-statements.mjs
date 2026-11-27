@@ -40,13 +40,23 @@ function bad(input, error, start = input.length, length = start === input.length
 function rendered(name, tree) {
   let input = '';
   const put = text => { const start = input.length; input += text; return start; };
-  function annotation(type, typeName) {
+  function annotation(tree) {
     const start = input.length;
-    if (type === 'Named') {
-      const name = expr({ kind: 'Name', name: typeName });
-      return expression('Type', start, typeName.split('::')[0].length, { value: typeValues.Named, left: name });
+    if (tree.type === 'Function') {
+      const result = expression('Type', put('fn'), 2, { value: 8 }); put('('); let last = null;
+      for (const parameter of tree.parameters) {
+        if (last) put(',');
+        const current = annotation(parameter);
+        if (last) last.next = current; else result.left = current;
+        last = current;
+      }
+      put('):'); result.right = annotation(tree.result); return result;
     }
-    return expression('Type', put(type.toLowerCase()), type.length, { value: typeValues[type] });
+    if (tree.type === 'Named') {
+      const name = expr({ kind: 'Name', name: tree.typeName });
+      return expression('Type', start, tree.typeName.split('::')[0].length, { value: typeValues.Named, left: name });
+    }
+    return expression('Type', put(tree.type.toLowerCase()), tree.type.length, { value: typeValues[tree.type] });
   }
   function expr(tree) {
     if (tree.kind === 'Integer') return expression('Integer', put(tree.number), tree.number.length,
@@ -62,11 +72,11 @@ function rendered(name, tree) {
       const result = expression('Function', put('fn'), 2); put('('); let last = null;
       for (const parameter of tree.parameters) {
         if (last) put(',');
-        const current = expression('Parameter', put(parameter.name), parameter.name.length); put(':'); current.left = annotation(parameter.type, parameter.typeName);
+        const current = expression('Parameter', put(parameter.name), parameter.name.length); put(':'); current.left = annotation(parameter);
         if (last) last.next = current; else result.left = current;
         last = current;
       }
-      put(')'); const signature = expression('Signature', put(':'), 1); signature.left = annotation(tree.result.type, tree.result.typeName);
+      put(')'); const signature = expression('Signature', put(':'), 1); signature.left = annotation(tree.result);
       put('=>'); signature.right = expr(tree.body); result.right = signature; return result;
     }
     if (tree.kind === 'Let' || tree.kind === 'Record') {
@@ -74,7 +84,7 @@ function rendered(name, tree) {
       for (const binding of tree.bindings) {
         put(' '); const current = expression('Binding', put(binding.name), binding.name.length);
         if (binding.type) {
-          put(':'); current.right = annotation(binding.type, binding.typeName);
+          put(':'); current.right = annotation(binding);
         }
         put('='); current.left = expr(binding.value); put(';');
         if (last) last.next = current; else result.left = current;
@@ -200,6 +210,7 @@ const letValue = (value, options = {}) => ({ kind: 'Let', bindings: [{ name: 'x'
 const recordValue = (value, options = {}) => ({ kind: 'Record', bindings: [{ name: 'x', value, ...options }] });
 const conditional = (condition, yes, no) => ({ kind: 'If', condition, yes, no });
 const functionValue = (parameters, body, result = { type: 'Int' }) => ({ kind: 'Function', parameters, body, result });
+const functionType = (parameters = [], result = { type: 'Int' }) => ({ type: 'Function', parameters, result });
 // Check resumed name prefixes with every precedence pair, independently reduced.
 const binaryLevels = { '=': 1, '||': 2, '&&': 3, '==': 4, '!=': 4, '<': 5, '>': 5, '<=': 5, '>=': 5,
   '+': 6, '-': 6, '*': 7, '/': 7, '%': 7 };
@@ -285,6 +296,10 @@ rendered('function expressions in declarations, statements and returns', block([
   declaration('Auto', { value: functionValue([{ name: 'x', type: 'Named', typeName: 'types::Item' }], named('x'), { type: 'Named', typeName: 'types::Item' }) }),
   { kind: 'Expression', value: functionValue([], { kind: 'Text', text: 'retained\0\xff' }, { type: 'String' }) },
   { kind: 'Return', value: functionValue([{ name: 'x', type: 'Int' }], conditional(named('ready'), named('x'), integer(0))) },
+]));
+rendered('function types in record fields and higher-order signatures', block([
+  declaration('Auto', { value: recordValue(named('callback'), functionType([{ type: 'Named', typeName: 'pkg::Item' }], { type: 'Bool' })) }),
+  { kind: 'Return', value: functionValue([{ name: 'callback', ...functionType([{ type: 'Int' }]) }], named('callback'), functionType([{ type: 'Int' }])) },
 ]));
 for (const type of ['Int', 'Bool', 'Byte', 'String', 'Void', 'Auto', 'Named']) {
   for (const immutable of [false, true]) for (const array of [null, integer(3)]) {
@@ -446,6 +461,7 @@ for (const [input, marker, error, length] of [
   ['{"retained";return if a then "yes";}', ';}', 'ExpectedElse', 1],
   ['return fn(x):int=>x;', ')', 'ExpectedColon', 1],
   ['{"retained";return fn(x:int):int=>;}', ';}', 'ExpectedExpression', 1],
+  ['{"retained";return fn(f:fn(int,):int):int=>0;}', '):', 'ExpectedType', 1],
 ]) bad(input, 'Expression', input.indexOf(marker), length, error);
 let returnLet = expression('Integer', 7 + 46 * 7, 1);
 for (let index = 45; index >= 0; --index) returnLet = expression('Let', 7 + index * 7, 3, { right: returnLet });
@@ -475,6 +491,13 @@ for (let index = 45; index >= 0; --index) functionDepth = expression('Function',
 }) });
 good('maximum shared statement and function depth', 'return ' + 'fn():int=>'.repeat(46) + '0;', statement('Return', 0, 6, { expression: functionDepth }));
 bad('return ' + 'fn():int=>'.repeat(47) + '0;', 'TooDeep', 7 + 47 * 10, 1, 'TooDeep');
+let deepFunctionType = { type: 'Int' };
+for (let index = 0; index < 46; ++index) deepFunctionType = functionType([], deepFunctionType);
+rendered('maximum shared statement and function-type depth', { kind: 'Return', value: functionValue([], integer(0), deepFunctionType) });
+rendered('function-type depth overflow after statement', { kind: 'Return', value: functionValue([], integer(0), functionType([], deepFunctionType)) });
+const typeDepthOverflow = fixtures.pop();
+let failingType = typeDepthOverflow.tree.expression.right.left; while (failingType.right.value === 8) failingType = failingType.right;
+bad(typeDepthOverflow.input, 'TooDeep', failingType.start, 2, 'TooDeep');
 let deep = statement('Empty', 47, 1);
 for (let index = 46; index >= 0; --index) deep = statement('Block', index, 1, { body: deep });
 good('maximum statement depth', '{'.repeat(47) + ';' + '}'.repeat(47), deep);
@@ -699,8 +722,9 @@ for (const [input, status, error] of [
   ['return if a then b;', 65, "statement:1:19: error: expected 'else' after conditional branch\n"],
   ['{ auto inc=fn(x:int):int=>x+1; return inc(41); }', 0, ''],
   ['fn():int=>42;', 0, ''],
+  ['return fn(f:fn(int):int,x:int):int=>f(x);', 0, ''],
   ['return {x=1};', 65, "statement:1:12: error: expected ';' after binding\n"],
-  ['let x:=1; in x;', 65, 'statement:1:7: error: expected primitive or qualified type\n'],
+  ['let x:=1; in x;', 65, 'statement:1:7: error: expected type\n'],
   ['let x=1 in x;', 65, "statement:1:9: error: expected ';' after binding\n"],
   ['', 65, 'statement:1:1: error: expected expression\n'],
   ['{', 65, 'statement:1:2: error: expected closing delimiter\n'],

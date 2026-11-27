@@ -42,6 +42,7 @@ namespace type_kind {
     pub const int Void = 5;
     pub const int Auto = 6;
     pub const int Named = 7;
+    pub const int Function = 8;
 }
 
 namespace op {
@@ -272,7 +273,9 @@ int conversion(lexer::Token at) {
 }
 
 int annotated_type() {
+    if (failure != Error::None) return -1;
     lexer::Token at = look();
+    if (at.kind == lexer::Kind::Fn) return function_type(at);
     int type = type_kind::Invalid;
     int name = -1;
     switch (at.kind) {
@@ -289,6 +292,34 @@ int annotated_type() {
     else advance();
     int result = make_node(kind::Type, op::None, at, name, -1);
     if (result != -1) values[result] = type;
+    return result;
+}
+
+int function_type(lexer::Token at) {
+    if (!enter_at(at)) return -1;
+    int result = make_node(kind::Type, op::None, at, -1, -1);
+    if (result != -1) values[result] = type_kind::Function;
+    advance();
+    expect(lexer::Kind::LeftParen, Error::ExpectedParameters);
+    int first = -1;
+    int last = -1;
+    if (!take(lexer::Kind::RightParen)) {
+        while (failure == Error::None) {
+            int parameter = annotated_type();
+            if (parameter == -1) break;
+            if (last == -1) first = parameter;
+            else nexts[last] = parameter;
+            last = parameter;
+            if (!take(lexer::Kind::Comma)) break;
+        }
+        expect(lexer::Kind::RightParen, Error::ExpectedClose);
+    }
+    expect(lexer::Kind::Colon, Error::ExpectedColon);
+    int type = annotated_type();
+    leave();
+    if (failure != Error::None) return -1;
+    lefts[result] = first;
+    rights[result] = type;
     return result;
 }
 
@@ -571,7 +602,7 @@ pub string error_message(Error error) {
         case Error::ExpectedAssign: return "expected '=' after binding";
         case Error::ExpectedSemicolon: return "expected ';' after binding";
         case Error::ExpectedIn: return "expected 'in' after bindings";
-        case Error::ExpectedType: return "expected primitive or qualified type";
+        case Error::ExpectedType: return "expected type";
         case Error::ExpectedThen: return "expected 'then' after condition";
         case Error::ExpectedElse: return "expected 'else' after conditional branch";
         case Error::ExpectedParameters: return "expected '(' after 'fn'";
