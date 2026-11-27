@@ -28,13 +28,13 @@ The approved direction is a **typed, Nix-inspired replacement**: declarative
 bindings, `let/in`, records and expression-oriented functions, with explicit
 modules. This is a breaking source migration, not a permanent second grammar.
 The complete replacement grammar is not finalized. Stage 1 syntax-checks
-provisional `let … in`, record, conditional and typed `fn(x: int): int => x`
+provisional `let … in`, record, list, conditional and typed `fn(x: int): int => x`
 expression slices, including nested values, optional binding annotations and
 higher-order function types such as `fn(int): int` and record type annotations
 such as `{ answer: int; }`.
 It does not resolve, type-check or evaluate them. Stage 0 still uses the legacy
 grammar and treats `let`/`in`/`then`/`fn` as identifiers. These AST-only slices do
-not add a complete replacement source grammar, record runtime or first-class
+not add a complete replacement source grammar, record/list runtime or first-class
 function execution.
 
 Static typing, eager left-to-right evaluation and the
@@ -97,6 +97,7 @@ printf '{ answer: int = 42; }.answer' | ./build/l run build/stage1-expression.lb
 printf 'if true then 42 else 0' | ./build/l run build/stage1-expression.lbc
 printf 'let inc: fn(int): int = fn(x: int): int => x+1; in inc(41)' | ./build/l run build/stage1-expression.lbc
 printf 'let value: { answer: int; } = { answer=42; }; in value.answer' | ./build/l run build/stage1-expression.lbc
+printf 'let values = [20, 22,]; in values[0] + values[1]' | ./build/l run build/stage1-expression.lbc
 printf '{ int sum=0; for(int i=0;i<3;i++) sum=sum+i; return sum; }' | ./build/l run build/stage1-statement.lbc
 printf 'module app.main; import std.io; import app.types::{Pair as P,};' | ./build/l run build/stage1-header.lbc
 ./build/l run build/stage1-function.lbc < examples/answer.l
@@ -140,6 +141,7 @@ frontend slices do not change Stage 0's accepted source grammar or IR/bytecode
 format; artifacts remain at **1.9**. Stage 1 input additionally supports the
 provisional [let/in](bootstrap/stage1/README.md#letin-expressions),
 [record](bootstrap/stage1/README.md#record-expressions),
+[list](bootstrap/stage1/README.md#list-expressions),
 [conditional](bootstrap/stage1/README.md#conditional-expressions) and
 [function](bootstrap/stage1/README.md#function-expressions) expression slices.
 

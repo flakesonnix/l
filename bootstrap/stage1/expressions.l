@@ -32,6 +32,7 @@ namespace kind {
     pub const int Signature = 21;
     pub const int Parameter = 22;
     pub const int TypeField = 23;
+    pub const int List = 24;
 }
 
 namespace type_kind {
@@ -401,6 +402,14 @@ int record_expression(lexer::Token at) {
     return result;
 }
 
+int list_expression(lexer::Token at) {
+    int result = make_node(kind::List, op::None, at, -1, -1);
+    int elements = arguments(lexer::Kind::RightBracket, true);
+    if (failure != Error::None) return -1;
+    lefts[result] = elements;
+    return result;
+}
+
 int if_expression(lexer::Token at) {
     int result = make_node(kind::If, op::None, at, -1, -1);
     int condition = expression(1);
@@ -481,6 +490,9 @@ int primary() {
     } else if (at.kind == lexer::Kind::LeftBrace) {
         advance();
         result = record_expression(at);
+    } else if (at.kind == lexer::Kind::LeftBracket) {
+        advance();
+        result = list_expression(at);
     } else if (at.kind == lexer::Kind::If) {
         advance();
         result = if_expression(at);

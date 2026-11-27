@@ -72,6 +72,17 @@ function rendered(name, tree) {
       { value: -Number(BigInt(tree.number)) });
     if (tree.kind === 'Bool') return expression('Bool', put(String(tree.bool)), String(tree.bool).length, { value: Number(tree.bool) });
     if (tree.kind === 'Text') { const raw = quote(tree.text); return expression('Text', put(raw), raw.length, { text: tree.text }); }
+    if (tree.kind === 'List') {
+      const result = expression('List', put('['), 1); let last = null;
+      for (const element of tree.elements) {
+        if (last) put(',');
+        const current = expr(element);
+        if (last) last.next = current; else result.left = current;
+        last = current;
+      }
+      if (tree.trailing && last) put(',');
+      put(']'); return result;
+    }
     if (tree.kind === 'If') {
       const result = expression('If', put('if'), 2); put(' '); result.left = expr(tree.condition);
       put(' '); const branches = expression('Branches', put('then'), 4); put(' '); branches.left = expr(tree.yes);
@@ -221,6 +232,7 @@ const conditional = (condition, yes, no) => ({ kind: 'If', condition, yes, no })
 const functionValue = (parameters, body, result = { type: 'Int' }) => ({ kind: 'Function', parameters, body, result });
 const functionType = (parameters = [], result = { type: 'Int' }) => ({ type: 'Function', parameters, result });
 const recordType = (fields = []) => ({ type: 'Record', fields });
+const listValue = (elements = [], trailing = false) => ({ kind: 'List', elements, trailing });
 // Check resumed name prefixes with every precedence pair, independently reduced.
 const binaryLevels = { '=': 1, '||': 2, '&&': 3, '==': 4, '!=': 4, '<': 5, '>': 5, '<=': 5, '>=': 5,
   '+': 6, '-': 6, '*': 7, '/': 7, '%': 7 };
@@ -316,6 +328,16 @@ rendered('record types in bindings, value fields and function signatures', block
   { kind: 'Expression', value: letValue(recordValue(named('unknown'), recordType()), recordType([{ name: 'x', ...recordType() }])) },
   { kind: 'Return', value: functionValue([{ name: 'input', ...recordType([{ name: 'callback', ...functionType([], recordType()) }]) }],
     named('input'), recordType([{ name: 'output', type: 'Named', typeName: 'types::Item' }])) },
+]));
+rendered('lists in statements, local initializers and returns', block([
+  { kind: 'Expression', value: listValue([integer(1), integer(2)], true) },
+  declaration('Auto', { value: listValue([{ kind: 'Text', text: 'retained\0\xff' }, listValue([recordValue(integer(42))])]) }),
+  { kind: 'Return', value: { kind: 'Index', left: listValue([letValue(integer(42)), conditional(named('ready'), listValue(), listValue([integer(0)]))]), right: integer(0) } },
+]));
+rendered('lists in legacy loop headers, switch labels and array lengths stay syntax only', block([
+  declaration('Byte', { array: listValue([integer(3)]) }),
+  { kind: 'For', init: listValue(), condition: listValue([bool(true)]), step: listValue([named('unknown')]), body: empty() },
+  { kind: 'Switch', selector: listValue([integer(1)]), labels: [{ kind: 'Case', value: listValue(), children: [{ kind: 'Break' }] }] },
 ]));
 for (const type of ['Int', 'Bool', 'Byte', 'String', 'Void', 'Auto', 'Named']) {
   for (const immutable of [false, true]) for (const array of [null, integer(3)]) {
@@ -481,7 +503,11 @@ for (const [input, marker, error, length] of [
   ['{"retained";return fn(f:fn(int,):int):int=>0;}', '):', 'ExpectedType', 1],
   ['{"retained";return let x:{f:int}=0; in x;}', '}', 'ExpectedTypeSemicolon', 1],
   ['return fn(x:{f:;}):int=>0;', ';}', 'ExpectedType', 1],
+  ['{"retained";return [1,,2];}', ',2', 'ExpectedExpression', 1],
+  ['return [1 2];', '2', 'ExpectedClose', 1],
 ]) bad(input, 'Expression', input.indexOf(marker), length, error);
+const lexicalList = '{"retained";return [1,@];}';
+bad(lexicalList, 'Expression', lexicalList.indexOf('@'), 1, 'Lexical', 'UnsupportedCharacter');
 const lexicalRecordType = '{"retained";return fn(x:{f:@;}):int=>0;}';
 bad(lexicalRecordType, 'Expression', lexicalRecordType.indexOf('@'), 1, 'Lexical', 'UnsupportedCharacter');
 let returnLet = expression('Integer', 7 + 46 * 7, 1);
@@ -496,6 +522,11 @@ for (let index = 45; index >= 0; --index) returnRecord = expression('Record', 7 
 good('maximum shared statement and record depth', 'return ' + '{x='.repeat(46) + '0' + ';}'.repeat(46) + ';',
   statement('Return', 0, 6, { expression: returnRecord }));
 bad('return ' + '{x='.repeat(47) + '0' + ';}'.repeat(47) + ';', 'TooDeep', 7 + 47 * 3, 1, 'TooDeep');
+let returnList = expression('Integer', 7 + 46, 1);
+for (let index = 45; index >= 0; --index) returnList = expression('List', 7 + index, 1, { left: returnList });
+good('maximum shared statement and list element depth', 'return ' + '['.repeat(46) + '0' + ']'.repeat(46) + ';',
+  statement('Return', 0, 6, { expression: returnList }));
+bad('return ' + '['.repeat(47) + '0' + ']'.repeat(47) + ';', 'TooDeep', 7 + 47, 1, 'TooDeep');
 let conditionalDepthInput = 'return ' + 'if a then '.repeat(46) + '0';
 let conditionalDepth = expression('Integer', conditionalDepthInput.length - 1, 1);
 for (let index = 45; index >= 0; --index) {
@@ -561,6 +592,14 @@ rendered('record types fill the shared expression arena after strings', block(fu
 rendered('record types exhaust the arena in a later statement', block([...fullRecordTypeBody, { kind: 'Return', value: named('missing') }]));
 const recordTypeArenaOverflow = fixtures.pop(), failedReturn = recordTypeArenaOverflow.tree.body.next.next;
 bad(recordTypeArenaOverflow.input, 'Expression', failedReturn.expression.start, failedReturn.expression.length, 'TooManyNodes');
+const fullListBody = [
+  { kind: 'Expression', value: { kind: 'Text', text: 'retained\0\xff' } },
+  { kind: 'Return', value: listValue(Array.from({ length: 2046 }, () => integer(0))) },
+];
+rendered('lists fill the shared expression arena after strings', block(fullListBody));
+rendered('list root allocation overflow in a later statement', block([...fullListBody, { kind: 'Return', value: listValue() }]));
+const listRootOverflow = fixtures.pop(), failedList = listRootOverflow.tree.body.next.next.expression;
+bad(listRootOverflow.input, 'Expression', failedList.start, 1, 'TooManyNodes');
 let declarations = statement('Block', 0, 1), previous = null;
 for (let index = 0; index < 1023; ++index) {
   const start = 1 + index * 8;
@@ -762,6 +801,8 @@ for (const [input, status, error] of [
   ['return let x:{answer:int;}={answer=42;}; in x.answer;', 0, ''],
   ['return fn(x:{value:int;}):{value:int;}=>x;', 0, ''],
   ['let x:{f:int}=0; in x;', 65, "statement:1:13: error: expected ';' after type field\n"],
+  ['[1,2,];', 0, ''], ['{ auto values=[1,2]; return values[0]; }', 0, ''],
+  ['return [1 2];', 65, 'statement:1:11: error: expected closing delimiter\n'],
   ['return {x=1};', 65, "statement:1:12: error: expected ';' after binding\n"],
   ['let x:=1; in x;', 65, 'statement:1:7: error: expected type\n'],
   ['let x=1 in x;', 65, "statement:1:9: error: expected ';' after binding\n"],

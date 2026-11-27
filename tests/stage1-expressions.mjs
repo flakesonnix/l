@@ -103,6 +103,17 @@ function rendered(name, tree) {
     if (tree.kind === 'Integer') return mark('Integer', tree.number, { value: -Number(BigInt(tree.number)) });
     if (tree.kind === 'Bool') return mark('Bool', String(tree.bool), { value: Number(tree.bool) });
     if (tree.kind === 'Text') return mark('Text', quote(tree.text), { text: tree.text });
+    if (tree.kind === 'List') {
+      const result = mark('List', '['); let last = null;
+      for (const element of tree.elements) {
+        if (last) put(', ');
+        const current = render(element);
+        if (last) last.next = current; else result.left = current;
+        last = current;
+      }
+      if (tree.trailing && last) put(',');
+      put(']'); return result;
+    }
     if (tree.kind === 'If') {
       put('('); const result = mark('If', 'if'); put(' '); result.left = render(tree.condition);
       put(' '); const branches = mark('Branches', 'then'); put(' '); branches.left = render(tree.yes);
@@ -179,6 +190,7 @@ const parameter = (name, type = 'Int', typeName = 'pkg::Item') => ({ name, type,
 const functionValue = (parameters, body, result = { type: 'Int' }) => ({ kind: 'Function', parameters, body, result });
 const functionType = (parameters = [], result = { type: 'Int' }) => ({ type: 'Function', parameters, result });
 const recordType = (fields = []) => ({ type: 'Record', fields });
+const listValue = (elements = [], trailing = false) => ({ kind: 'List', elements, trailing });
 for (const number of ['0', '0000', '42', '2147483647', '2147483648']) rendered(`integer ${number}`, integer(number));
 for (const bool of [false, true]) rendered(`bool ${bool}`, { kind: 'Bool', bool });
 rendered('qualified name', named('app::ns::item'));
@@ -293,6 +305,28 @@ rendered('wide record types balance nested constructor depth', letIn([
   binding('value', named('unknown'), recordType(Array.from({ length: 128 }, (_, index) => ({ name: `f${index}`,
     ...(index % 2 ? functionType([recordType()], recordType()) : recordType([{ name: 'nested', ...recordType() }])) })))),
 ], named('value')));
+rendered('empty list', listValue());
+for (const trailing of [false, true]) rendered(`ordered list elements ${trailing}`, listValue([
+  integer(1), { kind: 'Text', text: 'retained\0\xff' }, named('ns::value'), { kind: 'Bool', bool: true },
+], trailing));
+rendered('nested lists retain element links independently of argument links', { kind: 'Call', left: named('f'), arguments: [
+  listValue([listValue([integer(1), integer(2)]), listValue(), integer(3)]), listValue([integer(4)], true), integer(5),
+] });
+rendered('lists compose with bindings, records, conditionals and functions', letIn([
+  binding('items', listValue([record([binding('text', { kind: 'Text', text: 'first\0' })]),
+    conditional(named('ready'), listValue([integer(42)]), listValue()),
+    functionValue([parameter('x')], listValue([named('x')]), { type: 'Named', typeName: 'types::List' }),
+    letIn([binding('value', integer(7), { type: 'Int' })], named('value'))])),
+], { kind: 'Index', left: named('items'), right: integer(0) }));
+rendered('list element roots retain their own child lists', listValue([
+  { kind: 'Call', left: named('f'), arguments: [integer(1), integer(2)] },
+  record([binding('x', integer(3)), binding('y', integer(4))]),
+  letIn([binding('a', integer(5)), binding('b', integer(6))], named('a')),
+  functionValue([parameter('a'), parameter('b')], named('a')),
+], true));
+rendered('list acceptance and indexing stay syntax only', { kind: 'Index', left: listValue([
+  integer(1), { kind: 'Bool', bool: true }, named('missing'),
+]), right: { kind: 'Text', text: 'not an index' } });
 const chain = 'f(1,g(2))[3].field++';
 const call = node('Call', 1, 1, { left: node('Name', 0, 1), right: node('Integer', 2, 1, { value: -1 }) });
 call.right.next = node('Call', 5, 1, { left: node('Name', 4, 1), right: node('Integer', 6, 1, { value: -2 }) });
@@ -362,6 +396,22 @@ good('record type comments and byte locations', recordTypeTrivia, node('Let', 1,
       }),
     }),
   }), right: node('Name', recordTypeTrivia.length - 1, 1),
+}));
+good('unparenthesized list elements keep precedence', '[1+2*3,a=b=4,]', node('List', 0, 1, {
+  left: node('Binary', 2, 1, { op: 'Plus', left: node('Integer', 1, 1, { value: -1 }),
+    right: node('Binary', 4, 1, { op: 'Star', left: node('Integer', 3, 1, { value: -2 }), right: node('Integer', 5, 1, { value: -3 }) }),
+    next: node('Assign', 8, 1, { op: 'Assign', left: node('Name', 7, 1),
+      right: node('Assign', 10, 1, { op: 'Assign', left: node('Name', 9, 1), right: node('Integer', 11, 1, { value: -4 }) }),
+    }),
+  }),
+}));
+good('unparenthesized list indexing and postfix precedence', '[1,2][0]++', node('Postfix', 8, 2, { op: 'Increment',
+  left: node('Index', 5, 1, { left: node('List', 0, 1, { left: node('Integer', 1, 1, { value: -1,
+    next: node('Integer', 3, 1, { value: -2 }),
+  }) }), right: node('Integer', 6, 1) }),
+}));
+good('list comments and byte locations', '\n[/*first*/1,\r\n//next\n2,\t]', node('List', 1, 1, {
+  left: node('Integer', 11, 1, { value: -1, next: node('Integer', 22, 1, { value: -2 }) }),
 }));
 let state = 0xc172e49b;
 function random(limit) { state = (Math.imul(state, 1664525) + 1013904223) >>> 0; return state % limit; }
@@ -441,6 +491,24 @@ function generatedRecordType(depth) {
 for (let index = 0; index < 32; ++index) rendered(`generated record type ${index}`, letIn([
   binding('value', tree(1), recordType([{ name: 'field', ...generatedRecordType(3) }])),
 ], functionValue([{ name: 'input', ...generatedRecordType(2) }], named('value'), generatedRecordType(2))));
+for (let index = 0; index < 48; ++index) {
+  const value = listValue(Array.from({ length: index % 5 }, () => tree(2)), !!(index % 2));
+  const contexts = [value, listValue([value, tree(1)]), { kind: 'Index', left: value, right: integer(0) },
+    { kind: 'Call', left: named('f'), arguments: [value, tree(1)] }, record([binding('items', value)]),
+    letIn([binding('items', value)], named('items'))];
+  rendered(`generated list context ${index}`, contexts[index % contexts.length]);
+}
+for (const [input, error, marker] of [
+  ['[', 'ExpectedExpression', ''], ['[1', 'ExpectedClose', ''], ['[1,', 'ExpectedExpression', ''],
+  ['[,]', 'ExpectedExpression', ','], ['[1,,2]', 'ExpectedExpression', ',2'],
+  ['[1 2]', 'ExpectedClose', '2'], ['[1;2]', 'ExpectedClose', ';'], ['[1}', 'ExpectedClose', '}'],
+  ['[1,2)', 'ExpectedClose', ')'], ['[1],', 'TrailingInput', ','], ['[1][]', 'ExpectedExpression', ']'],
+  ['[for]', 'ExpectedExpression', 'for'], ['[...x]', 'ExpectedExpression', '.'],
+  ['let x:[int]=[]; in x', 'ExpectedType', '['],
+]) {
+  const start = marker ? marker === ']' ? input.lastIndexOf(marker) : input.indexOf(marker) : input.length;
+  bad(input, error, start, marker === 'for' ? 3 : marker ? 1 : 0);
+}
 for (const [input, error, marker] of [
   ['', 'ExpectedExpression', ''], [')', 'ExpectedExpression', ')'], ['+', 'ExpectedExpression', ''],
   ['a b', 'TrailingInput', 'b'], ['a;', 'TrailingInput', ';'], ['a::', 'ExpectedName', ''],
@@ -581,6 +649,10 @@ for (const input of ['let x:{@}=0; in x', 'let x:{field:@;}=0; in x', 'let x:{fi
 }
 const badRecordTypeText = 'let saved="retained"; x:{field:int}=0; in x';
 bad(badRecordTypeText, 'ExpectedTypeSemicolon', badRecordTypeText.indexOf('}'), 1);
+for (const input of ['[@]', '[1,@]', '[1,]@']) bad(input, 'Lexical', input.indexOf('@'), 1, 'UnsupportedCharacter');
+const badListText = '["retained",["\\q"]]';
+bad(badListText, 'Lexical', badListText.indexOf('"\\q"'), 3, 'UnsupportedEscape');
+bad('["retained",[1;2]]', 'ExpectedClose', 14, 1);
 good('maximum parenthesis depth', '('.repeat(47) + '1' + ')'.repeat(47), node('Integer', 47, 1, { value: -1 }));
 bad('('.repeat(48) + '1' + ')'.repeat(48), 'TooDeep', 48);
 let deep = node('Bool', 47, 4, { value: 1 });
@@ -592,6 +664,14 @@ for (let index = 46; index >= 0; --index) nested = node('Call', index * 2 + 1, 1
   { left: node('Name', index * 2, 1), right: nested });
 good('maximum call depth', 'f('.repeat(47) + '1' + ')'.repeat(47), nested);
 bad('f('.repeat(48) + '1' + ')'.repeat(48), 'TooDeep', 96);
+let nestedList = node('Integer', 47, 1);
+for (let index = 46; index >= 0; --index) nestedList = node('List', index, 1, { left: nestedList });
+good('maximum list element depth', '['.repeat(47) + '0' + ']'.repeat(47), nestedList);
+bad('['.repeat(48) + '0' + ']'.repeat(48), 'TooDeep', 48);
+let emptyListDepth = node('List', 47, 1);
+for (let index = 46; index >= 0; --index) emptyListDepth = node('List', index, 1, { left: emptyListDepth });
+good('empty list fits at maximum expression depth', '['.repeat(48) + ']'.repeat(48), emptyListDepth);
+bad('['.repeat(49) + ']'.repeat(49), 'TooDeep', 48);
 let assignment = node('Name', 94, 1);
 for (let index = 46; index >= 0; --index) assignment = node('Assign', index * 2 + 1, 1,
   { op: 'Assign', left: node('Name', index * 2, 1), right: assignment });
@@ -730,6 +810,12 @@ for (let index = 0; index < 2046; ++index) {
 }
 good('maximum argument arena', `f(${Array(2046).fill('0').join(',')})`, manyArguments);
 bad(`f(${Array(2047).fill('0').join(',')})`, 'TooManyNodes', 1);
+for (const trailing of [false, true]) rendered(`full list element arena ${trailing}`, listValue(Array.from({ length: 2047 }, () => integer(0)), trailing));
+const listElementOverflow = '[' + Array(2048).fill('0').join(',') + ']';
+bad(listElementOverflow, 'TooManyNodes', 1 + 2047 * 2, 1);
+rendered('list element arena leaves no room for index', { kind: 'Index', left: listValue(Array.from({ length: 2046 }, () => integer(0))), right: integer(0) });
+const listIndexOverflow = fixtures.pop();
+bad(listIndexOverflow.input, 'TooManyNodes', listIndexOverflow.tree.start, 1);
 const fullLet = node('Let', 0, 3, { right: node('Integer', 4 + 1023 * 4 + 3, 1) });
 let lastBinding = null;
 for (let index = 0; index < 1023; ++index) {
@@ -945,6 +1031,10 @@ for (const [input, status, error] of [
   ['let x:{answer:int;}={answer=42;}; in x.answer', 0, ''],
   ['fn(x:{value:int;}):{value:int;}=>x', 0, ''],
   ['let x:{f:int}=0; in x', 65, "expression:1:13: error: expected ';' after type field\n"],
+  ['[]', 0, ''], ['[1,2,3,][0]', 0, ''],
+  ['let values=[1,if ready then 2 else 3,{answer=42;}]; in values[0]', 0, ''],
+  ['[1 2]', 65, 'expression:1:4: error: expected closing delimiter\n'],
+  ['[1,,]', 65, 'expression:1:4: error: expected expression\n'],
   ['fn(x:int):int=>x+1', 0, ''], ['(fn(x:int):int=>x)(42)', 0, ''],
   ['let add=fn(x:int,y:int):int=>x+y; in add(20,22)', 0, ''],
   ['fn', 65, "expression:1:3: error: expected '(' after 'fn'\n"],

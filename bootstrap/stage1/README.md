@@ -13,9 +13,9 @@ lexer over its own source is **not self-hosting**.
 
 The implementation sources and legacy examples below use **legacy bootstrap
 syntax**, the C-like grammar still compiled by Stage 0. Stage 1 input additionally
-accepts the provisional [let/in](#letin-expressions), [record](#record-expressions)
-and [conditional](#conditional-expressions) expressions, plus provisional typed
-[function expressions](#function-expressions), including nested
+accepts the provisional [let/in](#letin-expressions), [record](#record-expressions),
+[list](#list-expressions) and [conditional](#conditional-expressions) expressions,
+plus provisional typed [function expressions](#function-expressions), including nested
 [function](#function-types) and [record](#record-types) type annotations.
 The approved replacement is typed and Nix-inspired: declarative bindings,
 `let/in`, records and expression-oriented functions, with explicit modules.
@@ -59,6 +59,7 @@ printf '{ answer: int = 42; }.answer' | ./build/l run build/stage1-expression.lb
 printf 'if true then 42 else 0' | ./build/l run build/stage1-expression.lbc
 printf 'let inc: fn(int): int = fn(x: int): int => x+1; in inc(41)' | ./build/l run build/stage1-expression.lbc
 printf 'let value: { answer: int; } = { answer=42; }; in value.answer' | ./build/l run build/stage1-expression.lbc
+printf 'let values = [20, 22,]; in values[0] + values[1]' | ./build/l run build/stage1-expression.lbc
 printf '{ int sum=0; for(int i=0;i<3;i++) sum=sum+i; return sum; }' | ./build/l run build/stage1-statement.lbc
 printf 'module app.main; import std.io; import app.types::{Pair as P,};' | ./build/l run build/stage1-header.lbc
 ./build/l run build/stage1-function.lbc < examples/answer.l
@@ -182,8 +183,8 @@ format.
 ## Current expression parser contract
 
 `expressions.l` is another internal module, with no serialized AST format or new
-standard-library API. It supports provisional `let/in`, record, conditional and
-typed function expressions alongside existing expression syntax during migration:
+standard-library API. It supports provisional `let/in`, record, list, conditional
+and typed function expressions alongside existing expression syntax during migration:
 literals, qualified names, grouping, prefix `+`/`-`/`!`, all binary operators,
 right-associative assignment, calls, positional struct literals, field/index
 access, postfix updates and `int(...)`/`byte(...)` conversions. Calls reject a
@@ -208,8 +209,8 @@ Load bytes through the existing lexer API, then call `expressions::parse()`:
 Each `Node` contains an integer `kind` and `op` tag (from the module's `kind`/`op`
 namespaces), an associated token's start/length/line/column, `value`, `text_length`,
 and `left`/`right`/`next` links. Operator nodes refer to the operator token; calls,
-struct literals and indexes refer to their opening delimiter; fields refer to the
-field identifier. These spans are **not whole-expression spans**. Grouping is
+struct/list literals and indexes refer to their opening delimiter; fields refer
+to the field identifier. These spans are **not whole-expression spans**. Grouping is
 discarded, while unary minus is retained rather than evaluated or folded.
 
 - `Integer.value` retains the lexer's nonpositive decimal magnitude; `Bool.value`
@@ -217,8 +218,8 @@ discarded, while unary minus is retained rather than evaluated or folded.
 - Qualified names use a `right` chain of individual `Name` segments.
 - Calls/struct literals use `left` for the callee/type expression and `right` for
   the first argument. Argument roots use `next` to link siblings. Binding,
-  parameter, type-field and type-parameter lists below also use `next`. Index
-  nodes use `right` for the index expression.
+  list-element, parameter, type-field and type-parameter lists below also use
+  `next`. Index nodes use `right` for the index expression.
 - String bytes are copied before advancing the lexer. `text_byte(node, index)`
   returns a retained decoded byte, or -1 outside that text node. Rewinding or
   advancing the lexer does not replace those copies; parsing again does.
@@ -338,6 +339,46 @@ values around a literal. A record with 1023 integer fields, or 682
 primitive-annotated integer fields, uses 2047 nodes; one postfix field access fills
 the 2048-node arena. Malformed/exhausted records use the existing first-error and
 whole-parse rollback rules, including retained string storage.
+
+### List expressions
+
+This provisional form uses existing bracket/comma tokens, with no new keywords:
+
+```text
+list-expression := "[" (expression ("," expression)* ","?)? "]"
+```
+
+Empty lists and one trailing comma after a nonempty element sequence are accepted.
+Commas are required between elements; whitespace alone is not a separator.
+Elements are full expressions, including lets, records, functions, conditionals
+and nested lists. For example, `let values=[20,22,]; in values[0]+values[1]` is
+syntax-checked without constructing or reading an input list.
+
+`kind::List` (24) refers to its opening `[` token. Its `left` is the first element,
+or -1, and `right` is absent. Element roots use `next` to preserve source order;
+the list root's own `next` remains available for argument/outer-element siblings.
+The root uses `op::None` and zero value/text metadata. No element wrapper nodes
+are allocated. Each element retains its own children and copied string bytes.
+
+Postfix operations use the existing parser: `[1,2][0]` is an `Index` with the list
+as `left` and the index expression as `right`. Calls, fields and postfix updates
+are likewise recorded without checking semantic validity. A bare `[1,2];` is an
+expression statement; legacy declaration/array syntax is unchanged.
+
+Each list uses one arena node plus its elements, all in the shared 2048-node pool.
+Elements are iterated; nested elements share the 48-level syntax budget with
+expressions, annotations, statements and namespaces. Thus 2047 literal elements
+fill the arena; 47 nested nonempty lists around a literal fit the depth budget.
+An empty list needs no element parse, so 48 nested empty-list brackets fit too.
+Malformed lists and exhausted limits retain the first diagnostic and follow the
+same whole-parse rollback rules, including strings.
+
+No input list is allocated or evaluated, and indexing is never executed. Element
+types, homogeneity, bounds and index types are not checked. This adds no list type
+annotations, comprehensions, spread/range syntax, concatenation or legacy array
+initializers. The spelling is provisional, not Nix's whitespace-list grammar;
+the intended language stays statically typed and eager. Stage 0 and bytecode 1.9
+remain unchanged.
 
 ### Conditional expressions
 
@@ -842,6 +883,11 @@ composition with function types, independent field/parameter links, raw spans,
 duplicates, malformed fields and lexical failures. Exact shared-depth and
 field/type-node exhaustion cases run through expression, statement and file
 parsers, including rollback after earlier strings and later declarations.
+List models check empty/trailing-comma forms, full element precedence, mixed and
+nested values, independent element/argument links, copied strings, trivia and
+postfix indexing. Exact arena/depth boundaries include nested empty lists,
+index-node exhaustion, shared statement/namespace limits and rollback after
+strings or in later declarations. No input list or index is evaluated.
 Statement/file models check streaming handoff, shared depth and all-arena rollback
 when a binding fails after earlier declarations or retained strings.
 
