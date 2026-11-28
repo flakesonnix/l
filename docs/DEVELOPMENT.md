@@ -21,6 +21,8 @@ bindings, with optional annotations and no `in` body. They share the same syntax
 parsers and resource limits. Provisional `[pub] type Name = Type;` declarations
 record recursive targets at the same scopes; legacy `using`/declarations remain
 unchanged. The `type` keyword is reserved only in Stage 1 input.
+A narrow executable slice additionally compiles a single `pub let main =
+fn(): int => …;` to existing 1.9 bytecode for Stage 0's `check`/`inspect`/`run`.
 The commands below exercise the implemented grammar, not a complete replacement.
 
 ## Checkout and prerequisites
@@ -51,9 +53,9 @@ make
 ```
 
 `make test` already includes deterministic fuzz/model tests; `make fuzz` is useful
-when working on those tests alone. `make stage1` builds the five standalone stdin
-drivers; it is not a prerequisite for `make test`, whose Stage 1 suites compile
-their own fixtures. The workflow-concurrency test is separate from `make test`;
+when working on those tests alone. `make stage1` builds five standalone stdin
+syntax-check drivers and one narrow bytecode compiler driver; it is not a
+prerequisite for `make test`, whose Stage 1 suites compile their own fixtures. The workflow-concurrency test is separate from `make test`;
 CI and the Nix workflow check run it explicitly.
 
 `make sanitize` rebuilds the normal binary with sanitizer flags. Use `make clean`
@@ -168,6 +170,18 @@ Stage 0 `check`, it does not resolve imports, check types or require an entry po
 Its declaration subset excludes struct/enum definitions. See the
 [Stage 1 driver table](../bootstrap/stage1/README.md#build-and-run) for other input units.
 
+To compile and run the first executable new-syntax slice:
+
+```sh
+./build/l run build/stage1-compiler-driver.lbc < examples/new_syntax_answer.l > build/new-answer.lbc
+./build/l check build/new-answer.lbc
+./build/l run build/new-answer.lbc   # exit 42
+```
+
+The driver writes bytecode to stdout and diagnostics to stderr. It accepts a
+single zero-argument `int main` with arithmetic, lexical `let/in`, assignment,
+unary/binary operators and integer `if/then/else`; other forms are rejected.
+
 For binary-safe input/output through shared static storage:
 
 ```sh
@@ -198,6 +212,7 @@ bytes, including NUL and values above 127; they do not perform text conversion.
 | Stage 1 list type annotations | 1.9 unchanged | Recursive element type descriptors; shared limits, no type checking. |
 | Stage 1 module/namespace bindings | 1.9 unchanged | Provisional `[pub] let name [:type] = value;`; syntax only, no evaluation/storage. |
 | Stage 1 type declarations | 1.9 unchanged | Provisional `[pub] type Name = Type;`; recursive targets, no alias resolution. |
+| Stage 1 executable slice | 1.9 unchanged | One `int main` compiled to existing bytecode; arithmetic, lexical `let`, conditionals. |
 | Complete source-syntax replacement | 1.9 unchanged | Not implemented; Stage 0 still accepts only legacy syntax. |
 
 The loader accepts only the current exact version, including for programs that do

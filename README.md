@@ -32,6 +32,8 @@ provisional `let … in`, record, list, conditional and typed `fn(x: int): int =
 expression slices, including nested values, optional binding annotations and
 higher-order function types such as `fn(int): int`, record type annotations
 such as `{ answer: int; }` and list type annotations such as `[int]`.
+A narrow executable slice now compiles one `pub let main = fn(): int => …;`
+to existing 1.9 bytecode, so integer programs can actually run.
 Module/namespace files also accept provisional `[pub] let name: Type = value;`
 bindings, with optional annotations and no `in` body.
 Provisional `[pub] type Name = Type;` declarations accept the same recursive type
@@ -110,14 +112,19 @@ printf 'module app.main; pub using Count=int; namespace math{pub Count answer(){
 printf 'module app.data; pub const int answer=42; namespace buffers{static byte data[8];}' | ./build/l run build/stage1-function.lbc
 printf 'module app.main; pub let answer: int = 42; namespace math{pub let inc = fn(x: int): int => x+1;}' | ./build/l run build/stage1-function.lbc
 printf 'module app.data; pub type Item = { value: int; }; pub let items: [Item] = [{ value=42; }];' | ./build/l run build/stage1-function.lbc
+# Compile a new-syntax program to bytecode, then run it with the existing VM.
+./build/l run build/stage1-compiler-driver.lbc < examples/new_syntax_answer.l > build/new-answer.lbc
+./build/l run build/new-answer.lbc                        # Exit code 42
 node tests/stage1.mjs ./build/l
 node tests/stage1-expressions.mjs ./build/l
 node tests/stage1-statements.mjs ./build/l
 node tests/stage1-headers.mjs ./build/l
 node tests/stage1-functions.mjs ./build/l
+node tests/stage1-compiler.mjs ./build/l
 ```
 
-`make stage1` builds five stdin syntax-check drivers, not a Stage 1 compiler.
+`make stage1` builds five stdin syntax-check drivers plus one narrow bytecode
+compiler driver, not a complete Stage 1 compiler.
 Successful checks are silent and exit 0, even when the input's `main` would return
 another value. Choose a driver by its [accepted input unit](bootstrap/stage1/README.md#build-and-run);
 the header driver, for example, rejects a complete function file.

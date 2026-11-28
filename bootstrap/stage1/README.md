@@ -20,12 +20,15 @@ plus provisional typed [function expressions](#function-expressions), including 
 annotations.
 Module/namespace files also support provisional
 [file bindings](#provisional-file-bindings) and
-[type declarations](#provisional-type-declarations).
+[type declarations](#provisional-type-declarations). A narrow
+[executable slice](#executable-slice) compiles one `pub let main = fn(): int => …;`
+to existing 1.9 bytecode.
 The approved replacement is typed and Nix-inspired: declarative bindings,
 `let/in`, records and expression-oriented functions, with explicit modules.
 It is a breaking source migration, not a permanent dual grammar. The complete
 replacement grammar is not finalized or implemented; these expression and
-file-binding/type-declaration slices are syntax-checked so far.
+file-binding/type-declaration slices are syntax-checked, with the narrow executable
+slice below producing bytecode.
 `let`/`in`/`then`/`fn`/`type` are reserved in Stage 1 input, including in identifier
 positions; Stage 0 still accepts them as ordinary identifiers.
 
@@ -49,6 +52,7 @@ silent on success; none prints tokens or an AST.
 | `statement_main.l` | `stage1-statement.lbc` | Exactly one statement or block, including local declarations. |
 | `header_main.l` | `stage1-header.lbc` | A module declaration and imports only, without a body. |
 | `function_main.l` | `stage1-function.lbc` | A module/import header and supported declarations, including namespaces, aliases, globals and provisional `let`/`type` declarations; no struct/enum definitions. |
+| `compiler_main.l` | `stage1-compiler-driver.lbc` | One `pub let main = fn(): int => …;` file; writes 1.9 bytecode to stdout. |
 
 From the repository root:
 
@@ -71,11 +75,14 @@ printf 'module app.main; pub using Count=int; namespace math{pub Count answer(){
 printf 'module app.data; pub const int answer=42; namespace buffers{static byte data[8];}' | ./build/l run build/stage1-function.lbc
 printf 'module app.main; pub let answer: int = 42; namespace math{pub let inc = fn(x: int): int => x+1;}' | ./build/l run build/stage1-function.lbc
 printf 'module app.data; pub type Item = { value: int; }; pub let items: [Item] = [{ value=42; }];' | ./build/l run build/stage1-function.lbc
+./build/l run build/stage1-compiler-driver.lbc < examples/new_syntax_answer.l > build/new-answer.lbc
+./build/l run build/new-answer.lbc
 node tests/stage1.mjs ./build/l
 node tests/stage1-expressions.mjs ./build/l
 node tests/stage1-statements.mjs ./build/l
 node tests/stage1-headers.mjs ./build/l
 node tests/stage1-functions.mjs ./build/l
+node tests/stage1-compiler.mjs ./build/l
 ```
 
 Alternatively run the driver directly from source:
@@ -984,6 +991,48 @@ storage, not storage allocated for the parsed program.
 These ASTs remain provisional and are not serialized. Parsing the driver itself
 or an I/O/infinite-loop example only checks syntax; it is not self-hosting or input
 execution. Stage 0 still compiles and runs the parser implementation.
+
+## Executable slice
+
+`compiler.l` is the first Stage 1 module that emits code rather than only an
+in-memory AST. `compiler_main.l` reads one source file from stdin, compiles it
+through the existing file/expression parsers and writes a complete 1.9 bytecode
+program to stdout. Stage 0's `check`, `inspect` and `run` consume that output
+unchanged:
+
+```sh
+./build/l run build/stage1-compiler-driver.lbc < examples/new_syntax_answer.l > build/new-answer.lbc
+./build/l check build/new-answer.lbc
+./build/l run build/new-answer.lbc   # exit 42
+```
+
+The accepted program shape is exactly one module header followed by one
+`pub let main = fn(): int => expression;` file binding. The function has zero
+parameters and an `int` result. Supported expressions are integer/boolean
+literals, unqualified names bound by `let/in`, right-associative
+assignment, unary `+`/`-`/`!`, binary `+ - * / %`, comparisons and `==`/`!=`,
+and `if condition then int else int`. Optional `int`/`bool` binding annotations
+are checked; inference is used when absent. `let` bindings are sequential and
+lexically scoped, shadowing earlier names. Both conditional branches are
+compiled and merged through a temporary slot, so only `int` branches are
+accepted in this slice.
+
+Functions with parameters, calls, records, lists, strings, named/compound type
+annotations, imports, extra declarations and legacy function definitions are
+rejected with `unsupported form in the executable slice`. Unknown names and
+operand/annotation mismatches are rejected as `unknown binding` and
+`type mismatch`. Compilation diagnostics go to stderr with a `compiler:line:column:`
+prefix and exit 65; a successful compilation is silent except for bytecode on
+stdout.
+
+Arithmetic uses the existing checked opcodes, so overflow, division by zero and
+`INT32_MIN / -1` produce the documented VM traps. The emitted program has one
+function named `main`, no globals, strings, structs or enums, and one slot per
+nested `let`/conditional merge. It shares the established bytecode verifier and
+VM rather than adding an interpreter. This is still a deliberately narrow MVP,
+not the complete replacement compiler: it does not add name resolution beyond
+lexical bindings, functions/closures, I/O, modules, records, lists or new
+bytecode. The driver is itself compiled by Stage 0 and is not self-hosting.
 
 ## Limits and verification
 
