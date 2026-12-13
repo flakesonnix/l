@@ -49,7 +49,7 @@ void emit_function(int function) {
     compiler::Function info = compiler::function_at(function);
     write_int(info.name_length);
     for (int i = 0; i < info.name_length; i++) {
-        io::write_byte(byte(lexer::source_byte(info.name_start + i)));
+        io::write_byte(byte(compiler::function_name_byte(function, i)));
     }
     write_int(info.result);
     write_int(info.parameters);
@@ -68,7 +68,7 @@ void emit_function(int function) {
     }
 }
 
-void emit_bytecode(int entry) {
+pub void emit_bytecode(int entry) {
     io::write_byte(byte(76));
     io::write_byte(byte(66));
     io::write_byte(byte(67));
@@ -85,6 +85,16 @@ void emit_bytecode(int entry) {
     for (int function = 0; function < count; function++) emit_function(function);
 }
 
+pub void report_error(int line, int column, string message) {
+    io::write_error("compiler:");
+    write_number(line);
+    io::write_error(":");
+    write_number(column);
+    io::write_error(": error: ");
+    io::write_error(message);
+    io::write_error("\n");
+}
+
 int main() {
     lexer::reset();
     int value = io::read_byte();
@@ -97,13 +107,7 @@ int main() {
     }
     int entry = compiler::compile();
     if (entry == -1) {
-        io::write_error("compiler:");
-        write_number(compiler::error_line());
-        io::write_error(":");
-        write_number(compiler::error_column());
-        io::write_error(": error: ");
-        io::write_error(compiler::error_message(compiler::error()));
-        io::write_error("\n");
+        report_error(compiler::error_line(), compiler::error_column(), compiler::error_message(compiler::error()));
         return 65;
     }
     emit_bytecode(entry);

@@ -1,0 +1,201 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+
+const vm = resolve(process.argv[2]);
+const root = resolve(import.meta.dirname, '..');
+mkdirSync(resolve(root, 'build'), { recursive: true });
+const work = mkdtempSync(resolve(root, 'build/stage1-project.'));
+const bootstrap = resolve(root, 'bootstrap/stage1');
+const driver = resolve(work, 'driver.lbc');
+const adapter = resolve(bootstrap, 'compile_project.mjs');
+let commands = 0;
+let projects = 0;
+
+function run(bin, args, expected) {
+  const result = spawnSync(bin, args, { timeout: 30_000 });
+  assert.ifError(result.error);
+  assert.equal(result.status, expected, `${args.join(' ')}\n${result.stderr}`);
+  commands++;
+  return result;
+}
+
+run(vm, ['compile', resolve(bootstrap, 'project_main.l'), '--manifest', resolve(bootstrap, 'package.json'), '-o', driver], 0);
+
+const ownRoots = [{ package: 'app', prefix: 'app', path: 'src' }];
+function writeProject(tree, sources, roots, dependencies) {
+  mkdirSync(tree, { recursive: true });
+  const manifest = resolve(tree, 'package.json');
+  writeFileSync(manifest, JSON.stringify({ version: 1, package: 'app', module_roots: roots, dependencies }));
+  for (const root of roots) mkdirSync(resolve(tree, root.path), { recursive: true });
+  for (const [file, text] of Object.entries(sources)) {
+    const path = resolve(tree, file);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, `${text}\n`);
+  }
+  return manifest;
+}
+
+// Each pair uses independent syntax but the same declarations, graph and body
+// behavior. Stage 0 checks the legacy source and verifies the Stage 1 artifact.
+function pair(name, modules, { value = 42, error, reference = error, roots = ownRoots, dependencies = [] } = {}) {
+  projects++;
+  const modern = {};
+  const legacy = {};
+  for (const [path, [header, newBody, oldBody]] of Object.entries(modules)) {
+    modern[path] = `${header}\n${newBody}`;
+    legacy[path] = `${header}\n${oldBody}`;
+  }
+  const stage1Folder = resolve(work, name, 'stage1');
+  const stage0Folder = resolve(work, name, 'stage0');
+  const manifest = writeProject(stage1Folder, modern, roots, dependencies);
+  const legacyManifest = writeProject(stage0Folder, legacy, roots, dependencies);
+  const stage1 = run(process.execPath, [adapter, '--vm', vm, '--driver', driver, '--manifest', manifest, 'app.main'], error ? 65 : 0);
+  const stage0 = run(vm, ['run', resolve(stage0Folder, 'src/main.l'), '--manifest', legacyManifest], error ? 65 : value);
+  if (error) {
+    assert.equal(stage1.stdout.length, 0, name);
+    assert.equal(stage0.stdout.length, 0, name);
+    assert.match(stage1.stderr.toString(), error, name);
+    assert.match(stage0.stderr.toString(), reference, name);
+  } else {
+    assert.equal(stage1.stderr.length, 0, name);
+    assert.equal(stage0.stderr.length, 0, name);
+    assert.equal(stage1.stdout.subarray(0, 8).toString('hex'), '4c42430001000900', name);
+    const bytecode = resolve(stage1Folder, 'program.lbc');
+    writeFileSync(bytecode, stage1.stdout);
+    assert.equal(run(vm, ['check', bytecode], 0).stderr.length, 0, name);
+    const result = run(vm, ['run', bytecode], value);
+    assert.deepEqual(result.stdout, stage0.stdout, name);
+    assert.equal(result.stderr.length, 0, name);
+  }
+}
+
+const main = (imports, expr) => [`module app.main;\n${imports}`, `pub let main = fn(): int => ${expr};`, `int main(){return ${expr};}`];
+const math = ['module app.math;',
+  `pub let add = fn(x: int, y: int): int => sum(x, y);
+let sum = fn(x: int, y: int): int => x + y;
+pub let ready = fn(n: int): bool => n == 42;
+let hidden = fn(): int => 42;
+let main = fn(x: int): int => x;`,
+  `pub int add(int x,int y){return sum(x,y);}
+int sum(int x,int y){return x+y;}
+pub bool ready(int n){return n==42;}
+int hidden(){return 42;}
+int main(int x){return x;}`,
+];
+
+pair('qualified-and-forward', {
+  'src/main.l': main('import app /* trivia */ . math;', 'app :: math :: add(20, 22)'),
+  'src/math.l': math,
+});
+pair('aliased-and-typed', {
+  'src/main.l': ['module app.main;\nimport app.math as m;',
+    'pub let main = fn(): int => if m::ready(m::add(20, 22)) then 42 else 0;',
+    'int main(){if(m::ready(m::add(20,22))) return 42; return 0;}'],
+  'src/math.l': math,
+});
+pair('selective-with-rename', {
+  'src/main.l': main('import app.math::{add as sum,};', 'sum(20, 22)'),
+  'src/math.l': math,
+});
+pair('module-local-recursion', {
+  'src/main.l': main('import app.rec as r;', 'r::total(6) * 2'),
+  'src/rec.l': ['module app.rec;',
+    'pub let total = fn(n: int): int => if n == 0 then 0 else n + total(n - 1);',
+    'pub int total(int n){if(n==0)return 0;return n+total(n-1);}'],
+});
+
+const common = ['module app.common;', 'pub let value = fn(): int => 20;', 'pub int value(){return 20;}'];
+const left = ['module app.left; import app.common as c;',
+  'pub let result = fn(): int => c::value();', 'pub int result(){return c::value();}'];
+const right = ['module app.right; import app.common;',
+  'pub let result = fn(): int => app::common::value() + 2;', 'pub int result(){return app::common::value()+2;}'];
+for (const [name, imports] of [['diamond', 'import app.left as l; import app.right as r;'],
+  ['diamond-reordered', 'import app.right as r; import app.left as l;']]) {
+  pair(name, {
+    'src/main.l': main(imports, 'l::result() + r::result()'),
+    'src/left.l': left,
+    'src/right.l': right,
+    'src/common.l': common,
+  });
+}
+pair('transitive-not-visible', {
+  'src/main.l': main('import app.left;', 'app::common::value()'),
+  'src/left.l': left,
+  'src/common.l': common,
+}, { error: /unknown binding/, reference: /unknown qualified name/ });
+pair('qualified-only', {
+  'src/main.l': main('import app.math;', 'add(20, 22)'),
+  'src/math.l': math,
+}, { error: /unknown binding/, reference: /unknown function/ });
+pair('alias-hides-original-path', {
+  'src/main.l': main('import app.math as m;', 'app::math::add(20, 22)'),
+  'src/math.l': math,
+}, { error: /unknown binding/, reference: /unknown qualified name/ });
+pair('private-qualified', {
+  'src/main.l': main('import app.math as m;', 'm::hidden()'),
+  'src/math.l': math,
+}, { error: /inaccessible symbol.*private/ });
+pair('private-selective-even-unused', {
+  'src/main.l': main('import app.math::{hidden};', '42'),
+  'src/math.l': math,
+}, { error: /inaccessible symbol/, reference: /selective import requires pub/ });
+pair('wrong-arity', {
+  'src/main.l': main('import app.math as m;', 'm::add(42)'),
+  'src/math.l': math,
+}, { error: /wrong number of arguments/, reference: /no matching function overload/ });
+pair('wrong-argument-type', {
+  'src/main.l': main('import app.math as m;', 'm::add(true, 42)'),
+  'src/math.l': math,
+}, { error: /type mismatch/, reference: /no matching function overload/ });
+pair('alias-conflict', {
+  'src/main.l': main('import app.left as a; import app.right as a;', '42'),
+  'src/left.l': left,
+  'src/right.l': right,
+  'src/common.l': common,
+}, { error: /conflicting import binding/, reference: /conflicting module aliases/ });
+pair('unused-imported-body-checked', {
+  'src/main.l': main('import app.math;', '42'),
+  'src/math.l': ['module app.math;', 'let broken = fn(): int => true;', 'int broken(){return true;}'],
+}, { error: /math\.l:2:[0-9]+: error: type mismatch/, reference: /math\.l:2:[0-9]+: error:/ });
+
+pair('self-cycle', {
+  'src/main.l': main('import app.main;', '42'),
+}, { error: /module dependency cycle.*\n\s+app\.main -> app\.main/, reference: /module dependency cycle/i });
+pair('two-module-cycle', {
+  'src/main.l': main('import app.a;', 'app::a::value()'),
+  'src/a.l': ['module app.a; import app.main;',
+    'pub let value = fn(): int => app::main::main();', 'pub int value(){return app::main::main();}'],
+}, { error: /module dependency cycle.*\n\s+app\.main -> app\.a -> app\.main/, reference: /module dependency cycle/i });
+pair('long-cycle', {
+  'src/main.l': main('import app.a;', '42'),
+  'src/a.l': ['module app.a; import app.b;', '', ''],
+  'src/b.l': ['module app.b; import app.c;', '', ''],
+  'src/c.l': ['module app.c; import app.a;', '', ''],
+}, { error: /c\.l:1:[0-9]+: error: module dependency cycle\n\s+app\.a -> app\.b -> app\.c -> app\.a/, reference: /module dependency cycle/i });
+
+pair('missing-module', {
+  'src/main.l': main('import app.missing;', '42'),
+}, { error: /cannot resolve import/, reference: /not found|cannot resolve|cannot open/ });
+pair('wrong-declaration', {
+  'src/main.l': main('import app.math;', '42'),
+  'src/math.l': ['module app.other;', '', ''],
+}, { error: /math\.l:1:1: error: module declaration does not match/, reference: /does not match/ });
+const withDependency = [...ownRoots, { package: 'lib', prefix: 'lib', path: 'dep' }];
+const crossPackage = {
+  'src/main.l': main('import lib.math as math;', 'math::answer()'),
+  'dep/math.l': ['module lib.math;', 'pub let answer = fn(): int => 42;', 'pub int answer(){return 42;}'],
+};
+pair('registered-package', crossPackage, { roots: withDependency, dependencies: [{ from: 'app', to: 'lib' }] });
+pair('missing-package-edge', crossPackage, { roots: withDependency, error: /missing package dependency/ });
+pair('longest-root', crossPackage, {
+  roots: [...withDependency, { package: 'app', prefix: '', path: 'unused' }],
+  dependencies: [{ from: 'app', to: 'lib' }],
+});
+pair('ambiguous-root', crossPackage, {
+  roots: [...withDependency, { package: 'app', prefix: 'lib', path: 'other' }],
+  error: /ambiguous module resolution/,
+});
+
+console.log(`stage1 project: ${projects} projects compared against Stage 0, ${commands} commands passed`);

@@ -181,7 +181,9 @@ To compile and run the executable new-syntax slice:
 The driver writes bytecode to stdout and diagnostics to stderr. It accepts
 `pub let main = fn(): int => …;` and direct calls to same-file `int`/`bool`
 functions, including forward references and recursion. Bodies support
-arithmetic, lexical `let/in`, assignment and typed `if/then/else`.
+arithmetic, lexical `let/in`, assignment and typed `if/then/else`. For imports,
+use the [Stage 1 project driver](../bootstrap/stage1/README.md#compiling-multiple-modules)
+with an explicit package manifest and entry module name.
 
 For binary-safe input/output through shared static storage:
 

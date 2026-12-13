@@ -16,7 +16,7 @@ build/l: $(SOURCES) bootstrap/stage0/l.h
 	mkdir -p build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(SOURCES) $(LDFLAGS) -o $@
 
-stage1: build/stage1-lexer.lbc build/stage1-expression.lbc build/stage1-statement.lbc build/stage1-header.lbc build/stage1-function.lbc build/stage1-compiler.lbc build/stage1-compiler-driver.lbc
+stage1: build/stage1-lexer.lbc build/stage1-expression.lbc build/stage1-statement.lbc build/stage1-header.lbc build/stage1-function.lbc build/stage1-compiler.lbc build/stage1-compiler-driver.lbc build/stage1-project-driver.lbc
 
 build/stage1-lexer.lbc: build/l bootstrap/stage1/lexer.l bootstrap/stage1/main.l bootstrap/stage1/package.json stdlib/io.l
 	./build/l compile bootstrap/stage1/main.l --manifest bootstrap/stage1/package.json -o $@
@@ -35,13 +35,16 @@ build/stage1-function.lbc: build/l bootstrap/stage1/lexer.l bootstrap/stage1/exp
 
 STAGE1_COMPILER_SOURCES = bootstrap/stage1/compiler.l bootstrap/stage1/lexer.l bootstrap/stage1/expressions.l \
                           bootstrap/stage1/statements.l bootstrap/stage1/headers.l bootstrap/stage1/functions.l \
-                          bootstrap/stage1/package.json stdlib/io.l
+                          bootstrap/stage1/project.l bootstrap/stage1/package.json stdlib/io.l
 
 build/stage1-compiler.lbc: build/l $(STAGE1_COMPILER_SOURCES)
 	./build/l compile bootstrap/stage1/compiler.l --manifest bootstrap/stage1/package.json -o $@
 
 build/stage1-compiler-driver.lbc: build/l bootstrap/stage1/compiler_main.l $(STAGE1_COMPILER_SOURCES)
 	./build/l compile bootstrap/stage1/compiler_main.l --manifest bootstrap/stage1/package.json -o $@
+
+build/stage1-project-driver.lbc: build/l bootstrap/stage1/project_main.l bootstrap/stage1/compiler_main.l $(STAGE1_COMPILER_SOURCES)
+	./build/l compile bootstrap/stage1/project_main.l --manifest bootstrap/stage1/package.json -o $@
 
 test: build/l
 	sh tests/run.sh ./build/l
@@ -52,6 +55,7 @@ test: build/l
 	node tests/stage1-headers.mjs ./build/l
 	node tests/stage1-functions.mjs ./build/l
 	node tests/stage1-compiler.mjs ./build/l
+	node tests/stage1-project.mjs ./build/l
 	$(CC) $(CPPFLAGS) $(CFLAGS) -DL_NO_MAIN $(SOURCES) tests/frontend.c $(LDFLAGS) -o build/frontend-test
 	./build/frontend-test
 	$(CC) $(CPPFLAGS) $(CFLAGS) -DL_NO_MAIN $(SOURCES) tests/faults.c $(LDFLAGS) -Wl,--wrap=calloc,--wrap=fread,--wrap=ferror,--wrap=fclose,--wrap=stat -o build/faults-test
@@ -75,4 +79,4 @@ coverage:
 	CC='$(CC)' node tests/coverage.mjs
 
 clean:
-	rm -f build/l build/stage1-lexer.lbc build/stage1-expression.lbc build/stage1-statement.lbc build/stage1-header.lbc build/stage1-function.lbc build/stage1-compiler.lbc build/stage1-compiler-driver.lbc
+	rm -f build/l build/stage1-lexer.lbc build/stage1-expression.lbc build/stage1-statement.lbc build/stage1-header.lbc build/stage1-function.lbc build/stage1-compiler.lbc build/stage1-compiler-driver.lbc build/stage1-project-driver.lbc

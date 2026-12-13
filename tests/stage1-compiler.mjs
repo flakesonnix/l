@@ -12,7 +12,7 @@ writeFileSync(manifest, JSON.stringify({ version: 1, package: 'tests', module_ro
   { package: 'tests', prefix: 'tests', path: work },
   { package: 'l_compiler', prefix: 'l.compiler', path: resolve(root, 'bootstrap/stage1') },
   { package: 'stdlib', prefix: 'std', path: resolve(root, 'stdlib') },
-], dependencies: [{ from: 'tests', to: 'l_compiler' }, { from: 'tests', to: 'stdlib' }] }));
+], dependencies: [{ from: 'tests', to: 'l_compiler' }, { from: 'l_compiler', to: 'stdlib' }] }));
 
 let commands = 0;
 function command(status, args, options = {}) {

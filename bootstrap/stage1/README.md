@@ -23,7 +23,8 @@ Module/namespace files also support provisional
 [file bindings](#provisional-file-bindings) and
 [type declarations](#provisional-type-declarations). A narrow
 [executable slice](#executable-slice) compiles `pub let main = fn(): int => …;`
-and direct calls to file-level `int`/`bool` functions to existing 1.9 bytecode.
+and direct calls to local or imported `int`/`bool` functions to existing
+1.9 bytecode.
 The approved replacement is typed and Nix-inspired: declarative bindings,
 `let/in`, records and expression-oriented functions, with explicit modules.
 It is a breaking source migration, not a permanent dual grammar. The complete
@@ -54,6 +55,7 @@ silent on success; none prints tokens or an AST.
 | `header_main.l` | `stage1-header.lbc` | A module declaration and imports only, without a body. |
 | `function_main.l` | `stage1-function.lbc` | A module/import header and supported declarations, including namespaces, aliases, globals and provisional `let`/`type` declarations; no struct/enum definitions. |
 | `compiler_main.l` | `stage1-compiler-driver.lbc` | One module with `pub let main = fn(): int => …;` and optional helper functions; writes 1.9 bytecode to stdout. |
+| `compile_project.mjs` + `project_main.l` | `stage1-project-driver.lbc` | An entry module and reachable imports from an explicit package manifest; writes 1.9 bytecode to stdout. |
 
 From the repository root:
 
@@ -1023,9 +1025,9 @@ condition and branches of the same type; only the selected branch executes.
 Local `int`/`bool` annotations are optional. Local bindings are sequential and
 can shadow earlier names.
 
-Functions as values, closures, records, lists, strings, imports, namespaces,
-type aliases, non-function file bindings and legacy declarations are not
-supported. Compilation errors write a `compiler:line:column:` diagnostic
+Functions as values, closures, records, lists, strings, namespaces, type aliases,
+non-function file bindings and legacy declarations are not supported. The stdin
+driver also rejects imports. Compilation errors write a `compiler:line:column:` diagnostic
 to stderr, exit 65 and write no bytecode. Successful compilation writes only
 bytecode to stdout.
 
@@ -1035,6 +1037,38 @@ Arithmetic uses the existing checked opcodes, so overflow, division by zero and
 first slots of each function, followed by slots for locals and conditional
 merges. Output uses the established bytecode verifier and VM without format
 changes. The driver itself is still compiled by Stage 0, not self-hosted.
+
+### Compiling multiple modules
+
+```sh
+make stage1
+node bootstrap/stage1/compile_project.mjs --manifest examples/new_project/package.json app.main > build/new-project.lbc
+./build/l check build/new-project.lbc
+./build/l run build/new-project.lbc   # exit 42
+```
+
+The Node.js 22+ adapter maps dotted module names to files using explicit version-1
+manifest roots and direct package dependencies. It supplies immutable source
+snapshots to the L driver; it does not parse source or link function calls.
+Stage 1 validates headers, discovers reachable modules, rejects cycles with the
+cycle path, and compiles dependencies before their importers. Only the entry
+module supplies `pub let main = fn(): int => …;`.
+
+Use `import app.math;` with `app::math::sum(...)`, `import app.math as math;`
+with `math::sum(...)`, or `import app.math::{sum as total};` with `total(...)`.
+Only `pub` functions are accessible from another module. Transitive imports are
+loaded but are not visible unless imported directly. Functions can recurse
+within their own module; mutual recursion across modules would require a
+forbidden import cycle. Types, argument evaluation order and the 1.9 bytecode
+format are the same as for the stdin driver.
+
+The project driver bounds discovery to 256 reachable modules and 4096 import
+edges; the 65535-byte source limit and parser arenas apply per module. Functions
+and emitted code share the compiler's existing program arenas, and the VM's
+instruction budget still applies to compilation. Project diagnostics include
+the failing source filename and location. `tests/stage1-project.mjs` checks
+emitted bytecode and compares successful and failing projects against equivalent
+Stage 0 legacy source.
 
 ## Limits and verification
 
