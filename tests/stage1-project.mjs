@@ -743,4 +743,87 @@ const echoRun = run(vm, ['run', echoArtifact], 0, { input: echoInput });
 assert.deepEqual(echoRun.stdout, echoInput);
 assert.equal(echoRun.stderr.toString(), 'Hello from L\n');
 
+const points = ['module app.points;',
+  `pub type Point = { x: int; y: int; label: string; };
+pub let build = fn(x: int): Point => Point { label = "P"; y = 22; x = x; };
+pub let total = fn(p: Point): int => p.x + p.y;`,
+  `pub struct Point {int x;int y;string label;};
+pub Point build(int x){return Point{x,22,"P"};}
+pub int total(Point p){return p.x+p.y;}`,
+];
+const recordArtifact = pair('public-record-signatures', {
+  'src/points.l': points,
+  'src/main.l': [
+    'module app.main; import app.points as points;',
+    `let tune = fn(p: points::Point): points::Point =>
+    points::Point { label = p.label; x = p.x + 1; y = p.y; };
+pub let main = fn(): int =>
+    let p: points::Point = tune(points::build(19)); in
+    if p.label == "P" then points::total(p) else 0;`,
+    `points::Point tune(points::Point p){return points::Point{p.x+1,p.y,p.label};}
+int main(){points::Point p=tune(points::build(19));if(p.label=="P")return points::total(p);return 0;}`,
+  ],
+});
+assert.equal(recordArtifact.readUInt32LE(20), 1);
+assert.equal(recordArtifact.readUInt32LE(28), 1);
+pair('selective-renamed-record-type', {
+  'src/points.l': points,
+  'src/main.l': [
+    'module app.main; import app.points::{Point as Pair, total};',
+    'pub let main = fn(): int => total(Pair {label = ""; y = 22; x = 20;});',
+    'int main(){return total(Pair{20,22,""});}',
+  ],
+});
+pair('constructor-source-order', {
+  'src/main.l': [
+    'module app.main;',
+    `type Point = {x:int; y:int;};
+let identity = fn(x: int): int => x;
+pub let main = fn(): int => do {
+    var n = 0;
+    return let p = Point {y = identity(n = n + 2); x = identity(n = n + 1);}; in p.x * 10 + p.y + 10;
+};`,
+    `struct Point{int x;int y;};
+int identity(int x){return x;}
+int main(){int n=0;int y=identity(n=n+2);int x=identity(n=n+1);Point p=Point{x,y};return p.x*10+p.y+10;}`,
+  ],
+});
+pair('nominal-layout-not-structural', {
+  'src/main.l': [
+    'module app.main;',
+    `type A = {x:int;}; type B = {x:int;};
+let get = fn(a:A):int => a.x;
+pub let main = fn(): int => get(B {x=42;});`,
+    `struct A{int x;}; struct B{int x;};
+int get(A a){return a.x;} int main(){return get(B{42});}`,
+  ],
+}, { error: /type mismatch/, reference: /no matching function overload/ });
+pair('distinct-records-from-different-modules', {
+  'src/points.l': points,
+  'src/other.l': ['module app.other;', points[1], points[2]],
+  'src/main.l': main('import app.points as a; import app.other as b;', 'a::total(b::build(20))'),
+}, { error: /type mismatch/, reference: /no matching function overload/ });
+pair('private-record-selective-import', {
+  'src/main.l': main('import app.points::{Hidden};', '42'),
+  'src/points.l': ['module app.points;', 'type Hidden = {x:int;};', 'struct Hidden{int x;};'],
+}, { error: /inaccessible symbol/, reference: /selective import requires pub/ });
+pair('public-signature-cannot-expose-private-record', {
+  'src/main.l': main('import app.points;', '42'),
+  'src/points.l': [
+    'module app.points;',
+    'type Hidden = {x:int;}; pub let make = fn(): Hidden => Hidden {x=42;};',
+    'struct Hidden{int x;}; pub Hidden make(){return Hidden{42};}',
+  ],
+}, { error: /public signature exposes a private record type/, reference: /private|public/ });
+const fields = Array.from({ length: 64 }, (_, i) => `f${i}`);
+pair('maximum-scalar-record-fields', {
+  'src/main.l': [
+    'module app.main;',
+    `type Wide = {${fields.map(f => `${f}:int;`).join('')}};
+pub let main = fn(): int => Wide {${fields.map(f => `${f}=42;`).reverse().join('')}}.f63;`,
+    `struct Wide{${fields.map(f => `int ${f};`).join('')}};
+int main(){return Wide{${fields.map(() => '42').join(',')}}.f63;}`,
+  ],
+});
+
 console.log(`stage1 project: ${projects} projects compared against Stage 0, ${commands} commands passed`);

@@ -41,7 +41,7 @@ pub int conversion(int op, int operand) {
 }
 
 pub int binary(int op, int left, int right) {
-    if (left != right || left == Void) return Void;
+    if (left != right || (left != Int && left != Bool && left != Byte && left != String)) return Void;
     if (op == expressions::op::Equal || op == expressions::op::NotEqual) return Bool;
     if (op == expressions::op::And || op == expressions::op::Or) {
         if (left == Bool) return Bool;

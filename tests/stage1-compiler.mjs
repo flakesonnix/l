@@ -140,6 +140,12 @@ accepted.push(
     'let explicit = fn(): void => do {noop(); return;};',
     'pub let main = fn(): int => do {explicit(); return 42;};',
   ), 42],
+  ['nominal records before and after declarations', file(
+    'let total: fn(Point): int = fn(p: Point): int => p.x + p.y;',
+    main('let p: Point = if true then shift(Point { y = 22; x = 19; }) else Point { x = 0; y = 0; }; in total(p)'),
+    'type Point = { x: int; y: int; };',
+    'let shift = fn(p: Point): Point => Point { x = p.x + 1; y = p.y; };',
+  ), 42],
   ['function table full', file(...helpers.slice(0, 255), main('helper254()')), 42],
   ['wide signature', file(main('42'),
     `let wide = fn(${Array.from({ length: 1019 }, (_, i) => `a${i}: int`).join(',')}): int => a1018;`,
@@ -173,6 +179,20 @@ rejected.push(
   ['import', file('import lib.help;', main('42')), unsupported],
   ['namespace', file('namespace ns {let help = fn(): int => 42;}', main('42')), unsupported],
   ['type alias', file('type Count = int;', main('42')), unsupported],
+  ['empty record type', file('type Point = {};', main('42')), 'record type must declare at least one field'],
+  ['duplicate record fields', file('type P = {x:int; x:int;};', main('42')), 'duplicate binding'],
+  ['missing named field', file('type P = {x:int; y:int;};', main('P {x=42;}.x')), 'missing record field initializer'],
+  ['duplicate named field', file('type P = {x:int;};', main('P {x=42; x=0;}.x')), 'duplicate binding'],
+  ['unknown constructor field', file('type P = {x:int;};', main('P {z=42;}.x')), 'unknown record field'],
+  ['unknown field read', file('type P = {x:int;};', main('P {x=42;}.z')), 'unknown record field'],
+  ['incorrect field type', file('type P = {x:int;};', main('P {x=true;}.x')), 'type mismatch'],
+  ['positional constructors not executed', file('type P = {x:int;};', main('P {42}.x')), unsupported],
+  ['non-assignment in named constructor', file('type P = {x:int;};', main('P {42;}.x')), 'invalid source'],
+  ['nested record not supported', file('type P = {x:int;}; type Q = {p:P;};', main('42')), unsupported],
+  ['record field writes deferred', file('type P = {x:int;};', main('let p = P {x=0;}; in p.x=42')), unsupported],
+  ['record var bindings deferred', file('type P = {x:int;};', 'pub let main = fn(): int => do {var p = P {x=42;}; return p.x;};'), unsupported],
+  ['record equality is unavailable', file('type P = {x:int;};', main('if P {x=0;} == P {x=0;} then 42 else 0')), 'type mismatch'],
+  ['record module bindings deferred', file('type P = {x:int;}; let p = P {x=42;};', main('42')), 'unsupported form in a constant initializer'],
   ['unselected arm checked', file('let answer = if true then 42 else false;', main('42')), 'type mismatch'],
   ['constant inference cycle', file('let a = b;', 'let b = c;', 'let c = a;', main('42')), 'constant dependency cycle detected'],
   ['constant assignment', file('let answer = 42;', main('answer = 0')), 'cannot assign to a module value'],
@@ -287,6 +307,16 @@ assert.equal(stringOps.status, 0);
 assert.match(stringOps.stdout, /^f0 read -> string \(1 parameters,/m);
 assert.match(stringOps.stdout, /string\.length /);
 assert.match(stringOps.stdout, /string\.index /);
+++commands;
+
+const recordArtifact = emitted.get(0).get('nominal records before and after declarations');
+assert.equal(recordArtifact.readUInt32LE(20), 1);
+const recordIR = spawnSync(compiler, ['inspect', resolve(work, '0-nominal records before and after declarations.lbc')], { encoding: 'utf8' });
+assert.ifError(recordIR.error);
+assert.equal(recordIR.status, 0);
+assert.match(recordIR.stdout, /app::main::Point/);
+assert.match(recordIR.stdout, /struct\.make /);
+assert.match(recordIR.stdout, /field\.load /);
 ++commands;
 
 const replay = resolve(work, 'replay.l');

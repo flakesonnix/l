@@ -5,7 +5,8 @@ import l.compiler.expressions as expressions;
 
 pub enum Error { None, Source, Unsupported, Name, Type, Limit, Internal, Duplicate, Entry,
                  Arity, NotCallable, Private, Import, Immutable, Constant, Cycle, Overflow, Division, ByteRange,
-                 StringLimit, StringProperty, StringBounds, Intrinsic, VoidBinding, LoopControl, MissingReturn };
+                 StringLimit, StringProperty, StringBounds, Intrinsic, VoidBinding, LoopControl, MissingReturn,
+                 RecordType, RecordField, MissingField, EmptyRecord, ExposedType };
 pub struct Diagnostic { Error kind; int start; int length; int line; int column; };
 
 static Error failure = Error::None;
@@ -61,6 +62,11 @@ pub string message(Error error) {
         case Error::VoidBinding: return "void initializer requires an unannotated discard binding (let _)";
         case Error::LoopControl: return "break or continue outside a loop";
         case Error::MissingReturn: return "non-void body may fall through without returning";
+        case Error::RecordType: return "expected a nominal record type";
+        case Error::RecordField: return "unknown record field";
+        case Error::MissingField: return "missing record field initializer";
+        case Error::EmptyRecord: return "record type must declare at least one field";
+        case Error::ExposedType: return "public signature exposes a private record type";
         default: return "compiler error";
     }
 }

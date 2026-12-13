@@ -43,6 +43,7 @@ namespace kind {
     pub const int Continue = 32;
     pub const int Statement = 33;
     pub const int Guard = 34;
+    pub const int NamedRecord = 35;
 }
 
 namespace type_kind {
@@ -86,7 +87,7 @@ pub enum Error { None, Lexical, ExpectedExpression, ExpectedName, ExpectedOpen,
                  ExpectedClose, TrailingInput, TooDeep, TooManyNodes,
                  ExpectedAssign, ExpectedSemicolon, ExpectedIn, ExpectedType,
                  ExpectedThen, ExpectedElse, ExpectedParameters, ExpectedColon, ExpectedArrow,
-                 ExpectedTypeSemicolon, ExpectedBlock, ExpectedRange, ExpectedDo };
+                 ExpectedTypeSemicolon, ExpectedBlock, ExpectedRange, ExpectedDo, ExpectedFieldInitializer };
 pub struct Diagnostic {
     Error kind;
     lexer::Error lexical;
@@ -631,6 +632,41 @@ int primary() {
     return postfix(result);
 }
 
+int constructor(int receiver, lexer::Token at) {
+    if (take(lexer::Kind::RightBrace)) return make_node(kind::Struct, op::None, at, receiver, -1);
+    int first = expression(1);
+    if (failure != Error::None) return -1;
+    int last = first;
+    int tag = kind::Struct;
+    // A semicolon selects named fields. Commas still describe the legacy
+    // positional AST, including positional assignment expressions.
+    if (current_kind == lexer::Kind::Semicolon) {
+        tag = kind::NamedRecord;
+        while (failure == Error::None) {
+            int name = lefts[last];
+            if (kinds[last] != kind::Assign || name == -1 || kinds[name] != kind::Name || rights[name] != -1) {
+                reject(Error::ExpectedFieldInitializer, look());
+                break;
+            }
+            expect(lexer::Kind::Semicolon, Error::ExpectedSemicolon);
+            if (failure != Error::None || current_kind == lexer::Kind::RightBrace) break;
+            int item = expression(1);
+            if (failure != Error::None) break;
+            nexts[last] = item;
+            last = item;
+        }
+    } else {
+        while (take(lexer::Kind::Comma) && current_kind != lexer::Kind::RightBrace) {
+            int item = expression(1);
+            if (failure != Error::None) break;
+            nexts[last] = item;
+            last = item;
+        }
+    }
+    expect(lexer::Kind::RightBrace, Error::ExpectedClose);
+    return make_node(tag, op::None, at, receiver, first);
+}
+
 int postfix(int result) {
     while (failure == Error::None) {
         lexer::Token at = look();
@@ -638,8 +674,7 @@ int postfix(int result) {
             int first = arguments(lexer::Kind::RightParen, false);
             result = make_node(kind::Call, op::None, at, result, first);
         } else if (take(lexer::Kind::LeftBrace)) {
-            int first = arguments(lexer::Kind::RightBrace, true);
-            result = make_node(kind::Struct, op::None, at, result, first);
+            result = constructor(result, at);
         } else if (take(lexer::Kind::Dot)) {
             lexer::Token field = look();
             expect(lexer::Kind::Name, Error::ExpectedName);
@@ -765,6 +800,7 @@ pub string error_message(Error error) {
         case Error::ExpectedBlock: return "expected '{' after do";
         case Error::ExpectedRange: return "expected '..' between range bounds";
         case Error::ExpectedDo: return "expected do after loop header";
+        case Error::ExpectedFieldInitializer: return "expected a named field initializer";
         case Error::TooManyNodes: return "expression exceeds 2048 AST nodes";
         case Error::ExpectedAssign: return "expected '=' after binding";
         case Error::ExpectedSemicolon: return "expected ';' after binding";

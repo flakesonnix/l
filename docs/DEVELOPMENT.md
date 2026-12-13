@@ -191,6 +191,8 @@ For a Stage 1 project with stdin, stdout and stderr, see the
 [standard stream example](../bootstrap/stage1/README.md#standard-stream-io).
 The example uses a mutable `var` and a `while` loop to echo bytes until EOF;
 the same Stage 1 body syntax also supports half-open integer range loops.
+The [nominal records example](../bootstrap/stage1/README.md#nominal-records)
+uses named construction and field reads with the existing 1.9 struct table.
 
 For binary-safe input/output through shared static storage:
 

@@ -41,6 +41,8 @@ reuse the bytecode literal pool and support equality, byte length and indexing.
 Stage 1 projects can also explicitly import `std.io` for binary-safe stream I/O.
 Imperative `fn` bodies support local `var`, `while`, half-open integer ranges
 and scoped `break`/`continue`. Stage 0's source grammar is unchanged.
+Stage 1 also lowers nominal records with scalar fields to the existing struct
+table and supports named construction, field reads, and by-value calls.
 Module/namespace files also accept provisional `[pub] let name: Type = value;`
 bindings, with optional annotations and no `in` body.
 Provisional `[pub] type Name = Type;` declarations accept the same recursive type
@@ -127,6 +129,8 @@ node bootstrap/stage1/compile_project.mjs --manifest examples/new_project/packag
 ./build/l run build/new-project.lbc                       # Exit code 42
 node bootstrap/stage1/compile_project.mjs --manifest examples/new_project/package.json app.echo > build/new-echo.lbc
 printf 'abc\n' | ./build/l run build/new-echo.lbc          # Copies stdin to stdout; greeting on stderr
+node bootstrap/stage1/compile_project.mjs --manifest examples/new_project/package.json app.points_demo > build/new-points.lbc
+./build/l run build/new-points.lbc                        # Exit code 42
 node tests/stage1.mjs ./build/l
 node tests/stage1-expressions.mjs ./build/l
 node tests/stage1-statements.mjs ./build/l

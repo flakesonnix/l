@@ -4,6 +4,7 @@ module l.compiler.compiler_main;
 import l.compiler.lexer as lexer;
 import l.compiler.compiler as compiler;
 import l.compiler.strings as strings;
+import l.compiler.records as records;
 import std.io as io;
 
 void write_number(int value) {
@@ -69,6 +70,20 @@ void emit_function(int function) {
     }
 }
 
+void emit_record(int id) {
+    int length = records::name_length(id);
+    write_int(length);
+    for (int i = 0; i < length; i++) io::write_byte(byte(records::name_byte(id, i)));
+    int count = records::fields(id);
+    write_int(count);
+    for (int field = 0; field < count; field++) {
+        int size = records::field_length(id, field);
+        write_int(size);
+        for (int i = 0; i < size; i++) io::write_byte(byte(records::field_byte(id, field, i)));
+        write_int(records::field_type_at(id, field));
+    }
+}
+
 pub void emit_bytecode(int entry) {
     io::write_byte(byte(76));
     io::write_byte(byte(66));
@@ -80,10 +95,12 @@ pub void emit_bytecode(int entry) {
     write_int(count);
     write_int(entry);
     write_int(0); // Globals.
-    write_int(0); // Structs.
+    int records_count = records::length();
+    write_int(records_count);
     write_int(0); // Enums.
     int strings_count = strings::count();
     write_int(strings_count);
+    for (int id = 0; id < records_count; id++) emit_record(id);
     for (int id = 0; id < strings_count; id++) {
         int length = strings::length(id);
         write_int(length);

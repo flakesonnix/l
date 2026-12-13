@@ -1036,8 +1036,9 @@ that range traps using the existing `byte.checked` opcode. Same-type byte
 equality (`==`/`!=`) is supported; widen operands explicitly for arithmetic or
 ordering. The entry point still returns `int`.
 
-Functions as values, closures, records, lists, namespaces and type aliases
-are not supported. Legacy declarations are unsupported except the four
+Functions as values, closures, lists, namespaces and transparent type aliases
+are not supported. Record values are limited to the nominal forms below.
+Legacy declarations are unsupported except the four
 standard stream externs in `std.io`. The stdin driver rejects imports.
 Compilation errors write a `compiler:line:column:` diagnostic
 to stderr, exit 65 and write no bytecode. Successful compilation writes only
@@ -1045,7 +1046,7 @@ bytecode to stdout.
 
 Arithmetic uses the existing checked opcodes, so overflow, division by zero and
 `INT32_MIN / -1` produce the documented VM traps. The emitted program has at most
-256 functions and no globals, structs or enums. Parameters occupy the
+256 functions and no globals or enums. Parameters occupy the
 first slots of each function, followed by slots for locals and conditional
 merges. Output uses the established bytecode verifier and VM without format
 changes. The driver itself is still compiled by Stage 0, not self-hosted.
@@ -1129,6 +1130,34 @@ the receiver before the index, requires an `int` index and returns `byte`.
 Out-of-bounds indexing is an error in an evaluated constant initializer and
 a trap at runtime. String concatenation, ordering and dynamic allocation are
 not supported.
+
+### Nominal records
+
+```l
+pub type Point = { x: int; y: int; };
+pub let make = fn(x: int, y: int): Point => Point { y = y; x = x; };
+pub let sum = fn(p: Point): int => p.x + p.y;
+```
+
+Each `type Name = { ... };` declares a distinct identity, even when two
+layouts match. A record must declare 1–64 uniquely named fields of type
+`int`, `bool`, `byte` or `string`. All fields are readable. The compiler
+uses the existing 1.9 struct table (up to 256 record types); there is no
+new runtime representation.
+
+`Name { field = value; ... }` requires every field exactly once, with exact
+types. Initializers evaluate in written order; storage follows field declaration
+order. Record values can be held by local `let` bindings, read via `p.field`,
+passed as parameters and returned by value. `pub` record types can be imported
+by qualification or selective import. A public function cannot expose a
+private record type in its signature.
+
+Anonymous record types and legacy positional constructors remain syntax-only.
+Field writes, mutable record bindings, nested records, record equality, module
+record constants and transparent aliases are not part of this slice.
+
+The [points demo](../../examples/new_project/points_demo.l) imports a public
+record and uses it across function calls.
 
 ### Compiling multiple modules
 

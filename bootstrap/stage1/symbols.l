@@ -10,9 +10,11 @@ import l.compiler.diagnostics as diag;
 
 pub const int Function = 1;
 pub const int Value = 2;
+pub const int Record = 3;
+pub const int max_records = 256;
 pub const int max_values = 1024;
 pub const int buckets = 2053;
-const int max_symbols = 256 + max_values;
+const int max_symbols = 256 + max_values + max_records;
 
 static byte names[lexer::capacity];
 static int offsets[max_symbols];
