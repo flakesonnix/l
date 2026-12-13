@@ -170,7 +170,7 @@ Stage 0 `check`, it does not resolve imports, check types or require an entry po
 Its declaration subset excludes struct/enum definitions. See the
 [Stage 1 driver table](../bootstrap/stage1/README.md#build-and-run) for other input units.
 
-To compile and run the first executable new-syntax slice:
+To compile and run the executable new-syntax slice:
 
 ```sh
 ./build/l run build/stage1-compiler-driver.lbc < examples/new_syntax_answer.l > build/new-answer.lbc
@@ -178,9 +178,10 @@ To compile and run the first executable new-syntax slice:
 ./build/l run build/new-answer.lbc   # exit 42
 ```
 
-The driver writes bytecode to stdout and diagnostics to stderr. It accepts a
-single zero-argument `int main` with arithmetic, lexical `let/in`, assignment,
-unary/binary operators and integer `if/then/else`; other forms are rejected.
+The driver writes bytecode to stdout and diagnostics to stderr. It accepts
+`pub let main = fn(): int => …;` and direct calls to same-file `int`/`bool`
+functions, including forward references and recursion. Bodies support
+arithmetic, lexical `let/in`, assignment and typed `if/then/else`.
 
 For binary-safe input/output through shared static storage:
 

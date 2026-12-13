@@ -39,7 +39,12 @@ const variants = [
   ['run', driverOutput],
 ];
 
-const program = body => `module app.main;\npub let main = fn(): int => ${body};\n`;
+const file = (...declarations) => `module app.main;\n${declarations.join('\n')}\n`;
+const main = body => `pub let main = fn(): int => ${body};`;
+const program = body => file(main(body));
+const helpers = Array.from({ length: 256 }, (_, i) => `let helper${i} = fn(): int => 42;`);
+const entryError = 'expected pub let main with no parameters and int result';
+const unsupported = 'unsupported form in the executable slice';
 const accepted = [
   ['arithmetic', '6 * 7', 42],
   ['operators', '(40 + 2) * 1 - 0 / 1 + 0', 42],
@@ -56,48 +61,108 @@ const accepted = [
   ['let assignment', 'let x = 40; in x = 42', 42],
   ['let shadowing', 'let x = 1; in let x = 42; in x', 42],
   ['bool binding', 'if let flag = 6 < 7; in flag then 42 else 0', 42],
-];
+  ['bool conditional result', 'if (if true then true else false) then 42 else 0', 42],
+  ['int minimum', 'if -2147483648 < -2147483647 then 42 else 0', 42],
+].map(([name, body, result]) => [name, program(body), result]);
+accepted.push(
+  ['zero arguments', file('let answer = fn(): int => 42;', main('answer()')), 42],
+  ['typed nested calls', file(
+    'let select: fn(bool, int, int): int = fn(flag: bool, yes: int, no: int): int => if flag then yes else no;',
+    main('select(same(42, 42), add(40, add(1, 1)), 0)'),
+    'let same = fn(a: int, b: int): bool => a == b;',
+    'pub let add = fn(x: int, y: int): int => x + y;',
+  ), 42],
+  ['left to right arguments', file(
+    main('let n = 0; in combine(n = n + 4, n = n - 2)'),
+    'let combine = fn(a: int, b: int): int => 10 * a + b;',
+  ), 42],
+  ['local shadow then restore', file(
+    main('(let answer = 2; in answer) + answer()'),
+    'let answer = fn(): int => 40;',
+  ), 42],
+  ['parameter shadow and assignment', file(
+    main('adjust(20) + value()'),
+    'let adjust = fn(value: int): int => value = value + 2;',
+    'let value = fn(): int => 20;',
+  ), 42],
+  ['recursion', file(
+    main('sum(6) * 2'),
+    'let sum = fn(n: int): int => if n == 0 then 0 else n + sum(n - 1);',
+  ), 42],
+  ['mutual recursion', file(
+    'let even = fn(n: int): bool => if n == 0 then true else odd(n - 1);',
+    'let odd = fn(n: int): bool => if n == 0 then false else even(n - 1);',
+    main('if odd(3) then 42 else 0'),
+  ), 42],
+  ['conditional skips call', file(main('if true then 42 else trap()'), 'let trap = fn(): int => 1 / 0;'), 42],
+  ['function table full', file(...helpers.slice(0, 255), main('helper254()')), 42],
+  ['wide signature', file(main('42'),
+    `let wide = fn(${Array.from({ length: 1019 }, (_, i) => `a${i}: int`).join(',')}): int => a1018;`,
+  ), 42],
+);
 const rejected = [
-  ['parameter', 'fn(x: int): int => x', 'unsupported form'],
-  ['bool result', 'fn(): bool => true', 'unsupported form'],
-  ['record expression', 'fn(): int => {x=42;}.x', 'unsupported form'],
-  ['list expression', 'fn(): int => [42][0]', 'unsupported form'],
-  ['call', 'fn(): int => missing()', 'unsupported form'],
+  ['entry parameter', 'fn(x: int): int => x', entryError],
+  ['entry bool result', 'fn(): bool => true', entryError],
+  ['record expression', 'fn(): int => {x=42;}.x', unsupported],
+  ['list expression', 'fn(): int => [42][0]', unsupported],
+  ['unknown callee', 'fn(): int => missing()', 'unknown binding'],
   ['unknown name', 'fn(): int => missing', 'unknown binding'],
   ['type mismatch', 'fn(): int => true + 1', 'type mismatch'],
-  ['bool conditional result', 'fn(): int => if true then true else false', 'type mismatch'],
+  ['unary plus type', 'fn(): int => if +true then 42 else 0', 'type mismatch'],
+  ['ordering type', 'fn(): int => if false < true then 42 else 0', 'type mismatch'],
+  ['positive overflow', 'fn(): int => 2147483648', 'type mismatch'],
+  ['wrong return type', 'fn(): int => if true then true else false', 'type mismatch'],
   ['conditional type mismatch', 'fn(): int => if true then 42 else false', 'type mismatch'],
-  ['named annotation', 'fn(): int => let x: pkg::Item = 42; in x', 'unsupported form'],
-  ['list annotation', 'fn(): int => let x: [int] = [42]; in 42', 'unsupported form'],
-];
+  ['named annotation', 'fn(): int => let x: pkg::Item = 42; in x', unsupported],
+  ['list annotation', 'fn(): int => let x: [int] = [42]; in 42', unsupported],
+  ['qualified call', 'fn(): int => pkg::helper()', unsupported],
+  ['computed call', 'fn(): int => (fn(): int => 42)()', unsupported],
+].map(([name, value, error]) => [name, file(`pub let main = ${value};`), error]);
+rejected.push(
+  ['missing main', file('pub let other = fn(): int => 42;'), entryError],
+  ['private main', file('let main = fn(): int => 42;'), entryError],
+  ['legacy declaration', file('int main(){return 42;}'), unsupported],
+  ['import', file('import lib.help;', main('42')), unsupported],
+  ['namespace', file('namespace ns {let help = fn(): int => 42;}', main('42')), unsupported],
+  ['type alias', file('type Count = int;', main('42')), unsupported],
+  ['nonfunction file binding', file('let value = 42;', main('42')), unsupported],
+  ['type mismatch in unused function', file(main('42'), 'let helper = fn(): bool => 1;'), 'type mismatch'],
+  ['unsupported parameter type', file(main('42'), 'let helper = fn(x: [int]): int => 42;'), unsupported],
+  ['cross-function local name', file('let pad = fn(x: int): int => x;', main('x')), 'unknown binding'],
+  ['duplicate function', file(main('42'), 'let helper = fn(): int => 0;', 'let helper = fn(x: int): int => x;'), 'duplicate binding'],
+  ['duplicate parameter', file(main('42'), 'let helper = fn(x: int, x: bool): int => 0;'), 'duplicate binding'],
+  ['too few arguments', file(main('helper()'), 'let helper = fn(x: int): int => x;'), 'wrong number of arguments'],
+  ['too many arguments', file(main('helper(42)'), 'let helper = fn(): int => 42;'), 'wrong number of arguments'],
+  ['argument type', file('let helper = fn(x: int): int => x;', main('helper(true)')), 'type mismatch', '3:36'],
+  ['function as value', file(main('helper'), 'let helper = fn(): int => 42;'), unsupported],
+  ['shadowed callee', file(main('let helper = 42; in helper()'), 'let helper = fn(): int => 42;'), 'binding is not callable'],
+  ['function annotation type', file(main('42'), 'let helper: fn(int): bool = fn(x: bool): bool => x;'), 'type mismatch'],
+  ['function annotation arity', file(main('42'), 'let helper: fn(): int = fn(x: int): int => x;'), 'type mismatch'],
+  ['function annotation result', file(main('42'), 'let helper: fn(): bool = fn(): int => 42;'), 'type mismatch'],
+  ['too many functions', file(main('42'), ...helpers), 'compiler limit exceeded'],
+  ['invalid source', program(''), 'invalid source'],
+  ['no header', main('42'), 'invalid source'],
+);
 
 const emitted = new Map();
 for (const [variant, index] of variants.map((value, i) => [value, i])) {
   emitted.set(index, new Map());
-  for (const [name, body, result] of accepted) {
-    const output = emit(variant, program(body));
+  for (const [name, source, result] of accepted) {
+    const output = emit(variant, source);
     assert.equal(output.status, 0, `${variant.join(' ')} ${name}\n${output.stderr.toString()}`);
     assert.equal(output.stderr.toString(), '');
     emitted.get(index).set(name, output.stdout);
     const bytecode = resolve(work, `${index}-${name}.lbc`);
     writeFileSync(bytecode, output.stdout);
-    const check = spawnSync(compiler, ['check', bytecode], { encoding: 'utf8' });
-    assert.ifError(check.error);
-    assert.equal(check.status, 0, `${name}: ${check.stderr}`);
-    assert.equal(check.stdout, '');
-    ++commands;
-    const run = spawnSync(compiler, ['run', bytecode], { encoding: 'utf8' });
-    assert.ifError(run.error);
-    assert.equal(run.status, result & 255, `${name}: ${run.stderr}`);
-    assert.equal(run.stdout, '');
-    ++commands;
+    assert.equal(command(0, ['check', bytecode]).stderr, '');
+    assert.equal(command(result & 255, ['run', bytecode]).stderr, '');
   }
 }
 assert.deepEqual([...emitted.get(0).keys()], [...emitted.get(1).keys()]);
 for (const [name] of accepted) assert.deepEqual(emitted.get(0).get(name), emitted.get(1).get(name), `${name} bytecode differs`);
 
 for (const variant of variants) {
-  const trapSource = program('2147483647 + 1');
+  const trapSource = file(main('overflow(2147483647)'), 'let overflow = fn(x: int): int => x + 1;');
   const trapEmit = emit(variant, trapSource);
   assert.equal(trapEmit.status, 0, trapEmit.stderr.toString());
   const trapOutput = resolve(work, `${variants.indexOf(variant)}-trap.lbc`);
@@ -107,21 +172,11 @@ for (const variant of variants) {
   assert.match(trapRun.stderr, /integer overflow/);
   ++commands;
 
-  for (const [name, body] of rejected) {
-    const output = emit(variant, program(body));
-    assert.equal(output.status, 65, `${variant.join(' ')} ${name}: unexpected acceptance`);
-    assert.match(output.stderr.toString(), /^compiler:\d+:\d+: error: .+\n$/);
-  }
-  for (const [name, source, error] of [
-    ['wrong name', 'module app.main;\npub let other = fn(): int => 42;\n', 'unsupported form'],
-    ['legacy function', 'module app.main;\nint main(){return 42;}\n', 'unsupported form'],
-    ['extra declaration', 'module app.main;\npub let main = fn(): int => 42;\npub let extra = fn(): int => 0;\n', 'unsupported form'],
-    ['invalid source', 'module app.main;\npub let main = fn(): int => ;\n', ''],
-    ['no header', 'pub let main = fn(): int => 42;\n', ''],
-  ]) {
+  for (const [name, source, error, location] of rejected) {
     const output = emit(variant, source);
-    assert.equal(output.status, 65, `${variant.join(' ')} ${name}: unexpected acceptance`);
-    if (error) assert.match(output.stderr.toString(), new RegExp(error));
+    assert.equal(output.status, 65, `${variant.join(' ')} ${name}: ${output.stderr.toString()}`);
+    assert.equal(output.stdout.length, 0, name);
+    assert.match(output.stderr.toString(), new RegExp(`^compiler:${location ?? '[1-9]\\d*:[1-9]\\d*'}: error: ${error}\\n$`), name);
   }
 }
 
@@ -133,12 +188,47 @@ const exampleRun = spawnSync(compiler, ['run', exampleOutput], { encoding: 'utf8
 assert.equal(exampleRun.status, 42, exampleRun.stderr);
 ++commands;
 
-const inspected = spawnSync(compiler, ['inspect', resolve(work, '0-arithmetic.lbc')], { encoding: 'utf8' });
+const inspected = spawnSync(compiler, ['inspect', resolve(work, '0-typed nested calls.lbc')], { encoding: 'utf8' });
 assert.ifError(inspected.error);
 assert.equal(inspected.status, 0);
-assert.match(inspected.stdout, /^LIR 1\.9; bytecode 1\.9; entry f0\n/);
-assert.match(inspected.stdout, /^f0 main -> int \(0 parameters, 0 slots, 3 registers, 0 switch cases\)\n/m);
-assert.match(inspected.stdout, /mul\.checked/);
+assert.match(inspected.stdout, /^LIR 1\.9; bytecode 1\.9; entry f1\n/);
+assert.match(inspected.stdout, /^f0 select -> int \(3 parameters, 4 slots,/m);
+assert.match(inspected.stdout, /^f2 same -> bool \(2 parameters, 2 slots,/m);
+assert.match(inspected.stdout, /call +dst=\d+ a=0 b=0 c=3 /);
 ++commands;
 
-console.log(`stage1 compiler: ${accepted.length + rejected.length + 5} programs, ${variants.length} drivers, ${commands} commands passed`);
+const replay = resolve(work, 'replay.l');
+const replayOutput = resolve(work, 'replay.lbc');
+writeFileSync(replay, `
+module tests.replay;
+import l.compiler.lexer as lexer;
+import l.compiler.compiler as compiler;
+
+int compile(string source) {
+    lexer::reset();
+    for (int i = 0; i < source.length; i++) {
+        if (!lexer::append(source[i])) return -2;
+    }
+    return compiler::compile();
+}
+
+int main() {
+    if (compile(${JSON.stringify(file('let helper = fn(x: int): int => x;', main('helper(42)')))}) != 1) return 1;
+    if (compiler::function_length() != 2 || compiler::argument_at(1, 0) != 0) return 2;
+    compiler::Function caller = compiler::function_at(1);
+    if (caller.arguments != 1 || caller.parameters != 0) return 3;
+    if (compile(${JSON.stringify(program('let x = 1; y = missing; in x'))}) != -1) return 4;
+    if (compiler::error() != compiler::Error::Name || compiler::function_length() != 0) return 5;
+    if (compile(${JSON.stringify(program('42'))}) != 0 || compiler::function_length() != 1) return 6;
+    compiler::Function info = compiler::function_at(0);
+    if (info.slots != 0 || info.arguments != 0 || info.instructions != 2) return 7;
+    if (compiler::instruction_at(0, 0, 2) != 42) return 8;
+    if (compile(${JSON.stringify(program('x'))}) != -1 || compiler::error() != compiler::Error::Name) return 9;
+    return 0;
+}
+`);
+command(0, ['run', replay, '--manifest', manifest]);
+command(0, ['compile', replay, '--manifest', manifest, '-o', replayOutput]);
+command(0, ['run', replayOutput]);
+
+console.log(`stage1 compiler: ${accepted.length + rejected.length + 2} programs, ${variants.length} drivers, ${commands} commands passed`);

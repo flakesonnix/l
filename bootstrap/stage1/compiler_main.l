@@ -45,56 +45,44 @@ void write_short(int value) {
     write_low_byte(value / 256);
 }
 
-void emit_bytecode() {
+void emit_function(int function) {
+    compiler::Function info = compiler::function_at(function);
+    write_int(info.name_length);
+    for (int i = 0; i < info.name_length; i++) {
+        io::write_byte(byte(lexer::source_byte(info.name_start + i)));
+    }
+    write_int(info.result);
+    write_int(info.parameters);
+    write_int(info.slots);
+    write_int(info.registers);
+    write_int(info.instructions);
+    write_int(info.arguments);
+    write_int(0); // No switch table.
+    for (int i = 0; i < info.slots; i++) write_int(compiler::slot_type_at(function, i));
+    for (int i = 0; i < info.slots; i++) write_int(0); // Scalar slots.
+    for (int i = 0; i < info.registers; i++) write_int(compiler::register_type_at(function, i));
+    for (int i = 0; i < info.arguments; i++) write_int(compiler::argument_at(function, i));
+    for (int i = 0; i < info.instructions; i++) {
+        io::write_byte(byte(compiler::instruction_at(function, i, 0)));
+        for (int field = 1; field < 7; field++) write_int(compiler::instruction_at(function, i, field));
+    }
+}
+
+void emit_bytecode(int entry) {
     io::write_byte(byte(76));
     io::write_byte(byte(66));
     io::write_byte(byte(67));
     io::write_byte(byte(0));
     write_short(1);
     write_short(9);
-    write_int(1);
-    write_int(0);
-    write_int(0);
-    write_int(0);
-    write_int(0);
-    write_int(0);
-    write_int(4);
-    io::write_string("main");
-    write_int(1);
-    write_int(0);
-    write_int(compiler::slot_length());
-    write_int(compiler::register_length());
-    write_int(compiler::code_length());
-    write_int(0);
-    write_int(0);
-    int index = 0;
-    while (index < compiler::slot_length()) {
-        write_int(compiler::slot_type_at(index));
-        index = index + 1;
-    }
-    index = 0;
-    while (index < compiler::slot_length()) {
-        write_int(0);
-        index = index + 1;
-    }
-    index = 0;
-    while (index < compiler::register_length()) {
-        write_int(compiler::register_type_at(index));
-        index = index + 1;
-    }
-    index = 0;
-    while (index < compiler::code_length()) {
-        int op = compiler::instruction_at(index, 0);
-        if (op < 0) op = op + 256;
-        io::write_byte(byte(op));
-        write_int(compiler::instruction_at(index, 1));
-        write_int(compiler::instruction_at(index, 2));
-        write_int(compiler::instruction_at(index, 3));
-        write_int(compiler::instruction_at(index, 4));
-        write_int(compiler::instruction_at(index, 5));
-        write_int(compiler::instruction_at(index, 6));
-        index = index + 1;
-    }
+    int count = compiler::function_length();
+    write_int(count);
+    write_int(entry);
+    write_int(0); // Globals.
+    write_int(0); // Structs.
+    write_int(0); // Enums.
+    write_int(0); // Strings.
+    for (int function = 0; function < count; function++) emit_function(function);
 }
 
 int main() {
@@ -107,7 +95,8 @@ int main() {
         }
         value = io::read_byte();
     }
-    if (compiler::compile() == -1) {
+    int entry = compiler::compile();
+    if (entry == -1) {
         io::write_error("compiler:");
         write_number(compiler::error_line());
         io::write_error(":");
@@ -117,6 +106,6 @@ int main() {
         io::write_error("\n");
         return 65;
     }
-    emit_bytecode();
+    emit_bytecode(entry);
     return 0;
 }

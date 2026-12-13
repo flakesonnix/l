@@ -1,16 +1,20 @@
 // Narrow L-written compiler: provisional syntax to existing 1.9 bytecode.
-// Only one zero-argument int main is supported; unsupported forms are rejected.
+// Collect file-level signatures before lowering primitive function bodies.
 module l.compiler.compiler;
 
 import l.compiler.lexer as lexer;
 import l.compiler.expressions as expressions;
 import l.compiler.functions as functions;
+import l.compiler.headers as headers;
 
-pub const int max_instructions = 16384;
-pub const int max_slots = 1024;
-pub const int max_registers = 4096;
-pub const int max_arguments = 2048;
-pub const int no_register = -1;
+const int max_functions = functions::max_functions;
+const int max_instructions = 16384;
+const int max_frame_slots = 1024;
+const int max_slots = expressions::max_nodes;
+const int max_registers = 4096;
+const int max_arguments = 2048;
+const int no_register = -1;
+const int name_buckets = 2053;
 
 namespace opcode {
     pub const int Constant = 0;
@@ -39,16 +43,44 @@ namespace type_tag {
     pub const int Void = 0;
     pub const int Int = 1;
     pub const int Bool = 2;
-    pub const int Auto = 3;
 }
 
-pub enum Error { None, Source, Unsupported, Name, Type, Limit, Internal };
+pub enum Error { None, Source, Unsupported, Name, Type, Limit, Internal, Duplicate, Entry, Arity, NotCallable };
+pub struct Function {
+    int name_start;
+    int name_length;
+    int result;
+    int parameters;
+    int slots;
+    int registers;
+    int instructions;
+    int arguments;
+};
 
 static Error failure = Error::None;
 static int diagnostic_start = 0;
 static int diagnostic_length = 0;
 static int diagnostic_line = 1;
 static int diagnostic_column = 1;
+
+// Arena offsets are absolute here; operands written to bytecode are function-local
+// except for callee IDs. Each start table includes the final end offset.
+static int code_starts[max_functions + 1];
+static int slot_starts[max_functions + 1];
+static int register_starts[max_functions + 1];
+static int argument_starts[max_functions + 1];
+static int function_name_starts[max_functions];
+static int function_name_lengths[max_functions];
+static int function_heads[name_buckets];
+static int function_links[max_functions];
+static int function_bodies[max_functions];
+static int function_results[max_functions];
+static int parameter_heads[max_functions];
+static int parameter_starts[max_functions + 1];
+static int parameter_types[expressions::max_nodes];
+static int function_count = 0;
+static int entry = -1;
+static int current_function = 0;
 
 static int codes[max_instructions];
 static int destinations[max_instructions];
@@ -70,28 +102,38 @@ static int binding_starts[expressions::max_nodes];
 static int binding_lengths[expressions::max_nodes];
 static int binding_slots[expressions::max_nodes];
 static int binding_types[expressions::max_nodes];
+static int binding_heads[name_buckets];
+static int binding_buckets[expressions::max_nodes];
+static int binding_links[expressions::max_nodes];
 static int binding_count = 0;
 
-void reject(Error error, expressions::Node at) {
+void reject_at(Error error, int start, int length, int line, int column) {
     if (failure != Error::None) return;
     failure = error;
-    diagnostic_start = at.start;
-    diagnostic_length = at.length;
-    diagnostic_line = at.line;
-    diagnostic_column = at.column;
+    diagnostic_start = start;
+    diagnostic_length = length;
+    diagnostic_line = line;
+    diagnostic_column = column;
+}
+void reject(Error error, expressions::Node at) {
+    reject_at(error, at.start, at.length, at.line, at.column);
 }
 bool ok() { return failure == Error::None; }
 
-int register(int type) {
+int register(int type, expressions::Node at) {
     if (!ok()) return -1;
     if (register_count == max_registers) {
-        if (ok()) reject(Error::Limit, expressions::node(-1));
+        reject(Error::Limit, at);
         return -1;
     }
     int id = register_count;
     register_count = register_count + 1;
     register_types[id] = type;
-    return id;
+    return id - register_starts[current_function];
+}
+
+int value_type(int value) {
+    return register_types[register_starts[current_function] + value];
 }
 
 int instruction(int op, int destination, int a, int b, int c, expressions::Node at) {
@@ -109,38 +151,126 @@ int instruction(int op, int destination, int a, int b, int c, expressions::Node 
 }
 
 int constant(int value, int type, expressions::Node at) {
-    int id = register(type);
-    if (!ok()) return -1;
-    instruction(opcode::Constant, id, value, 0, 0, at);
+    int id = register(type, at);
+    if (instruction(opcode::Constant, id, value, 0, 0, at) == -1) return -1;
     return id;
 }
 
 int slot(int type, expressions::Node at) {
     if (!ok()) return -1;
-    if (slot_count == max_slots) { reject(Error::Limit, at); return -1; }
+    int local = slot_count - slot_starts[current_function];
+    if (slot_count == max_slots || local == max_frame_slots) { reject(Error::Limit, at); return -1; }
     int id = slot_count;
     slot_count = slot_count + 1;
     slot_types[id] = type;
-    return id;
+    return local;
 }
 
-int lookup(expressions::Node at) {
-    int index = binding_count - 1;
-    while (index >= 0) {
-        if (binding_lengths[index] == at.length) {
-            int same = 1;
-            int offset = 0;
-            while (offset < at.length) {
-                if (lexer::source_byte(binding_starts[index] + offset) !=
-                    lexer::source_byte(at.start + offset)) same = 0;
-                offset = offset + 1;
-            }
-            if (same == 1) return index;
-        }
-        index = index - 1;
+bool same_name(expressions::Node at, int start, int length) {
+    if (at.length != length) return false;
+    for (int offset = 0; offset < length; offset++) {
+        if (lexer::source_byte(start + offset) != lexer::source_byte(at.start + offset)) return false;
     }
-    reject(Error::Name, at);
+    return true;
+}
+
+int name_bucket(expressions::Node at) {
+    int hash = 0;
+    for (int offset = 0; offset < at.length; offset++) {
+        hash = (hash * 131 + lexer::source_byte(at.start + offset)) % name_buckets;
+    }
+    return hash;
+}
+
+// Bucket heads and links encode index + 1 so that empty buckets start at zero.
+int find_local(expressions::Node at) {
+    for (int index = binding_heads[name_bucket(at)] - 1; index >= 0; index = binding_links[index] - 1) {
+        if (same_name(at, binding_starts[index], binding_lengths[index])) return index;
+    }
     return -1;
+}
+
+int find_function_in(expressions::Node at, int bucket) {
+    for (int index = function_heads[bucket] - 1; index >= 0; index = function_links[index] - 1) {
+        if (same_name(at, function_name_starts[index], function_name_lengths[index])) return index;
+    }
+    return -1;
+}
+int find_function(expressions::Node at) { return find_function_in(at, name_bucket(at)); }
+
+int lookup(expressions::Node at) {
+    if (at.right != -1) { reject(Error::Unsupported, at); return -1; }
+    int index = find_local(at);
+    if (index != -1) return index;
+    if (find_function(at) != -1) reject(Error::Unsupported, at);
+    else reject(Error::Name, at);
+    return -1;
+}
+
+void bind_local(expressions::Node at, int variable, int type) {
+    if (binding_count == expressions::max_nodes) { reject(Error::Limit, at); return; }
+    int bucket = name_bucket(at);
+    binding_buckets[binding_count] = bucket;
+    binding_links[binding_count] = binding_heads[bucket];
+    binding_heads[bucket] = binding_count + 1;
+    binding_starts[binding_count] = at.start;
+    binding_lengths[binding_count] = at.length;
+    binding_slots[binding_count] = variable;
+    binding_types[binding_count] = type;
+    binding_count++;
+}
+
+void restore_bindings(int count) {
+    while (binding_count > count) {
+        binding_count--;
+        binding_heads[binding_buckets[binding_count]] = binding_links[binding_count];
+    }
+}
+
+int primitive_type(int id) {
+    expressions::Node node = expressions::node(id);
+    if (node.kind == expressions::kind::Type) {
+        if (node.value == expressions::type_kind::Int) return type_tag::Int;
+        if (node.value == expressions::type_kind::Bool) return type_tag::Bool;
+    }
+    reject(Error::Unsupported, node);
+    return type_tag::Void;
+}
+
+int compile_call(expressions::Node call, int depth) {
+    expressions::Node name = expressions::node(call.left);
+    if (name.kind != expressions::kind::Name || name.right != -1) {
+        reject(Error::Unsupported, name);
+        return -1;
+    }
+    if (find_local(name) != -1) { reject(Error::NotCallable, name); return -1; }
+    int callee = find_function(name);
+    if (callee == -1) { reject(Error::Name, name); return -1; }
+    int first_parameter = parameter_starts[callee];
+    int arity = parameter_starts[callee + 1] - first_parameter;
+    int count = 0;
+    for (int id = call.right; id != -1; id = expressions::node(id).next) count++;
+    if (count != arity) { reject(Error::Arity, call); return -1; }
+    if (count > max_arguments - argument_count) { reject(Error::Limit, call); return -1; }
+
+    // Reserve a contiguous vector before nested calls append their own arguments.
+    int start = argument_count;
+    argument_count = argument_count + count;
+    int id = call.right;
+    for (int index = 0; index < count; index++) {
+        int value = compile_expression(id, depth + 1);
+        if (!ok()) return -1;
+        expressions::Node argument = expressions::node(id);
+        if (value_type(value) != parameter_types[first_parameter + index]) {
+            reject(Error::Type, argument);
+            return -1;
+        }
+        argument_registers[start + index] = value;
+        id = argument.next;
+    }
+    int result = register(function_results[callee], call);
+    if (instruction(opcode::Call, result, callee, start - argument_starts[current_function], count, call) == -1) return -1;
+    return result;
 }
 
 int compile_expression(int id, int depth) {
@@ -149,30 +279,36 @@ int compile_expression(int id, int depth) {
     if (node.kind == expressions::kind::Invalid) { reject(Error::Internal, node); return -1; }
     if (depth == expressions::max_depth) { reject(Error::Limit, node); return -1; }
     if (node.kind == expressions::kind::Integer) {
-        if (node.value > 2147483647 || node.value < -2147483648) { reject(Error::Type, node); return -1; }
-        int literal = node.value;
-        if (literal != -2147483648) literal = 0 - literal;
-        return constant(literal, type_tag::Int, node);
+        // The lexer stores decimal magnitudes as negative ints.
+        if (node.value == -2147483648) { reject(Error::Type, node); return -1; }
+        return constant(0 - node.value, type_tag::Int, node);
     }
     if (node.kind == expressions::kind::Bool) return constant(node.value, type_tag::Bool, node);
     if (node.kind == expressions::kind::Name) {
         int index = lookup(node);
         if (!ok()) return -1;
-        int result = register(binding_types[index]);
+        int result = register(binding_types[index], node);
         if (!ok()) return -1;
         instruction(opcode::Load, result, binding_slots[index], 0, 0, node);
         return result;
     }
+    if (node.kind == expressions::kind::Call) return compile_call(node, depth);
     if (node.kind == expressions::kind::Unary) {
-        int value = compile_expression(node.left, depth + 1);
-        if (!ok()) return -1;
-        if (node.op == expressions::op::Plus) return value;
-        if (node.op != expressions::op::Bang && node.op != expressions::op::Minus) { reject(Error::Unsupported, node); return -1; }
         int type = type_tag::Int;
         int code = opcode::Neg;
         if (node.op == expressions::op::Bang) { type = type_tag::Bool; code = opcode::Not; }
-        if (register_types[value] != type) { reject(Error::Type, node); return -1; }
-        int result = register(type);
+        else if (node.op != expressions::op::Minus && node.op != expressions::op::Plus) {
+            reject(Error::Unsupported, node);
+            return -1;
+        }
+        expressions::Node operand = expressions::node(node.left);
+        if (node.op == expressions::op::Minus && operand.kind == expressions::kind::Integer &&
+            operand.value == -2147483648) return constant(-2147483648, type_tag::Int, node);
+        int value = compile_expression(node.left, depth + 1);
+        if (!ok()) return -1;
+        if (value_type(value) != type) { reject(Error::Type, node); return -1; }
+        if (node.op == expressions::op::Plus) return value;
+        int result = register(type, node);
         if (!ok()) return -1;
         instruction(code, result, value, 0, 0, node);
         return result;
@@ -187,7 +323,6 @@ int compile_expression(int id, int depth) {
         if (op == expressions::op::Equal || op == expressions::op::NotEqual ||
             op == expressions::op::Less || op == expressions::op::LessEqual ||
             op == expressions::op::Greater || op == expressions::op::GreaterEqual) type = type_tag::Bool;
-        if (register_types[left] != register_types[right]) { reject(Error::Type, node); return -1; }
         int code = opcode::Add;
         if (op == expressions::op::Plus) code = opcode::Add;
         else if (op == expressions::op::Minus) code = opcode::Sub;
@@ -201,8 +336,13 @@ int compile_expression(int id, int depth) {
         else if (op == expressions::op::Greater) code = opcode::Greater;
         else if (op == expressions::op::GreaterEqual) code = opcode::GreaterEqual;
         else { reject(Error::Unsupported, node); return -1; }
-        if (type == type_tag::Int && register_types[left] != type_tag::Int) { reject(Error::Type, node); return -1; }
-        int result = register(type);
+        int operand_type = value_type(left);
+        if (operand_type != value_type(right) ||
+            (code != opcode::Equal && code != opcode::NotEqual && operand_type != type_tag::Int)) {
+            reject(Error::Type, node);
+            return -1;
+        }
+        int result = register(type, node);
         if (!ok()) return -1;
         instruction(code, result, left, right, 0, node);
         return result;
@@ -214,7 +354,7 @@ int compile_expression(int id, int depth) {
         if (!ok()) return -1;
         int value = compile_expression(node.right, depth + 1);
         if (!ok()) return -1;
-        if (register_types[value] != binding_types[index]) { reject(Error::Type, node); return -1; }
+        if (value_type(value) != binding_types[index]) { reject(Error::Type, node); return -1; }
         instruction(opcode::Store, binding_slots[index], value, 0, 0, node);
         return value;
     }
@@ -226,55 +366,46 @@ int compile_expression(int id, int depth) {
             if (binding.kind != expressions::kind::Binding) { reject(Error::Internal, binding); return -1; }
             int value = compile_expression(binding.left, depth + 1);
             if (!ok()) return -1;
-            int declared = type_tag::Auto;
-            if (binding.right != -1) {
-                expressions::Node annotation = expressions::node(binding.right);
-                if (annotation.value == expressions::type_kind::Int) declared = type_tag::Int;
-                else if (annotation.value == expressions::type_kind::Bool) declared = type_tag::Bool;
-                else { reject(Error::Unsupported, annotation); return -1; }
-            }
-            if (declared == type_tag::Auto) declared = register_types[value];
-            if (declared != register_types[value]) { reject(Error::Type, binding); return -1; }
+            int declared = value_type(value);
+            if (binding.right != -1) declared = primitive_type(binding.right);
+            if (!ok()) return -1;
+            if (declared != value_type(value)) { reject(Error::Type, binding); return -1; }
             int variable = slot(declared, binding);
             if (!ok()) return -1;
             instruction(opcode::Store, variable, value, 0, 0, binding);
-            if (binding_count == expressions::max_nodes) { reject(Error::Limit, binding); return -1; }
-            binding_starts[binding_count] = binding.start;
-            binding_lengths[binding_count] = binding.length;
-            binding_slots[binding_count] = variable;
-            binding_types[binding_count] = declared;
-            binding_count = binding_count + 1;
+            bind_local(binding, variable, declared);
+            if (!ok()) return -1;
             initial = binding.next;
         }
         int result = compile_expression(node.right, depth + 1);
-        binding_count = saved;
+        restore_bindings(saved);
         return result;
     }
     if (node.kind == expressions::kind::If) {
         int condition = compile_expression(node.left, depth + 1);
         if (!ok()) return -1;
-        if (register_types[condition] != type_tag::Bool) { reject(Error::Type, node); return -1; }
+        if (value_type(condition) != type_tag::Bool) { reject(Error::Type, node); return -1; }
         expressions::Node branches = expressions::node(node.right);
+        int base = code_starts[current_function];
         int branch = instruction(opcode::Branch, no_register, condition, 0, 0, node);
         if (!ok()) return -1;
-        operands_b[branch] = branch + 1;
-        int temporary = slot(type_tag::Int, node);
-        if (!ok()) return -1;
+        operands_b[branch] = code_count - base;
         int yes = compile_expression(branches.left, depth + 1);
         if (!ok()) return -1;
-        if (register_types[yes] != type_tag::Int) { reject(Error::Type, node); return -1; }
+        int type = value_type(yes);
+        int temporary = slot(type, node);
         instruction(opcode::Store, temporary, yes, 0, 0, node);
         if (!ok()) return -1;
         int jump = instruction(opcode::Jump, no_register, 0, 0, 0, node);
         if (!ok()) return -1;
-        operands_c[branch] = code_count;
+        operands_c[branch] = code_count - base;
         int no = compile_expression(branches.right, depth + 1);
         if (!ok()) return -1;
-        if (register_types[no] != type_tag::Int) { reject(Error::Type, node); return -1; }
+        if (value_type(no) != type) { reject(Error::Type, node); return -1; }
         instruction(opcode::Store, temporary, no, 0, 0, node);
         if (!ok()) return -1;
-        operands_a[jump] = code_count;
-        int result = register(type_tag::Int);
+        operands_a[jump] = code_count - base;
+        int result = register(type, node);
         if (!ok()) return -1;
         instruction(opcode::Load, result, temporary, 0, 0, node);
         return result;
@@ -283,62 +414,172 @@ int compile_expression(int id, int depth) {
     return -1;
 }
 
-int compile_main(int expression_binding) {
-    expressions::Node binding = expressions::node(expression_binding);
-    if (binding.kind != expressions::kind::Binding) { reject(Error::Internal, binding); return -1; }
-    expressions::Node node = expressions::node(binding.left);
-    if (node.kind != expressions::kind::Function) { reject(Error::Unsupported, node); return -1; }
-    if (node.left != -1) { reject(Error::Unsupported, expressions::node(node.left)); return -1; }
-    expressions::Node signature = expressions::node(node.right);
-    if (signature.kind != expressions::kind::Signature) { reject(Error::Internal, signature); return -1; }
-    expressions::Node result = expressions::node(signature.left);
-    if (result.kind != expressions::kind::Type || result.value != expressions::type_kind::Int) {
-        reject(Error::Unsupported, result);
-        return -1;
+bool is_main(expressions::Node name) {
+    return name.length == 4 &&
+        lexer::source_byte(name.start) == 109 &&
+        lexer::source_byte(name.start + 1) == 97 &&
+        lexer::source_byte(name.start + 2) == 105 &&
+        lexer::source_byte(name.start + 3) == 110;
+}
+
+void check_annotation(int id, int result, int start, int end) {
+    expressions::Node annotation = expressions::node(id);
+    if (annotation.kind != expressions::kind::Type || annotation.value != expressions::type_kind::Function) {
+        reject(Error::Unsupported, annotation);
+        return;
     }
-    int value = compile_expression(signature.right, 0);
-    if (!ok()) return -1;
-    if (register_types[value] != type_tag::Int) { reject(Error::Type, expressions::node(signature.right)); return -1; }
-    instruction(opcode::Return, no_register, value, 0, 0, expressions::node(signature.right));
-    return value;
+    int item = annotation.left;
+    for (int index = start; index < end; index++) {
+        if (item == -1) { reject(Error::Type, annotation); return; }
+        if (primitive_type(item) != parameter_types[index]) { reject(Error::Type, expressions::node(item)); return; }
+        item = expressions::node(item).next;
+    }
+    if (item != -1) { reject(Error::Type, annotation); return; }
+    if (primitive_type(annotation.right) != result) reject(Error::Type, expressions::node(annotation.right));
+}
+
+void collect_signature(functions::Node declaration) {
+    if (declaration.kind != functions::kind::Binding) {
+        reject_at(Error::Unsupported, declaration.start, declaration.length, declaration.line, declaration.column);
+        return;
+    }
+    expressions::Node binding = expressions::node(declaration.expression);
+    expressions::Node function = expressions::node(binding.left);
+    if (function.kind != expressions::kind::Function) { reject(Error::Unsupported, function); return; }
+    if (function_count == max_functions) { reject(Error::Limit, binding); return; }
+    int bucket = name_bucket(binding);
+    if (find_function_in(binding, bucket) != -1) { reject(Error::Duplicate, binding); return; }
+    expressions::Node signature = expressions::node(function.right);
+    int result = primitive_type(signature.left);
+    if (!ok()) return;
+
+    int start = parameter_starts[function_count];
+    int end = start;
+    int id = function.left;
+    while (id != -1) {
+        expressions::Node parameter = expressions::node(id);
+        if (end - start == max_frame_slots) { reject(Error::Limit, parameter); return; }
+        int type = primitive_type(parameter.left);
+        if (!ok()) return;
+        // Every stored type has a distinct parameter node in the expression arena.
+        parameter_types[end++] = type;
+        id = parameter.next;
+    }
+    if (binding.right != -1) {
+        check_annotation(binding.right, result, start, end);
+        if (!ok()) return;
+    }
+    if (is_main(binding)) {
+        if (!declaration.exported || end != start || result != type_tag::Int) {
+            reject(Error::Entry, binding);
+            return;
+        }
+        entry = function_count;
+    }
+    function_name_starts[function_count] = binding.start;
+    function_name_lengths[function_count] = binding.length;
+    function_links[function_count] = function_heads[bucket];
+    function_heads[bucket] = function_count + 1;
+    function_results[function_count] = result;
+    function_bodies[function_count] = signature.right;
+    parameter_heads[function_count] = function.left;
+    parameter_starts[function_count + 1] = end;
+    function_count++;
+}
+
+void compile_body(int function) {
+    current_function = function;
+    restore_bindings(0);
+    code_starts[function] = code_count;
+    slot_starts[function] = slot_count;
+    register_starts[function] = register_count;
+    argument_starts[function] = argument_count;
+
+    int parameter = parameter_heads[function];
+    int first = parameter_starts[function];
+    for (int index = first; index < parameter_starts[function + 1]; index++) {
+        expressions::Node name = expressions::node(parameter);
+        if (find_local(name) != -1) { reject(Error::Duplicate, name); return; }
+        int type = parameter_types[index];
+        int variable = slot(type, name);
+        if (!ok()) return;
+        bind_local(name, variable, type);
+        if (!ok()) return;
+        parameter = name.next;
+    }
+    int body = function_bodies[function];
+    int value = compile_expression(body, 0);
+    if (!ok()) return;
+    expressions::Node at = expressions::node(body);
+    if (value_type(value) != function_results[function]) { reject(Error::Type, at); return; }
+    instruction(opcode::Return, no_register, value, 0, 0, at);
 }
 
 void reset() {
     failure = Error::None;
     diagnostic_start = 0; diagnostic_length = 0; diagnostic_line = 1; diagnostic_column = 1;
     code_count = 0; register_count = 0; slot_count = 0; argument_count = 0;
-    binding_count = 0;
+    for (int bucket = 0; bucket < name_buckets; bucket++) function_heads[bucket] = 0;
+    function_count = 0; parameter_starts[0] = 0; entry = -1;
+    restore_bindings(0);
 }
 
+// Returns the entry function index, or -1 on failure.
 pub int compile() {
     reset();
     int root = functions::parse();
     if (root == -1) {
         functions::Diagnostic error = functions::diagnostic();
-        failure = Error::Source;
-        diagnostic_start = error.start; diagnostic_length = error.length;
-        diagnostic_line = error.line; diagnostic_column = error.column;
+        reject_at(Error::Source, error.start, error.length, error.line, error.column);
         return -1;
     }
     functions::Node root_node = functions::node(root);
-    if (root_node.items == -1) { reject(Error::Unsupported, expressions::node(-1)); return -1; }
-    functions::Node binding = functions::node(root_node.items);
-    if (binding.kind != functions::kind::Binding) { reject(Error::Unsupported, expressions::node(-1)); return -1; }
-    if (binding.next != -1) { reject(Error::Unsupported, expressions::node(-1)); return -1; }
-    if (binding.name_length != 4 ||
-        lexer::source_byte(binding.name_start) != 109 ||
-        lexer::source_byte(binding.name_start + 1) != 97 ||
-        lexer::source_byte(binding.name_start + 2) != 105 ||
-        lexer::source_byte(binding.name_start + 3) != 110) {
-        reject(Error::Unsupported, expressions::node(-1));
+    headers::Node header = headers::node(root_node.header);
+    if (header.items != -1) {
+        headers::Node item = headers::node(header.items);
+        reject_at(Error::Unsupported, item.start, item.length, item.line, item.column);
         return -1;
     }
-    return compile_main(binding.expression);
+    int item = root_node.items;
+    while (item != -1) {
+        functions::Node declaration = functions::node(item);
+        collect_signature(declaration);
+        if (!ok()) return -1;
+        item = declaration.next;
+    }
+    if (entry == -1) {
+        reject_at(Error::Entry, header.start, header.length, header.line, header.column);
+        return -1;
+    }
+    for (int function = 0; function < function_count; function++) {
+        compile_body(function);
+        if (!ok()) return -1;
+    }
+    code_starts[function_count] = code_count;
+    slot_starts[function_count] = slot_count;
+    register_starts[function_count] = register_count;
+    argument_starts[function_count] = argument_count;
+    return entry;
 }
 
-pub int code_length() { return code_count; }
-pub int instruction_at(int index, int field) {
-    if (index < 0 || index >= code_count) return 0;
+bool compiled_function(int function) {
+    return ok() && function >= 0 && function < function_count;
+}
+pub int function_length() {
+    if (!ok()) return 0;
+    return function_count;
+}
+pub Function function_at(int function) {
+    if (!compiled_function(function)) return Function{0, 0, type_tag::Void, 0, 0, 0, 0, 0};
+    int next = function + 1;
+    return Function{function_name_starts[function], function_name_lengths[function], function_results[function],
+        parameter_starts[next] - parameter_starts[function], slot_starts[next] - slot_starts[function],
+        register_starts[next] - register_starts[function], code_starts[next] - code_starts[function],
+        argument_starts[next] - argument_starts[function]};
+}
+pub int instruction_at(int function, int index, int field) {
+    if (!compiled_function(function) || index < 0 || index >= code_starts[function + 1] - code_starts[function]) return 0;
+    index = index + code_starts[function];
     if (field == 0) return codes[index];
     if (field == 1) return destinations[index];
     if (field == 2) return operands_a[index];
@@ -347,20 +588,17 @@ pub int instruction_at(int index, int field) {
     if (field == 5) return instruction_lines[index];
     return instruction_columns[index];
 }
-pub int slot_length() { return slot_count; }
-pub int slot_type_at(int index) {
-    if (index < 0 || index >= slot_count) return type_tag::Void;
-    return slot_types[index];
+pub int slot_type_at(int function, int index) {
+    if (!compiled_function(function) || index < 0 || index >= slot_starts[function + 1] - slot_starts[function]) return type_tag::Void;
+    return slot_types[slot_starts[function] + index];
 }
-pub int register_length() { return register_count; }
-pub int register_type_at(int index) {
-    if (index < 0 || index >= register_count) return type_tag::Void;
-    return register_types[index];
+pub int register_type_at(int function, int index) {
+    if (!compiled_function(function) || index < 0 || index >= register_starts[function + 1] - register_starts[function]) return type_tag::Void;
+    return register_types[register_starts[function] + index];
 }
-int argument_length() { return argument_count; }
-int argument_at(int index) {
-    if (index < 0 || index >= argument_count) return 0;
-    return argument_registers[index];
+pub int argument_at(int function, int index) {
+    if (!compiled_function(function) || index < 0 || index >= argument_starts[function + 1] - argument_starts[function]) return 0;
+    return argument_registers[argument_starts[function] + index];
 }
 int main() { return 0; }
 pub Error error() { return failure; }
@@ -372,6 +610,10 @@ pub string error_message(Error value) {
         case Error::Name: return "unknown binding";
         case Error::Type: return "type mismatch";
         case Error::Limit: return "compiler limit exceeded";
+        case Error::Duplicate: return "duplicate binding";
+        case Error::Entry: return "expected pub let main with no parameters and int result";
+        case Error::Arity: return "wrong number of arguments";
+        case Error::NotCallable: return "binding is not callable";
         default: return "compiler error";
     }
 }

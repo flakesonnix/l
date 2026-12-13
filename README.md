@@ -12,7 +12,7 @@ GitHub review order and merge instructions: [review guide](docs/REVIEWING.md).
 | Path | Purpose |
 | --- | --- |
 | [`bootstrap/stage0/`](bootstrap/stage0/) | C11 compiler, verifier, bytecode loader and VM. |
-| [`bootstrap/stage1/`](bootstrap/stage1/README.md) | L-written syntax-only frontend slices, built and run by Stage 0. |
+| [`bootstrap/stage1/`](bootstrap/stage1/README.md) | L-written syntax drivers and a narrow bytecode compiler, built and run by Stage 0. |
 | [`examples/`](examples/) | Runnable legacy-syntax programs and their explicit package manifest. |
 | [`stdlib/io.l`](stdlib/io.l) | The four supported byte-oriented stream intrinsics. |
 | [`spec/`](spec/) | Normative module-system rules, not a claim of full language implementation. |
@@ -32,16 +32,16 @@ provisional `let … in`, record, list, conditional and typed `fn(x: int): int =
 expression slices, including nested values, optional binding annotations and
 higher-order function types such as `fn(int): int`, record type annotations
 such as `{ answer: int; }` and list type annotations such as `[int]`.
-A narrow executable slice now compiles one `pub let main = fn(): int => …;`
-to existing 1.9 bytecode, so integer programs can actually run.
+A narrow executable slice compiles `pub let main = fn(): int => …;` and
+direct calls to file-level `int`/`bool` functions to existing 1.9 bytecode.
 Module/namespace files also accept provisional `[pub] let name: Type = value;`
 bindings, with optional annotations and no `in` body.
 Provisional `[pub] type Name = Type;` declarations accept the same recursive type
 syntax, including record, list and function targets.
-It does not resolve, type-check or evaluate them. Stage 0 still uses the legacy
-grammar and treats `let`/`in`/`then`/`fn`/`type` as identifiers. These AST-only
-slices do not add a complete replacement source grammar, record/list runtime or
-first-class function execution.
+The syntax drivers do not resolve, type-check or evaluate these declarations.
+Stage 0 still uses the legacy grammar and treats `let`/`in`/`then`/`fn`/`type` as
+identifiers. The replacement grammar, record/list runtime and first-class
+function execution remain incomplete.
 
 Static typing, eager left-to-right evaluation and the
 [module-system semantics](spec/module-system-v0.1.1.md) stay intact. Nix-style lazy
@@ -92,8 +92,9 @@ Stage 0. They use legacy bootstrap syntax. Function files support definitions,
 `extern` declarations, `using` aliases, module constants, scalar/static-array
 storage, provisional `let`/`type` declarations and nested/reopened namespaces;
 struct/enum declarations remain unimplemented.
-There is **no semantic checker, code generator or self-hosted compiler** yet.
-These drivers do not check types, resolve names or evaluate the input.
+These syntax drivers do not check types, resolve names or evaluate the input.
+A separate [compiler driver](bootstrap/stage1/README.md#executable-slice)
+checks and emits bytecode for the narrow executable subset. It is not self-hosted.
 
 ```sh
 make stage1

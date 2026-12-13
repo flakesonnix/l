@@ -1,4 +1,4 @@
 module app.main;
 
-// Executable first slice of the replacement syntax: one zero-argument int main.
-pub let main = fn(): int => 6 * 7;
+pub let main = fn(): int => multiply(6, 7);
+let multiply = fn(x: int, y: int): int => x * y;

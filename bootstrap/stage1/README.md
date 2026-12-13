@@ -4,9 +4,10 @@ These are the first L-written implementation slices. Stage 0 compiles them to
 existing **1.9 bytecode**, and the Stage 0 VM executes them. The file parser accepts
 headers, functions, aliases, module constants, static storage, provisional
 `let`/`type` declarations and namespaces; struct/enum declarations remain unimplemented.
-There is no semantic checker, code generator or complete compiler yet. The
-statement parser includes local declarations; the separate header driver handles
-module/import prefixes only. Running a
+The syntax drivers do not perform semantic checks or emit code; a separate
+compiler driver does both for a narrow executable subset. The statement parser
+includes local declarations; the separate header driver handles module/import
+prefixes only. Running a
 lexer over its own source is **not self-hosting**.
 
 ## Source syntax status
@@ -21,8 +22,8 @@ annotations.
 Module/namespace files also support provisional
 [file bindings](#provisional-file-bindings) and
 [type declarations](#provisional-type-declarations). A narrow
-[executable slice](#executable-slice) compiles one `pub let main = fn(): int => …;`
-to existing 1.9 bytecode.
+[executable slice](#executable-slice) compiles `pub let main = fn(): int => …;`
+and direct calls to file-level `int`/`bool` functions to existing 1.9 bytecode.
 The approved replacement is typed and Nix-inspired: declarative bindings,
 `let/in`, records and expression-oriented functions, with explicit modules.
 It is a breaking source migration, not a permanent dual grammar. The complete
@@ -52,7 +53,7 @@ silent on success; none prints tokens or an AST.
 | `statement_main.l` | `stage1-statement.lbc` | Exactly one statement or block, including local declarations. |
 | `header_main.l` | `stage1-header.lbc` | A module declaration and imports only, without a body. |
 | `function_main.l` | `stage1-function.lbc` | A module/import header and supported declarations, including namespaces, aliases, globals and provisional `let`/`type` declarations; no struct/enum definitions. |
-| `compiler_main.l` | `stage1-compiler-driver.lbc` | One `pub let main = fn(): int => …;` file; writes 1.9 bytecode to stdout. |
+| `compiler_main.l` | `stage1-compiler-driver.lbc` | One module with `pub let main = fn(): int => …;` and optional helper functions; writes 1.9 bytecode to stdout. |
 
 From the repository root:
 
@@ -1006,33 +1007,34 @@ unchanged:
 ./build/l run build/new-answer.lbc   # exit 42
 ```
 
-The accepted program shape is exactly one module header followed by one
-`pub let main = fn(): int => expression;` file binding. The function has zero
-parameters and an `int` result. Supported expressions are integer/boolean
-literals, unqualified names bound by `let/in`, right-associative
-assignment, unary `+`/`-`/`!`, binary `+ - * / %`, comparisons and `==`/`!=`,
-and `if condition then int else int`. Optional `int`/`bool` binding annotations
-are checked; inference is used when absent. `let` bindings are sequential and
-lexically scoped, shadowing earlier names. Both conditional branches are
-compiled and merged through a temporary slot, so only `int` branches are
-accepted in this slice.
+The input is one module header followed by `[pub] let name = fn(…): Type => …;`
+bindings. It must include `pub let main = fn(): int => …;`, in any declaration
+position. Functions take and return `int` or `bool`; an optional file-binding
+annotation such as `let add: fn(int, int): int = …;` must match the signature.
+Duplicate function and parameter names are rejected. Unqualified direct calls
+can target later declarations or recurse, and arguments evaluate left to right.
+Locals and parameters shadow file-level function names; calling a local scalar
+is an error. All function bodies are checked, including unused helpers.
 
-Functions with parameters, calls, records, lists, strings, named/compound type
-annotations, imports, extra declarations and legacy function definitions are
-rejected with `unsupported form in the executable slice`. Unknown names and
-operand/annotation mismatches are rejected as `unknown binding` and
-`type mismatch`. Compilation diagnostics go to stderr with a `compiler:line:column:`
-prefix and exit 65; a successful compilation is silent except for bytecode on
-stdout.
+Bodies support `int`/`bool` literals, references to parameters and lexical
+`let/in` bindings, assignment, unary `+`/`-`/`!`, integer arithmetic and
+ordering, and `==`/`!=` on matching types. `if/then/else` requires a `bool`
+condition and branches of the same type; only the selected branch executes.
+Local `int`/`bool` annotations are optional. Local bindings are sequential and
+can shadow earlier names.
+
+Functions as values, closures, records, lists, strings, imports, namespaces,
+type aliases, non-function file bindings and legacy declarations are not
+supported. Compilation errors write a `compiler:line:column:` diagnostic
+to stderr, exit 65 and write no bytecode. Successful compilation writes only
+bytecode to stdout.
 
 Arithmetic uses the existing checked opcodes, so overflow, division by zero and
-`INT32_MIN / -1` produce the documented VM traps. The emitted program has one
-function named `main`, no globals, strings, structs or enums, and one slot per
-nested `let`/conditional merge. It shares the established bytecode verifier and
-VM rather than adding an interpreter. This is still a deliberately narrow MVP,
-not the complete replacement compiler: it does not add name resolution beyond
-lexical bindings, functions/closures, I/O, modules, records, lists or new
-bytecode. The driver is itself compiled by Stage 0 and is not self-hosting.
+`INT32_MIN / -1` produce the documented VM traps. The emitted program has at most
+256 functions and no globals, strings, structs or enums. Parameters occupy the
+first slots of each function, followed by slots for locals and conditional
+merges. Output uses the established bytecode verifier and VM without format
+changes. The driver itself is still compiled by Stage 0, not self-hosted.
 
 ## Limits and verification
 
