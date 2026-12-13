@@ -33,10 +33,11 @@ expression slices, including nested values, optional binding annotations and
 higher-order function types such as `fn(int): int`, record type annotations
 such as `{ answer: int; }` and list type annotations such as `[int]`.
 A narrow executable slice compiles `pub let main = fn(): int => …;` and
-direct calls to functions with `int`, `bool` or `byte` signatures in the same
+direct calls to functions with `int`, `bool`, `byte` or `string` signatures in the same
 file or imported modules to existing 1.9 bytecode. It also checks and folds
 immutable module-level values of those types, including imported values and
-forward references. Conversions between `int` and `byte` are explicit.
+forward references. Conversions between `int` and `byte` are explicit. Strings
+reuse the bytecode literal pool and support equality, byte length and indexing.
 Module/namespace files also accept provisional `[pub] let name: Type = value;`
 bindings, with optional annotations and no `in` body.
 Provisional `[pub] type Name = Type;` declarations accept the same recursive type

@@ -11,6 +11,7 @@ import l.compiler.diagnostics::{Error, reject, reject_at, ok, reset as reset_dia
 import l.compiler.symbols as symbols;
 import l.compiler.values as values;
 import l.compiler.scalar as scalar;
+import l.compiler.strings as strings;
 
 const int max_functions = functions::max_functions;
 const int max_instructions = 16384;
@@ -44,6 +45,8 @@ namespace opcode {
     pub const int Return = 19;
     pub const int ToByte = 29;
     pub const int ToInt = 30;
+    pub const int StringLength = 31;
+    pub const int StringIndex = 32;
 }
 
 namespace type_tag {
@@ -262,8 +265,26 @@ int compile_expression(int id, int depth) {
         return constant(0 - node.value, type_tag::Int, node);
     }
     if (node.kind == expressions::kind::Bool) return constant(node.value, type_tag::Bool, node);
+    if (node.kind == expressions::kind::Text) return constant(strings::literal(id), scalar::String, node);
     if (node.kind == expressions::kind::Name) return lower_name(id, node);
     if (node.kind == expressions::kind::Call) return compile_call(node, depth);
+    if (node.kind == expressions::kind::Field || node.kind == expressions::kind::Index) {
+        int text = compile_expression(node.left, depth + 1);
+        if (!ok()) return -1;
+        if (value_type(text) != scalar::String) { reject(Error::Type, node); return -1; }
+        if (node.kind == expressions::kind::Field) {
+            if (!strings::check_property(node)) return -1;
+            int result = register(type_tag::Int, node);
+            if (instruction(opcode::StringLength, result, text, 0, 0, node) == -1) return -1;
+            return result;
+        }
+        int index = compile_expression(node.right, depth + 1);
+        if (!ok()) return -1;
+        if (value_type(index) != type_tag::Int) { reject(Error::Type, node); return -1; }
+        int result = register(scalar::Byte, node);
+        if (instruction(opcode::StringIndex, result, text, index, 0, node) == -1) return -1;
+        return result;
+    }
     if (node.kind == expressions::kind::Convert) {
         int value = compile_expression(node.left, depth + 1);
         if (!ok()) return -1;
@@ -497,6 +518,7 @@ void reset() {
     current_module = -1;
     symbols::reset();
     values::reset();
+    strings::reset();
     restore_bindings(0);
 }
 
@@ -529,6 +551,8 @@ void compile_file() {
         return;
     }
     if (current_module >= 0) symbols::bind_imports(header.items);
+    if (!ok()) return;
+    strings::collect();
     if (!ok()) return;
     values::analyze();
     if (!ok()) return;

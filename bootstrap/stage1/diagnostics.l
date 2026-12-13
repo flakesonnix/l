@@ -4,7 +4,8 @@ module l.compiler.diagnostics;
 import l.compiler.expressions as expressions;
 
 pub enum Error { None, Source, Unsupported, Name, Type, Limit, Internal, Duplicate, Entry,
-                 Arity, NotCallable, Private, Import, Immutable, Constant, Cycle, Overflow, Division, ByteRange };
+                 Arity, NotCallable, Private, Import, Immutable, Constant, Cycle, Overflow, Division, ByteRange,
+                 StringLimit, StringProperty, StringBounds };
 pub struct Diagnostic { Error kind; int start; int length; int line; int column; };
 
 static Error failure = Error::None;
@@ -53,6 +54,9 @@ pub string message(Error error) {
         case Error::Overflow: return "invalid constant expression: integer overflow";
         case Error::Division: return "invalid constant expression: division by zero";
         case Error::ByteRange: return "invalid constant expression: byte conversion out of range (0..255)";
+        case Error::StringLimit: return "compiler string pool limit exceeded";
+        case Error::StringProperty: return "string has only a length property";
+        case Error::StringBounds: return "invalid constant expression: string index out of bounds";
         default: return "compiler error";
     }
 }

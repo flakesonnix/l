@@ -6,6 +6,7 @@ import l.compiler.expressions as expressions;
 import l.compiler.symbols as symbols;
 import l.compiler.scalar as scalar;
 import l.compiler.diagnostics as diag;
+import l.compiler.strings as strings;
 
 const int max_depth = 96; // Analysis recursion must also fit the VM's call budget.
 const int min_int = -2147483648;
@@ -83,6 +84,7 @@ int check(int id, int depth) {
         return scalar::Int;
     }
     if (node.kind == expressions::kind::Bool) return scalar::Bool;
+    if (node.kind == expressions::kind::Text) return scalar::String;
     if (node.kind == expressions::kind::Name) {
         int local = local_at(node);
         if (local != -1) {
@@ -98,6 +100,16 @@ int check(int id, int depth) {
         int value = symbols::index_at(symbol);
         references[id] = value;
         return type_of(value, depth, node);
+    }
+    if (node.kind == expressions::kind::Field || node.kind == expressions::kind::Index) {
+        int text = check(node.left, depth + 1);
+        if (text != scalar::String) { diag::reject(diag::Error::Type, node); return scalar::Void; }
+        if (node.kind == expressions::kind::Field) {
+            if (!strings::check_property(node)) return scalar::Void;
+            return scalar::Int;
+        }
+        if (check(node.right, depth + 1) != scalar::Int) diag::reject(diag::Error::Type, node);
+        return scalar::Byte;
     }
     if (node.kind == expressions::kind::Convert) {
         int type = scalar::conversion(node.op, check(node.left, depth + 1));
@@ -166,6 +178,7 @@ int binary(expressions::Node node, int a, int b) {
             if (a == min_int && b == -1) return overflow(node);
             if (node.op == expressions::op::Slash) return a / b;
             return a % b;
+        // Interning makes handle comparison equivalent to bytewise equality for strings.
         case expressions::op::Equal: if (a == b) return 1; return 0;
         case expressions::op::NotEqual: if (a != b) return 1; return 0;
         case expressions::op::Less: if (a < b) return 1; return 0;
@@ -193,10 +206,21 @@ int evaluate(int id, int depth) {
     if (depth >= max_depth) { diag::reject(diag::Error::Limit, node); return 0; }
     if (node.kind == expressions::kind::Integer) return 0 - node.value;
     if (node.kind == expressions::kind::Bool) return node.value;
+    if (node.kind == expressions::kind::Text) return strings::literal(id);
     if (node.kind == expressions::kind::Name) {
         int ref = references[id];
         if (ref < 0) return local_values[-ref - 1];
         return fold(ref, depth, node);
+    }
+    if (node.kind == expressions::kind::Field || node.kind == expressions::kind::Index) {
+        int text = evaluate(node.left, depth + 1);
+        if (!diag::ok()) return 0;
+        int length = strings::length(text);
+        if (node.kind == expressions::kind::Field) return length;
+        int index = evaluate(node.right, depth + 1);
+        if (!diag::ok()) return 0;
+        if (index < 0 || index >= length) { diag::reject(diag::Error::StringBounds, node); return 0; }
+        return strings::byte_at(text, index);
     }
     if (node.kind == expressions::kind::Convert) {
         int value = evaluate(node.left, depth + 1);

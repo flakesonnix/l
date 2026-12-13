@@ -45,6 +45,8 @@ const program = body => file(main(body));
 const helpers = Array.from({ length: 256 }, (_, i) => `let helper${i} = fn(): int => 42;`);
 const entryError = 'expected pub let main with no parameters and int result';
 const unsupported = 'unsupported form in the executable slice';
+const allBytes = Buffer.from(Array.from({ length: 256 }, (_, i) => i));
+const allEscapes = Array.from(allBytes, octet => `\\x${octet.toString(16).padStart(2, '0')}`).join('');
 const accepted = [
   ['arithmetic', '6 * 7', 42],
   ['operators', '(40 + 2) * 1 - 0 / 1 + 0', 42],
@@ -112,6 +114,23 @@ accepted.push(
     'let increment: fn(byte): byte = fn(n: byte): byte => byte(int(n) + 1);',
     main('let result: byte = increment(start); in int(result)'),
   ), 42],
+  ['string literal pool and calls', file(
+    String.raw`let text: string = "\x2a\0\xff";`,
+    String.raw`let same = "*\x00\xFF";`,
+    'let empty = "";',
+    'let read: fn(string): string = fn(s: string): string => if s == empty then text else s;',
+    main('let t: string = read(text); in if t == same then int(t[t.length - 3]) else 0'),
+  ), 42],
+  ['string operations in constants', file(
+    String.raw`let payload = "\r\n\t\\\"\0\x80";`,
+    String.raw`let valid = payload.length == 7 && payload[6] == byte(128) && payload[5] == byte(0);`,
+    'let answer = if valid then 42 else int(payload[99]);',
+    main('answer'),
+  ), 42],
+  ['string preserves every byte', file(
+    `let payload = "${allEscapes}";`,
+    main('if payload.length == 256 then int(payload[42]) else 0'),
+  ), 42],
   ['function table full', file(...helpers.slice(0, 255), main('helper254()')), 42],
   ['wide signature', file(main('42'),
     `let wide = fn(${Array.from({ length: 1019 }, (_, i) => `a${i}: int`).join(',')}): int => a1018;`,
@@ -121,6 +140,7 @@ const rejected = [
   ['entry parameter', 'fn(x: int): int => x', entryError],
   ['entry bool result', 'fn(): bool => true', entryError],
   ['entry byte result', 'fn(): byte => byte(42)', entryError],
+  ['entry string result', 'fn(): string => "text"', entryError],
   ['record expression', 'fn(): int => {x=42;}.x', unsupported],
   ['list expression', 'fn(): int => [42][0]', unsupported],
   ['unknown callee', 'fn(): int => missing()', 'unknown binding'],
@@ -147,6 +167,8 @@ rejected.push(
   ['constant inference cycle', file('let a = b;', 'let b = c;', 'let c = a;', main('42')), 'constant dependency cycle detected'],
   ['constant assignment', file('let answer = 42;', main('answer = 0')), 'cannot assign to a module value'],
   ['wrong conversion in unselected arm', file('let x = if true then byte(42) else byte(false);', main('42')), 'type mismatch'],
+  ['ill typed string index in unselected arm', file('let x = if true then byte(42) else "a"[false];', main('42')), 'type mismatch'],
+  ['immutable string contents', file(main('let s = "x"; in int(s[0] = byte(42))')), unsupported],
   ['no implicit byte initialization', file(main('let x: byte = 42; in int(x)')), 'type mismatch'],
   ['function call in constant', file('let answer = helper();', 'let helper = fn(): int => 42;', main('42')), 'unsupported form in a constant initializer'],
   ['assignment in constant', file('let answer = let x = 42; in x = 21;', main('answer')), 'unsupported form in a constant initializer'],
@@ -238,6 +260,21 @@ assert.equal((bytecode.stdout.match(/byte\.checked/g) ?? []).length, 1, 'module 
 assert.equal((bytecode.stdout.match(/byte\.to_int/g) ?? []).length, 2);
 ++commands;
 
+const pooled = emitted.get(0).get('string literal pool and calls');
+assert.equal(pooled.readUInt32LE(28), 2);
+assert.deepEqual(pooled.subarray(32, 43), Buffer.from('030000002a00ff00000000', 'hex'));
+const binaryString = emitted.get(0).get('string preserves every byte');
+assert.equal(binaryString.readUInt32LE(28), 1);
+assert.equal(binaryString.readUInt32LE(32), allBytes.length);
+assert.deepEqual(binaryString.subarray(36, 36 + allBytes.length), allBytes);
+const stringOps = spawnSync(compiler, ['inspect', resolve(work, '0-string literal pool and calls.lbc')], { encoding: 'utf8' });
+assert.ifError(stringOps.error);
+assert.equal(stringOps.status, 0);
+assert.match(stringOps.stdout, /^f0 read -> string \(1 parameters,/m);
+assert.match(stringOps.stdout, /string\.length /);
+assert.match(stringOps.stdout, /string\.index /);
+++commands;
+
 const replay = resolve(work, 'replay.l');
 const replayOutput = resolve(work, 'replay.lbc');
 writeFileSync(replay, `
@@ -245,6 +282,7 @@ module tests.replay;
 import l.compiler.lexer as lexer;
 import l.compiler.compiler as compiler;
 import l.compiler.diagnostics as diag;
+import l.compiler.strings as strings;
 
 int compile(string source) {
     lexer::reset();
@@ -272,6 +310,10 @@ int main() {
         compiler::error() != diag::Error::Cycle) return 12;
     if (compile(${JSON.stringify(file('let answer = 21;', main('answer')))}) != 0 ||
         compiler::instruction_at(0, 0, 2) != 21) return 13;
+    if (compile(${JSON.stringify(program('"abc".length'))}) != 0 || strings::count() != 1) return 14;
+    if (compile(${JSON.stringify(program('42'))}) != 0 || strings::count() != 0) return 15;
+    if (compile(${JSON.stringify(program('"*".length'))}) != 0 ||
+        strings::count() != 1 || strings::byte_at(0, 0) != 42) return 16;
     return 0;
 }
 `);

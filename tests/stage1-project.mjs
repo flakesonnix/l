@@ -75,6 +75,7 @@ function pair(name, modules, { value = 42, error, trap, reference = error ?? tra
       assert.equal(stage0.stderr.length, 0, name);
     }
   }
+  return stage1.stdout;
 }
 
 const main = (imports, expr) => [`module app.main;\n${imports}`, `pub let main = fn(): int => ${expr};`, `int main(){return ${expr};}`];
@@ -410,6 +411,111 @@ for (const [name, expression, expected] of [
   ['byte-ordering', 'byte(1) < byte(2)', /expected int, got byte/],
 ]) {
   pair(name, { 'src/main.l': main('', expression) }, { error: /type mismatch/, reference: expected });
+}
+
+const greeting = ['module app.greeting;',
+  String.raw`pub let text: string = "\x2a\0\xff";
+let hidden = "";
+pub let choose: fn(string): string = fn(user: string): string => if user == hidden then text else user;`,
+  String.raw`pub const string text = "\x2a\0\xff";
+const string hidden = "";
+pub string choose(string user){if(user==hidden)return text;return user;}`,
+];
+const stringArtifact = pair('string-import-pooling', {
+  'src/main.l': [
+    'module app.main; import app.greeting as g;',
+    String.raw`let same = "*\x00\xFF";
+let count: int = g::text.length;
+let first: byte = g::text[0];
+let matched: bool = g::text == same;
+pub let main = fn(): int => let s: string = g::choose(""); in
+    if (if matched then s == same else false) then int(first) + s.length - count else 0;`,
+    String.raw`const string same="*\x00\xFF";
+const int count=g::text.length;
+const byte first=g::text[0];
+const bool matched=g::text==same;
+int main(){string s=g::choose("");if(matched && s==same)return int(first)+s.length-count;return 0;}`,
+  ],
+  'src/greeting.l': greeting,
+});
+assert.equal(stringArtifact.readUInt32LE(28), 2, 'escaped duplicates across modules must share a pool entry');
+assert.deepEqual(stringArtifact.subarray(32, 43), Buffer.from('030000002a00ff00000000', 'hex'));
+pair('string-selective-imports', {
+  'src/main.l': main('import app.greeting::{text as seed, choose};', 'int(choose(seed)[0])'),
+  'src/greeting.l': greeting,
+});
+pair('private-string-qualification', {
+  'src/main.l': main('import app.greeting as g;', 'g::hidden.length'),
+  'src/greeting.l': greeting,
+}, { error: /inaccessible symbol.*private/ });
+pair('private-string-selection', {
+  'src/main.l': main('import app.greeting::{hidden};', '42'),
+  'src/greeting.l': greeting,
+}, { error: /inaccessible symbol/, reference: /selective import requires pub/ });
+pair('string-equality-after-nul', {
+  'src/main.l': [
+    'module app.main;',
+    String.raw`let diff = "A\0A" != "A\0B";
+let different = fn(a: string, b: string): bool => a != b;
+pub let main = fn(): int => if (if diff then different("A\0A", "A\0B") else false) then 42 else 0;`,
+    String.raw`const bool diff="A\0A" != "A\0B";
+bool different(string a,string b){return a!=b;}
+int main(){if(diff && different("A\0A","A\0B"))return 42;return 0;}`,
+  ],
+});
+pair('string-index-evaluates-receiver-first', {
+  'src/main.l': [
+    'module app.main;',
+    'pub let main = fn(): int => let s: string = "*"; in int(s[(s = "!").length - 1]);',
+    'int main(){string s="*";return int(s[(s="!").length-1]);}',
+  ],
+});
+pair('string-constant-skips-unselected-index', {
+  'src/main.l': [
+    'module app.main;',
+    'let ok = true || ""[0] == byte(0); pub let main = fn(): int => if ok then 42 else 0;',
+    'const bool ok=true || ""[0]==byte(0); int main(){if(ok)return 42;return 0;}',
+  ],
+});
+const poolModules = Object.fromEntries(['a', 'b'].map(name => [
+  `src/${name}.l`,
+  [`module app.${name};`,
+    Array.from({ length: 512 }, (_, i) => `let s${i} = "${name}${i}";`).join('\n'),
+    Array.from({ length: 512 }, (_, i) => `const string s${i} = "${name}${i}";`).join('\n')],
+]));
+const largePool = pair('literal-pool-entry-limit', {
+  'src/main.l': main('import app.a; import app.b;', '"a42".length + 39'),
+  ...poolModules,
+});
+assert.equal(largePool.readUInt32LE(28), 1024, 'duplicates can reuse a full pool');
+pair('literal-pool-entry-limit-exceeded', {
+  'src/main.l': main('import app.a; import app.b;', '"another".length'),
+  ...poolModules,
+}, { error: /compiler string pool limit exceeded/, reference: /too many distinct strings/ });
+
+for (const [name, expression] of [
+  ['negative', '"A"[-1]'],
+  ['past-end', '"A"[1]'],
+  ['empty', '""[0]'],
+]) {
+  pair(`string-constant-index-${name}`, {
+    'src/main.l': [
+      'module app.main;',
+      `let invalid: byte = ${expression}; pub let main = fn(): int => 42;`,
+      `const byte invalid=${expression}; int main(){return 42;}`,
+    ],
+  }, { error: /invalid constant expression: string index out of bounds/ });
+  pair(`string-runtime-index-${name}`, {
+    'src/main.l': main('', `int(${expression})`),
+  }, { trap: /string index out of bounds/ });
+}
+for (const [name, expression, error, reference = error] of [
+  ['wrong-string-index-type', 'int("A"[byte(0)])', /type mismatch/, /expected int, got byte/],
+  ['unknown-string-property', '"abc".size', /string has only a length property/],
+  ['string-concatenation-rejected', '("a" + "b").length', /type mismatch/, /expected int, got string/],
+  ['invalid-string-escape', String.raw`"\q".length`, /invalid source/, /unsupported string escape/],
+]) {
+  pair(name, { 'src/main.l': main('', expression) }, { error, reference });
 }
 
 console.log(`stage1 project: ${projects} projects compared against Stage 0, ${commands} commands passed`);

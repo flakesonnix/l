@@ -182,7 +182,7 @@ To compile and run the executable new-syntax slice:
 
 The driver writes bytecode to stdout and diagnostics to stderr. It accepts
 `pub let main = fn(): int => …;` and direct calls to same-file functions with
-`int`, `bool` or `byte` signatures, including forward references and recursion. Bodies support
+`int`, `bool`, `byte` or `string` signatures, including forward references and recursion. Bodies support
 arithmetic, lexical `let/in`, assignment and typed `if/then/else`. For imports,
 use the [Stage 1 project driver](../bootstrap/stage1/README.md#compiling-multiple-modules)
 with an explicit package manifest and entry module name. Module-level `let`
@@ -218,7 +218,7 @@ bytes, including NUL and values above 127; they do not perform text conversion.
 | Stage 1 list type annotations | 1.9 unchanged | Recursive element type descriptors; shared limits, no type checking. |
 | Stage 1 module/namespace bindings | 1.9 unchanged | Provisional `[pub] let name [:type] = value;`; syntax only, no evaluation/storage. |
 | Stage 1 type declarations | 1.9 unchanged | Provisional `[pub] type Name = Type;`; recursive targets, no alias resolution. |
-| Stage 1 executable slice | 1.9 unchanged | Scalar module values and direct calls; `byte` uses existing checked conversion opcodes. |
+| Stage 1 executable slice | 1.9 unchanged | Scalar module values and direct calls; `byte` and `string` reuse existing opcodes and literal tables. |
 | Complete source-syntax replacement | 1.9 unchanged | Not implemented; Stage 0 still accepts only legacy syntax. |
 
 The loader accepts only the current exact version, including for programs that do

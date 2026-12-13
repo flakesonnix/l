@@ -3,6 +3,7 @@ module l.compiler.compiler_main;
 
 import l.compiler.lexer as lexer;
 import l.compiler.compiler as compiler;
+import l.compiler.strings as strings;
 import std.io as io;
 
 void write_number(int value) {
@@ -81,7 +82,13 @@ pub void emit_bytecode(int entry) {
     write_int(0); // Globals.
     write_int(0); // Structs.
     write_int(0); // Enums.
-    write_int(0); // Strings.
+    int strings_count = strings::count();
+    write_int(strings_count);
+    for (int id = 0; id < strings_count; id++) {
+        int length = strings::length(id);
+        write_int(length);
+        for (int i = 0; i < length; i++) io::write_byte(byte(strings::byte_at(id, i)));
+    }
     for (int function = 0; function < count; function++) emit_function(function);
 }
 

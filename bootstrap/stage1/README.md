@@ -23,7 +23,7 @@ Module/namespace files also support provisional
 [file bindings](#provisional-file-bindings) and
 [type declarations](#provisional-type-declarations). A narrow
 [executable slice](#executable-slice) compiles `pub let main = fn(): int => …;`
-and calls to local or imported functions with `int`, `bool` or `byte`
+and calls to local or imported functions with `int`, `bool`, `byte` or `string`
 signatures to existing 1.9 bytecode. It also folds immutable module-level
 values of those types.
 The approved replacement is typed and Nix-inspired: declarative bindings,
@@ -1012,7 +1012,7 @@ unchanged:
 
 The input is one module header followed by `[pub] let name = fn(…): Type => …;`
 bindings. It must include `pub let main = fn(): int => …;`, in any declaration
-position. Functions take and return `int`, `bool` or `byte`; an optional file-binding
+position. Functions take and return `int`, `bool`, `byte` or `string`; an optional file-binding
 annotation such as `let add: fn(int, int): int = …;` must match the signature.
 Duplicate function and parameter names are rejected. Unqualified direct calls
 can target later declarations or recurse, and arguments evaluate left to right.
@@ -1023,7 +1023,7 @@ Bodies support `int`/`bool` literals, references to parameters and lexical
 `let/in` bindings, assignment, unary `+`/`-`/`!`, integer arithmetic and
 ordering, and `==`/`!=` on matching types. `if/then/else` requires a `bool`
 condition and branches of the same type; only the selected branch executes.
-Local `int`, `bool` and `byte` annotations are optional. Local bindings are
+Local `int`, `bool`, `byte` and `string` annotations are optional. Local bindings are
 sequential and can shadow earlier names.
 
 `byte(n)` narrows an `int` to 0..255; `int(b)` widens a `byte` without loss.
@@ -1032,7 +1032,7 @@ that range traps using the existing `byte.checked` opcode. Same-type byte
 equality (`==`/`!=`) is supported; widen operands explicitly for arithmetic or
 ordering. The entry point still returns `int`.
 
-Functions as values, closures, records, lists, strings, namespaces, type aliases,
+Functions as values, closures, records, lists, namespaces, type aliases,
 and legacy declarations are not supported. The stdin
 driver also rejects imports. Compilation errors write a `compiler:line:column:` diagnostic
 to stderr, exit 65 and write no bytecode. Successful compilation writes only
@@ -1040,14 +1040,14 @@ bytecode to stdout.
 
 Arithmetic uses the existing checked opcodes, so overflow, division by zero and
 `INT32_MIN / -1` produce the documented VM traps. The emitted program has at most
-256 functions and no globals, strings, structs or enums. Parameters occupy the
+256 functions and no globals, structs or enums. Parameters occupy the
 first slots of each function, followed by slots for locals and conditional
 merges. Output uses the established bytecode verifier and VM without format
 changes. The driver itself is still compiled by Stage 0, not self-hosted.
 
 ### Module-level values
 
-`[pub] let name[: int|bool|byte] = constant_expression;` declares an immutable
+`[pub] let name[: int|bool|byte|string] = constant_expression;` declares an immutable
 module value. An omitted annotation is inferred. Values and functions share the
 same module declaration namespace. To read a value, use its unqualified name
 in the declaring module, a qualified import (`math::factor`), or a selective
@@ -1055,7 +1055,8 @@ import (`import app.math::{factor as scale};`). Imports obey the same visibility
 rules as functions. Lexical bindings shadow module names as usual.
 
 Initializers support literals, value references, explicit byte conversions,
-arithmetic, comparisons, short-circuit `&&`/`||`, conditionals, and pure lexical `let/in`. Function calls
+arithmetic, comparisons, string operations, short-circuit `&&`/`||`,
+conditionals, and pure lexical `let/in`. Function calls
 and assignments are not permitted. All initializers are type-checked, including
 unused declarations and unselected branches. Evaluation skips unselected
 branches and short-circuited operands. Forward references work; cycles in type
@@ -1069,6 +1070,23 @@ folding each module's values. Function lowering emits ordinary literal
 instructions for value references: no global slots, runtime initialization, or
 bytecode changes. A linked project has at most 1024 module values; initializer
 analysis is bounded to 96 recursive expression/dependency steps on one path.
+
+### Literal-backed strings
+
+String literals use printable ASCII and the escapes `\n`, `\r`, `\t`, `\0`,
+`\\`, `\"` and `\xNN`. The compiler interns decoded bytes across modules, so
+different spellings of the same bytes occupy one entry in the existing 1.9
+literal pool. Stage 1 caps the linked pool at 1024 distinct literals and
+65535 total decoded bytes; the compiler's VM budget can be reached sooner.
+
+Strings can be passed, returned, bound and imported like other scalars.
+Their bytes are immutable; reassigning a local string binding does not
+change previous copies. `==` and `!=` compare all bytes, including bytes after
+an embedded NUL. `.length` returns the byte length as `int`. `s[i]` evaluates
+the receiver before the index, requires an `int` index and returns `byte`.
+Out-of-bounds indexing is an error in an evaluated constant initializer and
+a trap at runtime. String concatenation, ordering, dynamic allocation and
+Stage 1 stream I/O are not supported.
 
 ### Compiling multiple modules
 

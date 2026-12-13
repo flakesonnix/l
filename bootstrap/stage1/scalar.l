@@ -8,6 +8,7 @@ pub const int Void = 0;
 pub const int Int = 1;
 pub const int Bool = 2;
 pub const int Byte = 517; // Bytecode 1.9 type ID.
+pub const int String = 518;
 
 pub int annotation(int id) {
     expressions::Node type = expressions::node(id);
@@ -15,6 +16,7 @@ pub int annotation(int id) {
         if (type.value == expressions::type_kind::Int) return Int;
         if (type.value == expressions::type_kind::Bool) return Bool;
         if (type.value == expressions::type_kind::Byte) return Byte;
+        if (type.value == expressions::type_kind::String) return String;
     }
     diag::reject(diag::Error::Unsupported, type);
     return Void;
