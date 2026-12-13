@@ -99,6 +99,11 @@ int check(int id, int depth) {
         references[id] = value;
         return type_of(value, depth, node);
     }
+    if (node.kind == expressions::kind::Convert) {
+        int type = scalar::conversion(node.op, check(node.left, depth + 1));
+        if (type == scalar::Void) diag::reject(diag::Error::Type, node);
+        return type;
+    }
     if (node.kind == expressions::kind::Unary) {
         if (scalar::min_literal(node)) return scalar::Int;
         int type = scalar::unary(node.op, check(node.left, depth + 1));
@@ -192,6 +197,15 @@ int evaluate(int id, int depth) {
         int ref = references[id];
         if (ref < 0) return local_values[-ref - 1];
         return fold(ref, depth, node);
+    }
+    if (node.kind == expressions::kind::Convert) {
+        int value = evaluate(node.left, depth + 1);
+        // Both types use one cell, so only narrowing needs a value check.
+        if (node.op == expressions::op::Byte && (value < 0 || value > 255)) {
+            diag::reject(diag::Error::ByteRange, node);
+            return 0;
+        }
+        return value;
     }
     if (node.kind == expressions::kind::Unary) {
         if (scalar::min_literal(node)) return min_int;

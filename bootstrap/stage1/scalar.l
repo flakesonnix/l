@@ -7,12 +7,14 @@ import l.compiler.diagnostics as diag;
 pub const int Void = 0;
 pub const int Int = 1;
 pub const int Bool = 2;
+pub const int Byte = 517; // Bytecode 1.9 type ID.
 
 pub int annotation(int id) {
     expressions::Node type = expressions::node(id);
     if (type.kind == expressions::kind::Type) {
         if (type.value == expressions::type_kind::Int) return Int;
         if (type.value == expressions::type_kind::Bool) return Bool;
+        if (type.value == expressions::type_kind::Byte) return Byte;
     }
     diag::reject(diag::Error::Unsupported, type);
     return Void;
@@ -21,6 +23,12 @@ pub int annotation(int id) {
 pub int unary(int op, int operand) {
     if (op == expressions::op::Bang && operand == Bool) return Bool;
     if ((op == expressions::op::Plus || op == expressions::op::Minus) && operand == Int) return Int;
+    return Void;
+}
+
+pub int conversion(int op, int operand) {
+    if (op == expressions::op::Byte && operand == Int) return Byte;
+    if (op == expressions::op::Int && operand == Byte) return Int;
     return Void;
 }
 

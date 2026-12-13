@@ -23,8 +23,9 @@ Module/namespace files also support provisional
 [file bindings](#provisional-file-bindings) and
 [type declarations](#provisional-type-declarations). A narrow
 [executable slice](#executable-slice) compiles `pub let main = fn(): int => …;`
-and direct calls to local or imported `int`/`bool` functions to existing
-1.9 bytecode. It also folds immutable module-level `int`/`bool` values.
+and calls to local or imported functions with `int`, `bool` or `byte`
+signatures to existing 1.9 bytecode. It also folds immutable module-level
+values of those types.
 The approved replacement is typed and Nix-inspired: declarative bindings,
 `let/in`, records and expression-oriented functions, with explicit modules.
 It is a breaking source migration, not a permanent dual grammar. The complete
@@ -1011,7 +1012,7 @@ unchanged:
 
 The input is one module header followed by `[pub] let name = fn(…): Type => …;`
 bindings. It must include `pub let main = fn(): int => …;`, in any declaration
-position. Functions take and return `int` or `bool`; an optional file-binding
+position. Functions take and return `int`, `bool` or `byte`; an optional file-binding
 annotation such as `let add: fn(int, int): int = …;` must match the signature.
 Duplicate function and parameter names are rejected. Unqualified direct calls
 can target later declarations or recurse, and arguments evaluate left to right.
@@ -1022,8 +1023,14 @@ Bodies support `int`/`bool` literals, references to parameters and lexical
 `let/in` bindings, assignment, unary `+`/`-`/`!`, integer arithmetic and
 ordering, and `==`/`!=` on matching types. `if/then/else` requires a `bool`
 condition and branches of the same type; only the selected branch executes.
-Local `int`/`bool` annotations are optional. Local bindings are sequential and
-can shadow earlier names.
+Local `int`, `bool` and `byte` annotations are optional. Local bindings are
+sequential and can shadow earlier names.
+
+`byte(n)` narrows an `int` to 0..255; `int(b)` widens a `byte` without loss.
+There are no implicit or same-type conversions. A runtime narrowing outside
+that range traps using the existing `byte.checked` opcode. Same-type byte
+equality (`==`/`!=`) is supported; widen operands explicitly for arithmetic or
+ordering. The entry point still returns `int`.
 
 Functions as values, closures, records, lists, strings, namespaces, type aliases,
 and legacy declarations are not supported. The stdin
@@ -1040,21 +1047,22 @@ changes. The driver itself is still compiled by Stage 0, not self-hosted.
 
 ### Module-level values
 
-`[pub] let name[: int|bool] = constant_expression;` declares an immutable
+`[pub] let name[: int|bool|byte] = constant_expression;` declares an immutable
 module value. An omitted annotation is inferred. Values and functions share the
 same module declaration namespace. To read a value, use its unqualified name
 in the declaring module, a qualified import (`math::factor`), or a selective
 import (`import app.math::{factor as scale};`). Imports obey the same visibility
 rules as functions. Lexical bindings shadow module names as usual.
 
-Initializers support literals, value references, arithmetic, comparisons,
-short-circuit `&&`/`||`, conditionals, and pure lexical `let/in`. Function calls
+Initializers support literals, value references, explicit byte conversions,
+arithmetic, comparisons, short-circuit `&&`/`||`, conditionals, and pure lexical `let/in`. Function calls
 and assignments are not permitted. All initializers are type-checked, including
 unused declarations and unselected branches. Evaluation skips unselected
 branches and short-circuited operands. Forward references work; cycles in type
 inference or evaluated dependencies are errors. An explicit type can break a
 cycle in type inference, but cannot make an evaluated dependency cycle legal.
-Overflow and division by zero in evaluated initializers are compilation errors.
+Overflow, division by zero and out-of-range byte conversions in evaluated
+initializers are compilation errors.
 
 The compiler collects declarations and binds imports before type-checking and
 folding each module's values. Function lowering emits ordinary literal
@@ -1091,8 +1099,8 @@ edges; the 65535-byte source limit and parser arenas apply per module. Functions
 and emitted code share the compiler's existing program arenas, and the VM's
 instruction budget still applies to compilation. Project diagnostics include
 the failing source filename and location. `tests/stage1-project.mjs` checks
-emitted bytecode and compares successful and failing projects against equivalent
-Stage 0 legacy source.
+emitted bytecode and compares successful results, compilation errors and
+runtime traps against equivalent Stage 0 legacy source.
 
 ## Limits and verification
 

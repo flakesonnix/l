@@ -4,7 +4,7 @@ module l.compiler.diagnostics;
 import l.compiler.expressions as expressions;
 
 pub enum Error { None, Source, Unsupported, Name, Type, Limit, Internal, Duplicate, Entry,
-                 Arity, NotCallable, Private, Import, Immutable, Constant, Cycle, Overflow, Division };
+                 Arity, NotCallable, Private, Import, Immutable, Constant, Cycle, Overflow, Division, ByteRange };
 pub struct Diagnostic { Error kind; int start; int length; int line; int column; };
 
 static Error failure = Error::None;
@@ -52,6 +52,7 @@ pub string message(Error error) {
         case Error::Cycle: return "constant dependency cycle detected";
         case Error::Overflow: return "invalid constant expression: integer overflow";
         case Error::Division: return "invalid constant expression: division by zero";
+        case Error::ByteRange: return "invalid constant expression: byte conversion out of range (0..255)";
         default: return "compiler error";
     }
 }

@@ -54,7 +54,7 @@ make
 
 `make test` already includes deterministic fuzz/model tests; `make fuzz` is useful
 when working on those tests alone. `make stage1` builds five standalone stdin
-syntax-check drivers and one narrow bytecode compiler driver; it is not a
+syntax-check drivers and the single-file and project bytecode compiler drivers; it is not a
 prerequisite for `make test`, whose Stage 1 suites compile their own fixtures. The workflow-concurrency test is separate from `make test`;
 CI and the Nix workflow check run it explicitly.
 
@@ -77,6 +77,8 @@ Stage 1 suite checks both source execution and serialized bytecode;
 | Stage 1 statements and locals | `node tests/stage1-statements.mjs ./build/l` |
 | Stage 1 module/import headers | `node tests/stage1-headers.mjs ./build/l` |
 | Stage 1 function files, namespaces, aliases and globals | `node tests/stage1-functions.mjs ./build/l` |
+| Stage 1 single-file compiler | `node tests/stage1-compiler.mjs ./build/l` |
+| Stage 0 vs. Stage 1 differential tests | `node tests/stage1-project.mjs ./build/l` |
 | C frontend, faults, verifier and observer | `make test` builds and runs the C harnesses. |
 | Deterministic mutation and semantic models | `make fuzz` |
 | Workflow concurrency | `node tests/workflow.mjs` |
@@ -179,12 +181,12 @@ To compile and run the executable new-syntax slice:
 ```
 
 The driver writes bytecode to stdout and diagnostics to stderr. It accepts
-`pub let main = fn(): int => …;` and direct calls to same-file `int`/`bool`
-functions, including forward references and recursion. Bodies support
+`pub let main = fn(): int => …;` and direct calls to same-file functions with
+`int`, `bool` or `byte` signatures, including forward references and recursion. Bodies support
 arithmetic, lexical `let/in`, assignment and typed `if/then/else`. For imports,
 use the [Stage 1 project driver](../bootstrap/stage1/README.md#compiling-multiple-modules)
 with an explicit package manifest and entry module name. Module-level `let`
-values of type `int` or `bool` are immutable and folded before bytecode emission.
+values of these types are immutable and folded before bytecode emission.
 
 For binary-safe input/output through shared static storage:
 
@@ -216,7 +218,7 @@ bytes, including NUL and values above 127; they do not perform text conversion.
 | Stage 1 list type annotations | 1.9 unchanged | Recursive element type descriptors; shared limits, no type checking. |
 | Stage 1 module/namespace bindings | 1.9 unchanged | Provisional `[pub] let name [:type] = value;`; syntax only, no evaluation/storage. |
 | Stage 1 type declarations | 1.9 unchanged | Provisional `[pub] type Name = Type;`; recursive targets, no alias resolution. |
-| Stage 1 executable slice | 1.9 unchanged | One `int main` compiled to existing bytecode; arithmetic, lexical `let`, conditionals. |
+| Stage 1 executable slice | 1.9 unchanged | Scalar module values and direct calls; `byte` uses existing checked conversion opcodes. |
 | Complete source-syntax replacement | 1.9 unchanged | Not implemented; Stage 0 still accepts only legacy syntax. |
 
 The loader accepts only the current exact version, including for programs that do

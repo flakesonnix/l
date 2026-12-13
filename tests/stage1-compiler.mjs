@@ -107,6 +107,11 @@ accepted.push(
     'let answer = if ready then 42 else 1 / 0;',
     main('answer'),
   ), 42],
+  ['byte folding and conversion', file(
+    'pub let start: byte = if true then byte(41) else byte(-1);',
+    'let increment: fn(byte): byte = fn(n: byte): byte => byte(int(n) + 1);',
+    main('let result: byte = increment(start); in int(result)'),
+  ), 42],
   ['function table full', file(...helpers.slice(0, 255), main('helper254()')), 42],
   ['wide signature', file(main('42'),
     `let wide = fn(${Array.from({ length: 1019 }, (_, i) => `a${i}: int`).join(',')}): int => a1018;`,
@@ -115,6 +120,7 @@ accepted.push(
 const rejected = [
   ['entry parameter', 'fn(x: int): int => x', entryError],
   ['entry bool result', 'fn(): bool => true', entryError],
+  ['entry byte result', 'fn(): byte => byte(42)', entryError],
   ['record expression', 'fn(): int => {x=42;}.x', unsupported],
   ['list expression', 'fn(): int => [42][0]', unsupported],
   ['unknown callee', 'fn(): int => missing()', 'unknown binding'],
@@ -140,6 +146,8 @@ rejected.push(
   ['unselected arm checked', file('let answer = if true then 42 else false;', main('42')), 'type mismatch'],
   ['constant inference cycle', file('let a = b;', 'let b = c;', 'let c = a;', main('42')), 'constant dependency cycle detected'],
   ['constant assignment', file('let answer = 42;', main('answer = 0')), 'cannot assign to a module value'],
+  ['wrong conversion in unselected arm', file('let x = if true then byte(42) else byte(false);', main('42')), 'type mismatch'],
+  ['no implicit byte initialization', file(main('let x: byte = 42; in int(x)')), 'type mismatch'],
   ['function call in constant', file('let answer = helper();', 'let helper = fn(): int => 42;', main('42')), 'unsupported form in a constant initializer'],
   ['assignment in constant', file('let answer = let x = 42; in x = 21;', main('answer')), 'unsupported form in a constant initializer'],
   ['type mismatch in unused function', file(main('42'), 'let helper = fn(): bool => 1;'), 'type mismatch'],
@@ -219,6 +227,15 @@ assert.equal(folded.status, 0);
 assert.equal(emitted.get(0).get('folded module value').readUInt32LE(16), 0);
 assert.match(folded.stdout, /const +dst=0 a=42 /);
 assert.doesNotMatch(folded.stdout, /add\.checked|global\./);
+++commands;
+
+const bytecode = spawnSync(compiler, ['inspect', resolve(work, '0-byte folding and conversion.lbc')], { encoding: 'utf8' });
+assert.ifError(bytecode.error);
+assert.equal(bytecode.status, 0);
+assert.match(bytecode.stdout, /^f0 increment -> byte \(1 parameters,/m);
+assert.match(bytecode.stdout, /const +dst=\d+ a=41 /);
+assert.equal((bytecode.stdout.match(/byte\.checked/g) ?? []).length, 1, 'module byte value was not folded');
+assert.equal((bytecode.stdout.match(/byte\.to_int/g) ?? []).length, 2);
 ++commands;
 
 const replay = resolve(work, 'replay.l');

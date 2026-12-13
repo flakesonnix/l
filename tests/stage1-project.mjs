@@ -37,9 +37,9 @@ function writeProject(tree, sources, roots, dependencies) {
   return manifest;
 }
 
-// Each pair uses independent syntax but the same declarations, graph and body
-// behavior. Stage 0 checks the legacy source and verifies the Stage 1 artifact.
-function pair(name, modules, { value = 42, error, reference = error, roots = ownRoots, dependencies = [] } = {}) {
+// Compare the result or diagnostic class for equivalent programs. Rejections
+// must occur at the same phase: compilation or execution of verified bytecode.
+function pair(name, modules, { value = 42, error, trap, reference = error ?? trap, roots = ownRoots, dependencies = [] } = {}) {
   projects++;
   const modern = {};
   const legacy = {};
@@ -52,7 +52,8 @@ function pair(name, modules, { value = 42, error, reference = error, roots = own
   const manifest = writeProject(stage1Folder, modern, roots, dependencies);
   const legacyManifest = writeProject(stage0Folder, legacy, roots, dependencies);
   const stage1 = run(process.execPath, [adapter, '--vm', vm, '--driver', driver, '--manifest', manifest, 'app.main'], error ? 65 : 0);
-  const stage0 = run(vm, ['run', resolve(stage0Folder, 'src/main.l'), '--manifest', legacyManifest], error ? 65 : value);
+  const status = trap ? 70 : value;
+  const stage0 = run(vm, ['run', resolve(stage0Folder, 'src/main.l'), '--manifest', legacyManifest], error ? 65 : status);
   if (error) {
     assert.equal(stage1.stdout.length, 0, name);
     assert.equal(stage0.stdout.length, 0, name);
@@ -60,14 +61,19 @@ function pair(name, modules, { value = 42, error, reference = error, roots = own
     assert.match(stage0.stderr.toString(), reference, name);
   } else {
     assert.equal(stage1.stderr.length, 0, name);
-    assert.equal(stage0.stderr.length, 0, name);
     assert.equal(stage1.stdout.subarray(0, 8).toString('hex'), '4c42430001000900', name);
     const bytecode = resolve(stage1Folder, 'program.lbc');
     writeFileSync(bytecode, stage1.stdout);
     assert.equal(run(vm, ['check', bytecode], 0).stderr.length, 0, name);
-    const result = run(vm, ['run', bytecode], value);
+    const result = run(vm, ['run', bytecode], status);
     assert.deepEqual(result.stdout, stage0.stdout, name);
-    assert.equal(result.stderr.length, 0, name);
+    if (trap) {
+      assert.match(result.stderr.toString(), trap, name);
+      assert.match(stage0.stderr.toString(), reference, name);
+    } else {
+      assert.equal(result.stderr.length, 0, name);
+      assert.equal(stage0.stderr.length, 0, name);
+    }
   }
 }
 
@@ -320,6 +326,90 @@ for (const [name, expression, error] of [
       `let bad: int = ${expression}; pub let main = fn(): int => 42;`,
       `const int bad = ${expression}; int main(){return 42;}`],
   }, { error });
+}
+
+const octets = ['module app.octets;',
+  `pub let initial: byte = byte(41);
+pub let step: fn(byte): byte = fn(n: byte): byte => byte(int(n) + 1);
+let hidden = byte(42);`,
+  `pub const byte initial = byte(41);
+pub byte step(byte n){return byte(int(n)+1);}
+const byte hidden = byte(42);`,
+];
+pair('qualified-byte-imports', {
+  'src/main.l': main('import app.octets as o;', 'int(o::step(o::initial))'),
+  'src/octets.l': octets,
+});
+pair('selective-byte-imports', {
+  'src/main.l': [
+    'module app.main; import app.octets::{initial as seed, step};',
+    `let target = byte(int(seed) + 1);
+pub let main = fn(): int => let old: byte = seed; in if (old = step(old)) == target then int(old) else 0;`,
+    `const byte target=byte(int(seed)+1);
+int main(){byte old=seed;if((old=step(old))==target)return int(old);return 0;}`,
+  ],
+  'src/octets.l': octets,
+});
+pair('private-byte-import', {
+  'src/main.l': main('import app.octets::{hidden};', 'int(hidden)'),
+  'src/octets.l': octets,
+}, { error: /inaccessible symbol/, reference: /selective import requires pub/ });
+pair('wrong-byte-argument', {
+  'src/main.l': main('import app.octets as o;', 'int(o::step(41))'),
+  'src/octets.l': octets,
+}, { error: /type mismatch/, reference: /no matching function overload/ });
+pair('wrong-byte-result', {
+  'src/main.l': main('import app.octets as o;', 'o::initial'),
+  'src/octets.l': octets,
+}, { error: /type mismatch/, reference: /expected int, got byte/ });
+pair('byte-constant-and-runtime-boundaries', {
+  'src/main.l': [
+    'module app.main;',
+    `let low = byte(0);
+let high: byte = byte(255);
+let highOk = int(high) == 255 && low != high;
+let safe = true || byte(256) == low;
+let copy = fn(input: int): byte => byte(input);
+pub let main = fn(): int => if highOk == safe then
+    (if copy(0) == low then int(copy(255)) - 213 else 0) else 0;`,
+    `const byte low=byte(0);
+const byte high=byte(255);
+const bool highOk=int(high)==255 && low!=high;
+const bool safe=true || byte(256)==low;
+byte copy(int input){return byte(input);}
+int main(){if(highOk==safe && copy(0)==low)return int(copy(255))-213;return 0;}`,
+  ],
+});
+const byteRange = /byte conversion out of range \(0\.\.255\)/;
+for (const value of [-2147483648, -1, 256, 2147483647]) {
+  pair(`byte-constant-range-${value}`, {
+    'src/main.l': main('import app.invalid;', '42'),
+    'src/invalid.l': ['module app.invalid;',
+      `let invalid: byte = byte(${value});`, `const byte invalid = byte(${value});`],
+  }, { error: /invalid constant expression: byte conversion out of range/ });
+  pair(`byte-runtime-range-${value}`, {
+    'src/main.l': [
+      'module app.main;',
+      `let narrow = fn(n: int): byte => byte(n); pub let main = fn(): int => int(narrow(${value}));`,
+      `byte narrow(int n){return byte(n);} int main(){return int(narrow(${value}));}`,
+    ],
+  }, { trap: byteRange });
+}
+pair('byte-runtime-branch-not-taken', {
+  'src/main.l': [
+    'module app.main;',
+    'pub let main = fn(): int => int(if true then byte(42) else byte(256));',
+    'int main(){if(true)return int(byte(42));return int(byte(256));}',
+  ],
+});
+for (const [name, expression, expected] of [
+  ['bool-narrowing', 'int(byte(true))', /expected int, got bool/],
+  ['redundant-narrowing', 'int(byte(byte(42)))', /expected int, got byte/],
+  ['redundant-widening', 'int(42)', /expected byte, got int/],
+  ['byte-arithmetic', 'int(byte(20) + byte(22))', /expected int, got byte/],
+  ['byte-ordering', 'byte(1) < byte(2)', /expected int, got byte/],
+]) {
+  pair(name, { 'src/main.l': main('', expression) }, { error: /type mismatch/, reference: expected });
 }
 
 console.log(`stage1 project: ${projects} projects compared against Stage 0, ${commands} commands passed`);

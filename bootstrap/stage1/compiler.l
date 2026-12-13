@@ -42,6 +42,8 @@ namespace opcode {
     pub const int Branch = 17;
     pub const int Call = 18;
     pub const int Return = 19;
+    pub const int ToByte = 29;
+    pub const int ToInt = 30;
 }
 
 namespace type_tag {
@@ -262,6 +264,17 @@ int compile_expression(int id, int depth) {
     if (node.kind == expressions::kind::Bool) return constant(node.value, type_tag::Bool, node);
     if (node.kind == expressions::kind::Name) return lower_name(id, node);
     if (node.kind == expressions::kind::Call) return compile_call(node, depth);
+    if (node.kind == expressions::kind::Convert) {
+        int value = compile_expression(node.left, depth + 1);
+        if (!ok()) return -1;
+        int type = scalar::conversion(node.op, value_type(value));
+        if (type == type_tag::Void) { reject(Error::Type, node); return -1; }
+        int code = opcode::ToInt;
+        if (type == scalar::Byte) code = opcode::ToByte;
+        int result = register(type, node);
+        if (instruction(code, result, value, 0, 0, node) == -1) return -1;
+        return result;
+    }
     if (node.kind == expressions::kind::Unary) {
         int type = type_tag::Int;
         int code = opcode::Neg;
