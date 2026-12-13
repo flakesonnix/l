@@ -5,7 +5,7 @@ import l.compiler.expressions as expressions;
 
 pub enum Error { None, Source, Unsupported, Name, Type, Limit, Internal, Duplicate, Entry,
                  Arity, NotCallable, Private, Import, Immutable, Constant, Cycle, Overflow, Division, ByteRange,
-                 StringLimit, StringProperty, StringBounds, Intrinsic, VoidBinding };
+                 StringLimit, StringProperty, StringBounds, Intrinsic, VoidBinding, LoopControl, MissingReturn };
 pub struct Diagnostic { Error kind; int start; int length; int line; int column; };
 
 static Error failure = Error::None;
@@ -59,6 +59,8 @@ pub string message(Error error) {
         case Error::StringBounds: return "invalid constant expression: string index out of bounds";
         case Error::Intrinsic: return "extern requires a supported public std.io signature";
         case Error::VoidBinding: return "void initializer requires an unannotated discard binding (let _)";
+        case Error::LoopControl: return "break or continue outside a loop";
+        case Error::MissingReturn: return "non-void body may fall through without returning";
         default: return "compiler error";
     }
 }

@@ -111,6 +111,10 @@ static int binding_heads[name_buckets];
 static int binding_buckets[expressions::max_nodes];
 static int binding_links[expressions::max_nodes];
 static int binding_count = 0;
+static int scope_start = 0;
+static int breaks[expressions::max_depth];
+static int continues[expressions::max_depth];
+static int loop_count = 0;
 
 int register(int type, expressions::Node at) {
     if (!ok()) return -1;
@@ -429,6 +433,197 @@ int compile_expression(int id, int depth) {
     return -1;
 }
 
+int pc() { return code_count - code_starts[current_function]; }
+
+int begin_loop() {
+    int level = loop_count++;
+    breaks[level] = -1;
+    continues[level] = -1;
+    return level;
+}
+
+void patch_jumps(int head, int destination) {
+    while (head != -1) {
+        int next = operands_a[head];
+        operands_a[head] = destination;
+        head = next;
+    }
+}
+
+void end_loop(int level, int step) {
+    patch_jumps(breaks[level], pc());
+    patch_jumps(continues[level], step);
+    loop_count--;
+}
+
+bool scoped_statement(int id, int depth) {
+    int saved = binding_count;
+    int start = scope_start;
+    scope_start = saved;
+    bool falls = compile_statement(id, depth);
+    restore_bindings(saved);
+    scope_start = start;
+    return falls;
+}
+
+// Check dead tails as ordinary source, then discard their tentative IR and
+// pending loop jumps. The verifier must not see unreachable SSA definitions.
+void check_dead_tail(int item, int depth) {
+    int saved_code = code_count;
+    int saved_registers = register_count;
+    int saved_slots = slot_count;
+    int saved_arguments = argument_count;
+    int level = loop_count - 1;
+    int saved_break = -1;
+    int saved_continue = -1;
+    if (level >= 0) { saved_break = breaks[level]; saved_continue = continues[level]; }
+    for (int id = item; id != -1 && ok(); id = expressions::node(id).next) compile_statement(id, depth);
+    if (level >= 0) { breaks[level] = saved_break; continues[level] = saved_continue; }
+    code_count = saved_code;
+    register_count = saved_registers;
+    slot_count = saved_slots;
+    argument_count = saved_arguments;
+}
+
+bool compile_while(expressions::Node node, int depth) {
+    int start = pc();
+    int condition = compile_expression(node.left, depth + 1);
+    if (!ok()) return false;
+    if (value_type(condition) != type_tag::Bool) { reject(Error::Type, expressions::node(node.left)); return false; }
+    int branch = instruction(opcode::Branch, no_register, condition, pc() + 1, 0, node);
+    if (!ok()) return false;
+    int level = begin_loop();
+    bool falls = scoped_statement(node.right, depth + 1);
+    if (falls) instruction(opcode::Jump, no_register, start, 0, 0, node);
+    end_loop(level, start);
+    operands_c[branch] = pc();
+    return true;
+}
+
+bool compile_range(expressions::Node node, int depth) {
+    expressions::Node bounds = expressions::node(node.left);
+    int lower = compile_expression(bounds.left, depth + 1);
+    if (!ok()) return false;
+    if (value_type(lower) != type_tag::Int) { reject(Error::Type, expressions::node(bounds.left)); return false; }
+    int upper = compile_expression(bounds.right, depth + 1);
+    if (!ok()) return false;
+    if (value_type(upper) != type_tag::Int) { reject(Error::Type, expressions::node(bounds.right)); return false; }
+    int saved = binding_count;
+    int index = slot(type_tag::Int, bounds);
+    if (!ok()) return false;
+    instruction(opcode::Store, index, lower, 0, 0, bounds);
+    bind_local(bounds, index, type_tag::Int);
+
+    int start = pc();
+    int current = register(type_tag::Int, bounds);
+    instruction(opcode::Load, current, index, 0, 0, bounds);
+    // The upper bound is expressed by a dominating, unchanged SSA register.
+    int condition = register(type_tag::Bool, node);
+    instruction(opcode::Less, condition, current, upper, 0, node);
+    int branch = instruction(opcode::Branch, no_register, condition, pc() + 1, 0, node);
+    if (!ok()) { restore_bindings(saved); return false; }
+
+    int level = begin_loop();
+    bool falls = scoped_statement(node.right, depth + 1);
+    int step = pc();
+    if (ok() && (falls || continues[level] != -1)) {
+        int value = register(type_tag::Int, bounds);
+        instruction(opcode::Load, value, index, 0, 0, bounds);
+        int one = constant(1, type_tag::Int, bounds);
+        int incremented = register(type_tag::Int, bounds);
+        instruction(opcode::Add, incremented, value, one, 0, bounds);
+        instruction(opcode::Store, index, incremented, 0, 0, bounds);
+        instruction(opcode::Jump, no_register, start, 0, 0, node);
+    }
+    end_loop(level, step);
+    operands_c[branch] = pc();
+    restore_bindings(saved);
+    return true;
+}
+
+bool compile_statement(int id, int depth) {
+    if (!ok()) return false;
+    expressions::Node node = expressions::node(id);
+    if (depth >= expressions::max_depth) { reject(Error::Limit, node); return false; }
+    if (node.kind == expressions::kind::Block) {
+        int saved = binding_count;
+        int start = scope_start;
+        scope_start = saved;
+        bool falls = true;
+        for (int item = node.left; item != -1 && ok(); item = expressions::node(item).next) {
+            if (!falls) { check_dead_tail(item, depth + 1); break; }
+            falls = compile_statement(item, depth + 1);
+        }
+        restore_bindings(saved);
+        scope_start = start;
+        return falls;
+    }
+    if (node.kind == expressions::kind::Variable) {
+        expressions::Node binding = expressions::node(node.left);
+        int value = compile_expression(binding.left, depth + 1);
+        if (!ok()) return false;
+        int type = value_type(value);
+        if (binding.right != -1 && scalar::annotation(binding.right) != type) {
+            reject(Error::Type, binding);
+            return false;
+        }
+        if (!ok()) return false;
+        if (type == type_tag::Void) { reject(Error::Type, binding); return false; }
+        if (find_local(binding) >= scope_start) { reject(Error::Duplicate, binding); return false; }
+        int variable = slot(type, binding);
+        if (!ok()) return false;
+        instruction(opcode::Store, variable, value, 0, 0, binding);
+        bind_local(binding, variable, type);
+        return true;
+    }
+    if (node.kind == expressions::kind::Statement) {
+        if (node.left != -1) compile_expression(node.left, depth + 1);
+        return true;
+    }
+    if (node.kind == expressions::kind::Return) {
+        int value = no_register;
+        if (node.left != -1) value = compile_expression(node.left, depth + 1);
+        if (!ok()) return false;
+        int type = function_results[current_function];
+        if (value_type(value) != type || (type == type_tag::Void && node.left != -1)) {
+            reject(Error::Type, node);
+            return false;
+        }
+        instruction(opcode::Return, no_register, value, 0, 0, node);
+        return false;
+    }
+    if (node.kind == expressions::kind::Guard) {
+        int condition = compile_expression(node.left, depth + 1);
+        if (!ok()) return false;
+        if (value_type(condition) != type_tag::Bool) { reject(Error::Type, expressions::node(node.left)); return false; }
+        int branch = instruction(opcode::Branch, no_register, condition, pc() + 1, 0, node);
+        if (!ok()) return false;
+        expressions::Node arms = expressions::node(node.right);
+        bool yes = scoped_statement(arms.left, depth + 1);
+        int jump = -1;
+        if (yes && arms.right != -1) jump = instruction(opcode::Jump, no_register, 0, 0, 0, node);
+        operands_c[branch] = pc();
+        if (arms.right == -1) return true;
+        bool no = scoped_statement(arms.right, depth + 1);
+        if (jump != -1) operands_a[jump] = pc();
+        return yes || no;
+    }
+    if (node.kind == expressions::kind::While) return compile_while(node, depth);
+    if (node.kind == expressions::kind::Range) return compile_range(node, depth);
+    if (node.kind == expressions::kind::Break || node.kind == expressions::kind::Continue) {
+        if (loop_count == 0) { reject(Error::LoopControl, node); return false; }
+        int level = loop_count - 1;
+        if (node.kind == expressions::kind::Break) {
+            breaks[level] = instruction(opcode::Jump, no_register, breaks[level], 0, 0, node);
+        } else {
+            continues[level] = instruction(opcode::Jump, no_register, continues[level], 0, 0, node);
+        }
+        return false;
+    }
+    reject(Error::Internal, node);
+    return false;
+}
+
 bool is_main(expressions::Node name) {
     return name.length == 4 &&
         lexer::source_byte(name.start) == 109 &&
@@ -582,9 +777,16 @@ void compile_body(int function) {
         parameter = name.next;
     }
     int body = function_bodies[function];
+    expressions::Node at = expressions::node(body);
+    if (at.kind == expressions::kind::Block) {
+        bool falls = compile_statement(body, 0);
+        if (!ok() || !falls) return;
+        if (function_results[function] != type_tag::Void) reject(Error::MissingReturn, at);
+        else instruction(opcode::Return, no_register, no_register, 0, 0, at);
+        return;
+    }
     int value = compile_expression(body, 0);
     if (!ok()) return;
-    expressions::Node at = expressions::node(body);
     if (value_type(value) != function_results[function]) { reject(Error::Type, at); return; }
     instruction(opcode::Return, no_register, value, 0, 0, at);
 }
@@ -594,6 +796,8 @@ void reset() {
     code_count = 0; register_count = 0; slot_count = 0; argument_count = 0;
     function_count = 0; parameter_starts[0] = 0; entry = -1;
     current_module = -1;
+    loop_count = 0;
+    scope_start = 0;
     symbols::reset();
     values::reset();
     strings::reset();

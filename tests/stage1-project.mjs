@@ -565,6 +565,30 @@ pair('stream-all-bytes', {
     'pub void pairs(int n){for(int i=0;i<n;i++){io::write_byte(byte(io::read_byte()));io::write_byte(byte(io::read_byte()));}io::write_string("");}',
   ],
 }, { ...ioProject, input: bytes, stdout: bytes });
+const echoInput = Buffer.concat(Array.from({ length: 16 }, () => bytes));
+pair('stream-loop-until-eof', {
+  'src/main.l': [
+    'module app.main; import std.io as io; import app.message as message;',
+    `pub let main = fn(): int => do {
+    io::write_error(message::get());
+    var next = io::read_byte();
+    while next != -1: do {
+        io::write_byte(byte(next));
+        next = io::read_byte();
+    }
+    if (io::read_byte() != -1) return 1;
+    return 42;
+};`,
+    `int main(){io::write_error(message::get());int next=io::read_byte();
+while(next!=-1){io::write_byte(byte(next));next=io::read_byte();}
+if(io::read_byte()!=-1)return 1;return 42;}`,
+  ],
+  'src/message.l': [
+    'module app.message;',
+    String.raw`let text = "binary\0echo"; pub let get = fn(): string => text;`,
+    String.raw`const string text="binary\0echo"; pub string get(){return text;}`,
+  ],
+}, { ...ioProject, input: echoInput, stdout: echoInput, stderr: Buffer.from('binary\0echo') });
 pair('stream-eof', {
   'src/main.l': [
     'module app.main; import std.io as io;',
@@ -636,5 +660,87 @@ for (const declaration of ['extern int read_byte();', 'pub extern string read_by
     dependencies: ioDependencies, error, reference: /extern declarations must be public|unsupported std.io intrinsic declaration/,
   });
 }
+
+function control(name, modern, legacy, options) {
+  return pair(name, {
+    'src/main.l': ['module app.main;', `pub let main = fn(): int => do {${modern}};`, `int main(){${legacy}}`],
+  }, options);
+}
+control('while-continue-rechecks-condition',
+  `var n: int = 0; var total = 0;
+while (n < 10): do {
+    n = n + 1;
+    if (n == 2) continue;
+    if (n == 5) break;
+    total = total + n;
+}
+return total + 34;`,
+  `int n=0;int total=0;while(n<10){n=n+1;if(n==2)continue;if(n==5)break;total=total+n;}return total+34;`);
+control('range-bounds-once-before-binding',
+  `var i = 0; var sum = 0;
+for i in (i = i + 1)..(i = i + 3): do { sum = sum + i; }
+if (i == 4) return sum + 36;
+return 0;`,
+  `int i=0;int sum=0;int start=(i=i+1);int end=(i=i+3);
+for(int i=start;i<end;i=i+1){sum=sum+i;}if(i==4)return sum+36;return 0;`);
+control('range-end-unaffected-by-local-mutation',
+  'var end=6;var sum=0;for i in 0..end: do {end=0;sum=sum+7;}return sum;',
+  'int end=6;int upper=end;int sum=0;for(int i=0;i<upper;i++){end=0;sum=sum+7;}return sum;');
+control('nested-break-continue-and-shadowing',
+  `var i = 40; var score = 0; var rounds = 0;
+while rounds < 2: do {
+    rounds = rounds + 1;
+    for i in 0..5: do {
+        if (i == 1) continue;
+        if (i == 3) break;
+        { var sample = i; score = score + sample; }
+    }
+}
+return i + score - 2;`,
+  `int i=40;int score=0;int rounds=0;while(rounds<2){rounds=rounds+1;
+for(int i=0;i<5;i++){if(i==1)continue;if(i==3)break;{int sample=i;score=score+sample;}}}return i+score-2;`);
+control('range-continue-is-only-incoming-step-edge',
+  'for i in 0..3: do {if (i == 2) return 42; else continue;} return 0;',
+  'for(int i=0;i<3;i++){if(i==2)return 42;else continue;}return 0;');
+control('range-empty-reversed-and-int-max',
+  `var n = 0; for i in 5..2: do { return 0; } for i in 0..0: do {return 1;}
+for i in 2147483646..2147483647: do {n=n+1;}
+for i in -3..-1: do {n=n+1;} return n+39;`,
+  `int n=0;for(int i=5;i<2;i++)return 0;for(int i=0;i<0;i++)return 1;
+for(int i=2147483646;i<2147483647;i++){n=n+1;}
+for(int i=-3;i< -1;i++){n=n+1;}return n+39;`);
+control('mutable-induction-local',
+  'var n=0;for i in 0..4: do {n=n+21;i=i+1;}return n;',
+  'int n=0;for(int i=0;i<4;i++){n=n+21;i=i+1;}return n;');
+control('range-increment-overflow',
+  'for i in 0..1: do {i=2147483647;continue;}return 42;',
+  'for(int i=0;i<1;i++){i=2147483647;continue;}return 42;', { trap: /integer overflow/ });
+for (const [name, modern, legacy, error, reference] of [
+  ['break-outside-loop', 'break;return 42;', 'break;return 42;', /outside a loop/, /break.*(loop|switch)/],
+  ['continue-outside-loop', 'continue;return 42;', 'continue;return 42;', /outside a loop/, /continue.*loop/],
+  ['while-condition-type', 'while 1: do {} return 42;', 'while(1){}return 42;', /type mismatch/, /expected bool, got int/],
+  ['range-upper-bound-type', 'for i in 0..false: do {} return 42;', 'int upper=false;for(int i=0;i<upper;i++){}return 42;',
+    /type mismatch/, /expected int, got bool/],
+  ['range-variable-out-of-scope', 'for i in 0..2: do {} return i;', 'for(int i=0;i<2;i++){}return i;',
+    /unknown binding/, /unknown local variable/],
+  ['loop-local-out-of-scope', 'while false: do {var a=42;} return a;', 'while(false){int a=42;}return a;',
+    /unknown binding/, /unknown local variable/],
+  ['var-same-block-duplicate', 'var a=1;var a=42;return a;', 'int a=1;int a=42;return a;',
+    /duplicate binding/, /duplicate local/],
+  ['do-body-missing-return', 'if (true) return 42;', 'if(true)return 42;',
+    /fall through/, /return/],
+]) {
+  control(name, modern, legacy, { error, reference });
+}
+
+const echoArtifact = resolve(work, 'echo-example.lbc');
+const echo = run(process.execPath, [adapter, '--vm', vm, '--driver', driver,
+  '--manifest', resolve(root, 'examples/new_project/package.json'), 'app.echo'], 0);
+assert.equal(echo.stderr.length, 0);
+writeFileSync(echoArtifact, echo.stdout);
+run(vm, ['check', echoArtifact], 0);
+const echoRun = run(vm, ['run', echoArtifact], 0, { input: echoInput });
+assert.deepEqual(echoRun.stdout, echoInput);
+assert.equal(echoRun.stderr.toString(), 'Hello from L\n');
 
 console.log(`stage1 project: ${projects} projects compared against Stage 0, ${commands} commands passed`);

@@ -39,6 +39,8 @@ immutable module-level values of those types, including imported values and
 forward references. Conversions between `int` and `byte` are explicit. Strings
 reuse the bytecode literal pool and support equality, byte length and indexing.
 Stage 1 projects can also explicitly import `std.io` for binary-safe stream I/O.
+Imperative `fn` bodies support local `var`, `while`, half-open integer ranges
+and scoped `break`/`continue`. Stage 0's source grammar is unchanged.
 Module/namespace files also accept provisional `[pub] let name: Type = value;`
 bindings, with optional annotations and no `in` body.
 Provisional `[pub] type Name = Type;` declarations accept the same recursive type

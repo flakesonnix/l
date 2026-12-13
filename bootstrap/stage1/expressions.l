@@ -33,6 +33,16 @@ namespace kind {
     pub const int Parameter = 22;
     pub const int TypeField = 23;
     pub const int List = 24;
+    pub const int Block = 25;
+    pub const int Variable = 26;
+    pub const int While = 27;
+    pub const int Range = 28;
+    pub const int RangeBounds = 29;
+    pub const int Return = 30;
+    pub const int Break = 31;
+    pub const int Continue = 32;
+    pub const int Statement = 33;
+    pub const int Guard = 34;
 }
 
 namespace type_kind {
@@ -76,7 +86,7 @@ pub enum Error { None, Lexical, ExpectedExpression, ExpectedName, ExpectedOpen,
                  ExpectedClose, TrailingInput, TooDeep, TooManyNodes,
                  ExpectedAssign, ExpectedSemicolon, ExpectedIn, ExpectedType,
                  ExpectedThen, ExpectedElse, ExpectedParameters, ExpectedColon, ExpectedArrow,
-                 ExpectedTypeSemicolon };
+                 ExpectedTypeSemicolon, ExpectedBlock, ExpectedRange, ExpectedDo };
 pub struct Diagnostic {
     Error kind;
     lexer::Error lexical;
@@ -447,6 +457,89 @@ int if_expression(lexer::Token at) {
     return result;
 }
 
+// Imperative bodies share this arena and recursion budget with the expressions
+// they contain. Legacy function/statement ASTs remain separate.
+int do_block() {
+    lexer::Token at = look();
+    expect(lexer::Kind::LeftBrace, Error::ExpectedBlock);
+    int block = make_node(kind::Block, op::None, at, -1, -1);
+    int last = -1;
+    while (failure == Error::None && current_kind != lexer::Kind::RightBrace && current_kind != lexer::Kind::End) {
+        int next = do_statement();
+        if (next == -1) return -1;
+        if (last == -1) lefts[block] = next;
+        else nexts[last] = next;
+        last = next;
+    }
+    expect(lexer::Kind::RightBrace, Error::ExpectedClose);
+    if (failure != Error::None) return -1;
+    return block;
+}
+
+int loop_block() {
+    expect(lexer::Kind::Colon, Error::ExpectedColon);
+    expect(lexer::Kind::Do, Error::ExpectedDo);
+    return do_block();
+}
+
+int do_item() {
+    lexer::Token at = look();
+    if (current_kind == lexer::Kind::LeftBrace) return do_block();
+    if (take(lexer::Kind::Var)) {
+        int binding = parse_binding();
+        return make_node(kind::Variable, op::None, at, binding, -1);
+    }
+    if (take(lexer::Kind::While)) {
+        int condition = expression(1);
+        int body = loop_block();
+        return make_node(kind::While, op::None, at, condition, body);
+    }
+    if (take(lexer::Kind::For)) {
+        lexer::Token name = look();
+        expect(lexer::Kind::Name, Error::ExpectedName);
+        expect(lexer::Kind::In, Error::ExpectedIn);
+        int start = expression(1);
+        expect(lexer::Kind::Range, Error::ExpectedRange);
+        int end = expression(1);
+        int bounds = make_node(kind::RangeBounds, op::None, name, start, end);
+        int body = loop_block();
+        return make_node(kind::Range, op::None, at, bounds, body);
+    }
+    if (take(lexer::Kind::If)) {
+        expect(lexer::Kind::LeftParen, Error::ExpectedOpen);
+        int condition = expression(1);
+        expect(lexer::Kind::RightParen, Error::ExpectedClose);
+        int yes = do_statement();
+        int no = -1;
+        if (take(lexer::Kind::Else)) no = do_statement();
+        int arms = make_node(kind::Branches, op::None, at, yes, no);
+        return make_node(kind::Guard, op::None, at, condition, arms);
+    }
+    if (take(lexer::Kind::Return)) {
+        int value = -1;
+        if (current_kind != lexer::Kind::Semicolon) value = expression(1);
+        expect(lexer::Kind::Semicolon, Error::ExpectedSemicolon);
+        return make_node(kind::Return, op::None, at, value, -1);
+    }
+    if (take(lexer::Kind::Break) || take(lexer::Kind::Continue)) {
+        int tag = kind::Break;
+        if (at.kind == lexer::Kind::Continue) tag = kind::Continue;
+        expect(lexer::Kind::Semicolon, Error::ExpectedSemicolon);
+        return make_node(tag, op::None, at, -1, -1);
+    }
+    int value = -1;
+    if (current_kind != lexer::Kind::Semicolon) value = expression(1);
+    expect(lexer::Kind::Semicolon, Error::ExpectedSemicolon);
+    return make_node(kind::Statement, op::None, at, value, -1);
+}
+
+int do_statement() {
+    if (failure != Error::None || !enter()) return -1;
+    int result = do_item();
+    leave();
+    return result;
+}
+
 int function_expression(lexer::Token at) {
     int result = make_node(kind::Function, op::None, at, -1, -1);
     expect(lexer::Kind::LeftParen, Error::ExpectedParameters);
@@ -471,7 +564,12 @@ int function_expression(lexer::Token at) {
     expect(lexer::Kind::Colon, Error::ExpectedColon);
     int type = annotated_type();
     expect(lexer::Kind::Arrow, Error::ExpectedArrow);
-    int body = expression(1);
+    int body = -1;
+    if (take(lexer::Kind::Do)) {
+        if (current_kind != lexer::Kind::LeftBrace) reject(Error::ExpectedBlock, look());
+        else body = do_statement();
+    }
+    else body = expression(1);
     int signature = make_node(kind::Signature, op::None, separator, type, body);
     if (failure != Error::None) return -1;
     lefts[result] = first;
@@ -664,6 +762,9 @@ pub string error_message(Error error) {
         case Error::ExpectedClose: return "expected closing delimiter";
         case Error::TrailingInput: return "unexpected token after expression";
         case Error::TooDeep: return "expression nesting exceeds 48";
+        case Error::ExpectedBlock: return "expected '{' after do";
+        case Error::ExpectedRange: return "expected '..' between range bounds";
+        case Error::ExpectedDo: return "expected do after loop header";
         case Error::TooManyNodes: return "expression exceeds 2048 AST nodes";
         case Error::ExpectedAssign: return "expected '=' after binding";
         case Error::ExpectedSemicolon: return "expected ';' after binding";

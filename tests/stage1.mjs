@@ -25,7 +25,7 @@ const quote = value => `"${[...bytes(value)].map(byte => `\\x${byte.toString(16)
 const keywords = new Map([
   'int', 'bool', 'void', 'auto', 'const', 'true', 'false', 'if', 'else', 'while', 'for',
   'return', 'module', 'break', 'continue', 'switch', 'case', 'default', 'import', 'as',
-  'pub', 'namespace', 'static', 'using', 'struct', 'enum', 'byte', 'string', 'extern', 'let', 'in', 'then', 'fn', 'type',
+  'pub', 'namespace', 'static', 'using', 'struct', 'enum', 'byte', 'string', 'extern', 'let', 'in', 'then', 'fn', 'type', 'do', 'var',
 ].map(word => [word, word[0].toUpperCase() + word.slice(1)]));
 const singles = Object.fromEntries([...('{}()[];:,.+-*/%!<>=')].map((value, index) => [value, [
   'LeftBrace', 'RightBrace', 'LeftParen', 'RightParen', 'LeftBracket', 'RightBracket',
@@ -33,7 +33,7 @@ const singles = Object.fromEntries([...('{}()[];:,.+-*/%!<>=')].map((value, inde
   'Bang', 'Less', 'Greater', 'Assign',
 ][index]]));
 const pairs = { '==': 'Equal', '!=': 'NotEqual', '<=': 'LessEqual', '>=': 'GreaterEqual',
-  '&&': 'And', '||': 'Or', '++': 'Increment', '--': 'Decrement', '::': 'Scope', '=>': 'Arrow' };
+  '&&': 'And', '||': 'Or', '++': 'Increment', '--': 'Decrement', '::': 'Scope', '=>': 'Arrow', '..': 'Range' };
 function position(source, start) {
   const prefix = source.subarray(0, start).toString('latin1');
   return { line: prefix.split('\n').length, column: start - prefix.lastIndexOf('\n') };
@@ -92,6 +92,7 @@ good('replacement keyword trivia', 'let/**/in;let(in)\nlet\tin\r\n"let in" // le
 good('conditional keyword boundaries and trivia', 'then then0 then_ _then Then THEN thenx xthen /* then */ "then"\nif/**/a\tthen//branch\n b else c');
 good('function keyword and arrow boundaries', 'fn fn0 fn_ _fn Fn FN fnx xfn => ==> >=> ===> = > /* fn => */ "fn =>"\nfn/**/()=>0');
 good('type keyword boundaries and trivia', 'type type0 type_ _type Type TYPE typex xtype /* type */ "type"\ntype/**/Item\t=\r\n[int];');
+good('loop keyword and range boundaries', 'var do do_ _do Do VAR var0 0..2 -1..end ... . .');
 for (const name of ['constructor', '__defineGetter__', '__defineSetter__', 'hasOwnProperty',
   '__lookupGetter__', '__lookupSetter__', 'isPrototypeOf', 'propertyIsEnumerable',
   'toString', 'valueOf', '__proto__', 'toLocaleString']) {
@@ -181,16 +182,19 @@ function runBatch(batch) {
   const cases = [];
   for (const [index, fixture] of batch.entries()) {
     const tokens = [...fixture.tokens, fixture.tokens.at(-1), fixture.tokens.at(-1)];
+    // Keep self-tokenization of large compiler sources within the VM budget.
+    // Small fixtures still exercise rewind and replay in the same execution.
+    const passes = tokens.length > 4000 ? 1 : 2;
     const chunks = [];
-    for (let at = 0; at < tokens.length; at += 24) {
+    for (let at = 0; at < tokens.length; at += 36) {
       const name = `check_${index}_${at}`;
-      functions.push(`bool ${name}() {\n${tokens.slice(at, at + 24).map(token =>
+      functions.push(`bool ${name}() {\n${tokens.slice(at, at + 36).map(token =>
         `if (!expect(lexer::Kind::${token.kind},${token.start},${token.length},${token.line},${token.column},${token.magnitude},lexer::Error::${token.error},${quote(token.text)})) return false;`).join('\n')}\nreturn true;}`);
       chunks.push(`if (!${name}()) return false;`);
     }
     functions.push(`bool case_${index}() {
       if (!load(${quote(fixture.input)})) return false;
-      for (int pass = 0; pass < 2; pass++) {
+      for (int pass = 0; pass < ${passes}; pass++) {
         lexer::rewind();
         ${chunks.join('\n')}
         if (lexer::append(byte(65))) return false;
@@ -198,7 +202,7 @@ function runBatch(batch) {
       return true;
     }`);
     cases.push(`if (!case_${index}()) return ${index + 1};`);
-    tokenChecks += tokens.length * 4;
+    tokenChecks += tokens.length * passes * 2;
   }
   const source = resolve(work, 'main.l'), output = resolve(work, 'model.lbc');
   writeFileSync(source, `module tests.main;\nimport l.compiler.lexer as lexer;\n${helpers}\n${functions.join('\n')}\nint main(){${cases.join('\n')}return 0;}\n`);
@@ -227,7 +231,7 @@ if (batch.length) runBatch(batch);
 
 // Stage 1's new keyword tags do not reserve identifiers in the Stage 0 compiler.
 const legacySource = resolve(work, 'legacy_keywords.l'), legacyOutput = resolve(work, 'legacy_keywords.lbc');
-writeFileSync(legacySource, 'module tests.legacy_keywords; int type(int in){return in;} int fn(int in){return type(in);} int then(int in){return fn(in);} int let(int in){return then(in);} int main(){return let(42);}\n');
+writeFileSync(legacySource, 'module tests.legacy_keywords; int type(int in){return in;} int fn(int in){return type(in);} int then(int in){return fn(in);} int let(int in){return then(in);} int do(int var){return let(var);} int main(){return do(42);}\n');
 command(42, ['run', legacySource, '--manifest', manifest]);
 command(0, ['compile', legacySource, '--manifest', manifest, '-o', legacyOutput]);
 command(0, ['check', legacyOutput]);

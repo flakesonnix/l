@@ -13,7 +13,7 @@ pub enum Kind {
     Bang, Less, Greater, Assign, Equal, NotEqual, LessEqual, GreaterEqual,
     And, Or, Increment, Decrement, Scope,
     // Replacement-syntax tokens; existing token tags remain unchanged.
-    Let, In, Then, Fn, Arrow, Type
+    Let, In, Then, Fn, Arrow, Type, Do, Var, Range
 };
 
 pub enum Error {
@@ -137,7 +137,10 @@ Kind keyword() {
             if (word("continue")) return Kind::Continue;
             if (word("case")) return Kind::Case;
             break;
-        case 100: if (word("default")) return Kind::Default; break;
+        case 100:
+            if (word("default")) return Kind::Default;
+            if (word("do")) return Kind::Do;
+            break;
         case 101:
             if (word("else")) return Kind::Else;
             if (word("enum")) return Kind::Enum;
@@ -171,7 +174,10 @@ Kind keyword() {
             if (word("type")) return Kind::Type;
             break;
         case 117: if (word("using")) return Kind::Using; break;
-        case 118: if (word("void")) return Kind::Void; break;
+        case 118:
+            if (word("void")) return Kind::Void;
+            if (word("var")) return Kind::Var;
+            break;
         case 119: if (word("while")) return Kind::While; break;
     }
     return Kind::Name;
@@ -231,6 +237,7 @@ Kind pair(int first, int second) {
     if (first == 43 && second == 43) return Kind::Increment;
     if (first == 45 && second == 45) return Kind::Decrement;
     if (first == 58 && second == 58) return Kind::Scope;
+    if (first == 46 && second == 46) return Kind::Range;
     return Kind::Invalid;
 }
 

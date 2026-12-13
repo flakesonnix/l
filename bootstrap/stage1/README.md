@@ -32,7 +32,7 @@ It is a breaking source migration, not a permanent dual grammar. The complete
 replacement grammar is not finalized or implemented; these expression and
 file-binding/type-declaration slices are syntax-checked, with the narrow executable
 slice below producing bytecode.
-`let`/`in`/`then`/`fn`/`type` are reserved in Stage 1 input, including in identifier
+`let`/`in`/`then`/`fn`/`type`/`do`/`var` are reserved in Stage 1 input, including in identifier
 positions; Stage 0 still accepts them as ordinary identifiers.
 
 Static typing, eager left-to-right evaluation and the normative
@@ -1027,6 +1027,9 @@ condition and branches of the same type; only the selected branch executes.
 Local `int`, `bool`, `byte` and `string` annotations are optional. Local bindings are
 sequential and can shadow earlier names.
 
+Function bodies can also use `=> do { ... }` with local `var`, `return`,
+and [loops](#imperative-bodies-and-loops).
+
 `byte(n)` narrows an `int` to 0..255; `int(b)` widens a `byte` without loss.
 There are no implicit or same-type conversions. A runtime narrowing outside
 that range traps using the existing `byte.checked` opcode. Same-type byte
@@ -1046,6 +1049,43 @@ Arithmetic uses the existing checked opcodes, so overflow, division by zero and
 first slots of each function, followed by slots for locals and conditional
 merges. Output uses the established bytecode verifier and VM without format
 changes. The driver itself is still compiled by Stage 0, not self-hosted.
+
+### Imperative bodies and loops
+
+```l
+pub let main = fn(): int => do {
+    var total: int = 0;
+    for i in 0..10: do {
+        if (i == 6) break;
+        if (i == 0) continue;
+        total = total + i;
+    }
+    while total < 42: do {
+        total = total + 1;
+    }
+    return total;
+};
+```
+
+`var name[: Type] = expression;` declares an initialized mutable local.
+The type is inferred if omitted. A block can shadow outer names, but duplicate
+names in the same block are rejected. Existing `let/in` expressions still work
+as before. `do` bodies support nested blocks, `if (condition) statement` with
+optional `else`, and expression statements such as assignments and I/O calls.
+Non-`void` functions must return a value on every path; a loop alone is not
+proof of a return. A `void` body can fall through or use `return;`.
+
+`while condition: do { ... }` reevaluates a `bool` condition on every pass.
+`for name in start..end: do { ... }` evaluates both `int` bounds once, left to
+right, before introducing the fresh mutable loop variable. It visits the
+half-open interval `start <= name < end`; an empty or reversed interval runs
+zero times. The increment uses checked integer arithmetic.
+
+`break` and `continue` apply to the innermost loop. `continue` returns to the
+condition in a `while`, or to the increment in a range loop. Loop bodies have
+their own scope, and range variables are not visible after the loop. Both forms
+require braces after `do`. These constructs reuse existing slots and 1.9
+branch/jump instructions. Stage 0 and its grammar are unchanged.
 
 ### Module-level values
 
@@ -1151,9 +1191,10 @@ printf 'abc\n' | ./build/l run build/new-echo.lbc
 ```
 
 The [echo example](../../examples/new_project/echo.l) imports a string and
-function from another module, sends its greeting to stderr, and copies up
-to 64 input bytes unchanged to stdout. The cap keeps the recursive example
-within the VM's call-depth limit.
+function from another module, sends its greeting to stderr, and copies input
+bytes unchanged to stdout until EOF. It uses `while`, not recursion, so it
+has no program-imposed byte cap. The existing VM instruction budget still
+applies.
 
 ## Limits and verification
 

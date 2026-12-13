@@ -548,10 +548,10 @@ for (const [input, error, marker] of [
   ['[,]', 'ExpectedExpression', ','], ['[1,,2]', 'ExpectedExpression', ',2'],
   ['[1 2]', 'ExpectedClose', '2'], ['[1;2]', 'ExpectedClose', ';'], ['[1}', 'ExpectedClose', '}'],
   ['[1,2)', 'ExpectedClose', ')'], ['[1],', 'TrailingInput', ','], ['[1][]', 'ExpectedExpression', ']'],
-  ['[for]', 'ExpectedExpression', 'for'], ['[...x]', 'ExpectedExpression', '.'],
+  ['[for]', 'ExpectedExpression', 'for'], ['[...x]', 'ExpectedExpression', '..'],
 ]) {
   const start = marker ? marker === ']' ? input.lastIndexOf(marker) : input.indexOf(marker) : input.length;
-  bad(input, error, start, marker === 'for' ? 3 : marker ? 1 : 0);
+  bad(input, error, start, marker === 'for' || marker === '..' ? marker.length : marker ? 1 : 0);
 }
 for (const [input, error, marker] of [
   ['let x:[', 'ExpectedType', ''], ['let x:[]=[]; in x', 'ExpectedType', ']'],
