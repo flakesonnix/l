@@ -12,6 +12,7 @@ import l.compiler.symbols as symbols;
 import l.compiler.values as values;
 import l.compiler.scalar as scalar;
 import l.compiler.strings as strings;
+import l.compiler.intrinsics as intrinsics;
 
 const int max_functions = functions::max_functions;
 const int max_instructions = 16384;
@@ -73,7 +74,10 @@ static int slot_starts[max_functions + 1];
 static int register_starts[max_functions + 1];
 static int argument_starts[max_functions + 1];
 static int function_symbols[max_functions];
+// Body IDs refer to the expression arena, or to an extern declaration when
+// the corresponding intrinsic opcode is set.
 static int function_bodies[max_functions];
+static int function_intrinsics[max_functions];
 static int function_results[max_functions];
 static int parameter_heads[max_functions];
 static int parameter_starts[max_functions + 1];
@@ -121,6 +125,7 @@ int register(int type, expressions::Node at) {
 }
 
 int value_type(int value) {
+    if (value == no_register) return type_tag::Void;
     return register_types[register_starts[current_function] + value];
 }
 
@@ -249,7 +254,9 @@ int compile_call(expressions::Node call, int depth) {
         argument_registers[start + index] = value;
         id = argument.next;
     }
-    int result = register(function_results[callee], call);
+    int type = function_results[callee];
+    int result = no_register;
+    if (type != type_tag::Void) result = register(type, call);
     if (instruction(opcode::Call, result, callee, start - argument_starts[current_function], count, call) == -1) return -1;
     return result;
 }
@@ -363,6 +370,14 @@ int compile_expression(int id, int depth) {
             int value = compile_expression(binding.left, depth + 1);
             if (!ok()) return -1;
             int declared = value_type(value);
+            if (declared == type_tag::Void) {
+                if (binding.right != -1 || binding.length != 1 || lexer::source_byte(binding.start) != 95) {
+                    reject(Error::VoidBinding, binding);
+                    return -1;
+                }
+                initial = binding.next;
+                continue;
+            }
             if (binding.right != -1) declared = scalar::annotation(binding.right);
             if (!ok()) return -1;
             if (declared != value_type(value)) { reject(Error::Type, binding); return -1; }
@@ -389,8 +404,11 @@ int compile_expression(int id, int depth) {
         int yes = compile_expression(branches.left, depth + 1);
         if (!ok()) return -1;
         int type = value_type(yes);
-        int temporary = slot(type, node);
-        instruction(opcode::Store, temporary, yes, 0, 0, node);
+        int temporary = -1;
+        if (type != type_tag::Void) {
+            temporary = slot(type, node);
+            instruction(opcode::Store, temporary, yes, 0, 0, node);
+        }
         if (!ok()) return -1;
         int jump = instruction(opcode::Jump, no_register, 0, 0, 0, node);
         if (!ok()) return -1;
@@ -398,9 +416,10 @@ int compile_expression(int id, int depth) {
         int no = compile_expression(branches.right, depth + 1);
         if (!ok()) return -1;
         if (value_type(no) != type) { reject(Error::Type, node); return -1; }
-        instruction(opcode::Store, temporary, no, 0, 0, node);
+        if (type != type_tag::Void) instruction(opcode::Store, temporary, no, 0, 0, node);
         if (!ok()) return -1;
         operands_a[jump] = code_count - base;
+        if (type == type_tag::Void) return no_register;
         int result = register(type, node);
         if (!ok()) return -1;
         instruction(opcode::Load, result, temporary, 0, 0, node);
@@ -431,10 +450,47 @@ void check_annotation(int id, int result, int start, int end) {
         item = expressions::node(item).next;
     }
     if (item != -1) { reject(Error::Type, annotation); return; }
-    if (scalar::annotation(annotation.right) != result) reject(Error::Type, expressions::node(annotation.right));
+    if (scalar::result_annotation(annotation.right) != result) reject(Error::Type, expressions::node(annotation.right));
 }
 
-void collect_declaration(functions::Node declaration) {
+expressions::Node extern_name(functions::Node declaration) {
+    return expressions::Node{expressions::kind::Name, expressions::op::None, declaration.name_start,
+        declaration.name_length, declaration.line, declaration.column, 0, 0, -1, -1, -1};
+}
+
+void collect_intrinsic(int id, functions::Node declaration, bool standard_io) {
+    if (!standard_io) {
+        reject_at(Error::Intrinsic, declaration.start, declaration.length, declaration.line, declaration.column);
+        return;
+    }
+    intrinsics::Signature signature = intrinsics::signature(declaration);
+    if (signature.opcode == 0) {
+        reject_at(Error::Intrinsic, declaration.start, declaration.length, declaration.line, declaration.column);
+        return;
+    }
+    expressions::Node name = extern_name(declaration);
+    if (function_count == max_functions) { reject(Error::Limit, name); return; }
+    int end = parameter_starts[function_count];
+    if (signature.parameter != type_tag::Void) {
+        if (end == expressions::max_nodes) { reject(Error::Limit, name); return; }
+        parameter_types[end++] = signature.parameter;
+    }
+    int symbol = symbols::declare(name, symbols::Function, function_count, true);
+    if (!ok()) return;
+    function_symbols[function_count] = symbol;
+    function_results[function_count] = signature.result;
+    function_intrinsics[function_count] = signature.opcode;
+    function_bodies[function_count] = id;
+    parameter_starts[function_count + 1] = end;
+    function_count++;
+}
+
+void collect_declaration(int id, bool standard_io) {
+    functions::Node declaration = functions::node(id);
+    if (declaration.kind == functions::kind::Function && declaration.external) {
+        collect_intrinsic(id, declaration, standard_io);
+        return;
+    }
     if (declaration.kind != functions::kind::Binding) {
         reject_at(Error::Unsupported, declaration.start, declaration.length, declaration.line, declaration.column);
         return;
@@ -449,20 +505,20 @@ void collect_declaration(functions::Node declaration) {
     int symbol = symbols::declare(binding, symbols::Function, function_count, declaration.exported);
     if (!ok()) return;
     expressions::Node signature = expressions::node(function.right);
-    int result = scalar::annotation(signature.left);
+    int result = scalar::result_annotation(signature.left);
     if (!ok()) return;
 
     int start = parameter_starts[function_count];
     int end = start;
-    int id = function.left;
-    while (id != -1) {
-        expressions::Node parameter = expressions::node(id);
+    int parameter_id = function.left;
+    while (parameter_id != -1) {
+        expressions::Node parameter = expressions::node(parameter_id);
         if (end - start == max_frame_slots) { reject(Error::Limit, parameter); return; }
         int type = scalar::annotation(parameter.left);
         if (!ok()) return;
         if (end == expressions::max_nodes) { reject(Error::Limit, parameter); return; }
         parameter_types[end++] = type;
-        id = parameter.next;
+        parameter_id = parameter.next;
     }
     if (binding.right != -1) {
         check_annotation(binding.right, result, start, end);
@@ -477,10 +533,28 @@ void collect_declaration(functions::Node declaration) {
     }
     function_symbols[function_count] = symbol;
     function_results[function_count] = result;
+    function_intrinsics[function_count] = 0;
     function_bodies[function_count] = signature.right;
     parameter_heads[function_count] = function.left;
     parameter_starts[function_count + 1] = end;
     function_count++;
+}
+
+void compile_intrinsic(int function) {
+    expressions::Node at = extern_name(functions::node(function_bodies[function]));
+    int op = function_intrinsics[function];
+    if (op == intrinsics::ReadByte) {
+        int value = register(type_tag::Int, at);
+        instruction(op, value, 0, 0, 0, at);
+        instruction(opcode::Return, no_register, value, 0, 0, at);
+        return;
+    }
+    int type = parameter_types[parameter_starts[function]];
+    int parameter = slot(type, at);
+    int value = register(type, at);
+    instruction(opcode::Load, value, parameter, 0, 0, at);
+    instruction(op, no_register, value, 0, 0, at);
+    instruction(opcode::Return, no_register, no_register, 0, 0, at);
 }
 
 void compile_body(int function) {
@@ -491,6 +565,10 @@ void compile_body(int function) {
     register_starts[function] = register_count;
     argument_starts[function] = argument_count;
 
+    if (function_intrinsics[function] != 0) {
+        compile_intrinsic(function);
+        return;
+    }
     int parameter = parameter_heads[function];
     int first = parameter_starts[function];
     for (int index = first; index < parameter_starts[function + 1]; index++) {
@@ -540,9 +618,10 @@ void compile_file() {
         return;
     }
     int item = root_node.items;
+    bool standard_io = current_module >= 0 && intrinsics::standard_module(header.path);
     while (item != -1) {
         functions::Node declaration = functions::node(item);
-        collect_declaration(declaration);
+        collect_declaration(item, standard_io);
         if (!ok()) return;
         item = declaration.next;
     }

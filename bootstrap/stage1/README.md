@@ -1012,8 +1012,9 @@ unchanged:
 
 The input is one module header followed by `[pub] let name = fn(…): Type => …;`
 bindings. It must include `pub let main = fn(): int => …;`, in any declaration
-position. Functions take and return `int`, `bool`, `byte` or `string`; an optional file-binding
-annotation such as `let add: fn(int, int): int = …;` must match the signature.
+position. Functions take `int`, `bool`, `byte` or `string` parameters and can
+return those types or `void`. An optional file-binding annotation such as
+`let add: fn(int, int): int = …;` must match the signature.
 Duplicate function and parameter names are rejected. Unqualified direct calls
 can target later declarations or recurse, and arguments evaluate left to right.
 Locals and parameters shadow file-level function names; calling a local scalar
@@ -1032,9 +1033,10 @@ that range traps using the existing `byte.checked` opcode. Same-type byte
 equality (`==`/`!=`) is supported; widen operands explicitly for arithmetic or
 ordering. The entry point still returns `int`.
 
-Functions as values, closures, records, lists, namespaces, type aliases,
-and legacy declarations are not supported. The stdin
-driver also rejects imports. Compilation errors write a `compiler:line:column:` diagnostic
+Functions as values, closures, records, lists, namespaces and type aliases
+are not supported. Legacy declarations are unsupported except the four
+standard stream externs in `std.io`. The stdin driver rejects imports.
+Compilation errors write a `compiler:line:column:` diagnostic
 to stderr, exit 65 and write no bytecode. Successful compilation writes only
 bytecode to stdout.
 
@@ -1085,8 +1087,8 @@ change previous copies. `==` and `!=` compare all bytes, including bytes after
 an embedded NUL. `.length` returns the byte length as `int`. `s[i]` evaluates
 the receiver before the index, requires an `int` index and returns `byte`.
 Out-of-bounds indexing is an error in an evaluated constant initializer and
-a trap at runtime. String concatenation, ordering, dynamic allocation and
-Stage 1 stream I/O are not supported.
+a trap at runtime. String concatenation, ordering and dynamic allocation are
+not supported.
 
 ### Compiling multiple modules
 
@@ -1119,6 +1121,39 @@ instruction budget still applies to compilation. Project diagnostics include
 the failing source filename and location. `tests/stage1-project.mjs` checks
 emitted bytecode and compares successful results, compilation errors and
 runtime traps against equivalent Stage 0 legacy source.
+
+### Standard stream I/O
+
+The project compiler supports the four fixed declarations in
+[`stdlib/io.l`](../../stdlib/io.l). Register `stdlib` under the `std` prefix
+with a package dependency and import `std.io` explicitly. Aliases and
+selective imports work as for other modules. Only the exact public extern
+signatures in `std.io` receive intrinsic bodies; there is no general FFI.
+
+- `read_byte(): int` consumes one stdin byte, returning 0..255, or `-1` at EOF
+  (including repeated EOF reads). Check for `-1` before narrowing to `byte`.
+- `write_byte(byte): void` writes one raw byte to stdout.
+- `write_string(string): void` and `write_error(string): void` write all bytes
+  to stdout and stderr respectively, including NULs, with no added newline.
+
+Use `let _ = io::write_string("hello"); in 0` to sequence a `void` call.
+An unannotated discard binding whose initializer returns `void` is evaluated
+in order but introduces no variable. `void` functions return no value; they
+can end with a `void` call or a conditional with two `void` branches.
+Stream intrinsics cannot run in constant initializers. Writes flush before
+returning; I/O failures trap with status 70 and do not roll back earlier I/O.
+The existing 1.9 opcodes and VM provide these semantics.
+
+```sh
+make stage1
+node bootstrap/stage1/compile_project.mjs --manifest examples/new_project/package.json app.echo > build/new-echo.lbc
+printf 'abc\n' | ./build/l run build/new-echo.lbc
+```
+
+The [echo example](../../examples/new_project/echo.l) imports a string and
+function from another module, sends its greeting to stderr, and copies up
+to 64 input bytes unchanged to stdout. The cap keeps the recursive example
+within the VM's call-depth limit.
 
 ## Limits and verification
 

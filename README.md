@@ -38,6 +38,7 @@ file or imported modules to existing 1.9 bytecode. It also checks and folds
 immutable module-level values of those types, including imported values and
 forward references. Conversions between `int` and `byte` are explicit. Strings
 reuse the bytecode literal pool and support equality, byte length and indexing.
+Stage 1 projects can also explicitly import `std.io` for binary-safe stream I/O.
 Module/namespace files also accept provisional `[pub] let name: Type = value;`
 bindings, with optional annotations and no `in` body.
 Provisional `[pub] type Name = Type;` declarations accept the same recursive type
@@ -122,6 +123,8 @@ printf 'module app.data; pub type Item = { value: int; }; pub let items: [Item] 
 ./build/l run build/new-answer.lbc                        # Exit code 42
 node bootstrap/stage1/compile_project.mjs --manifest examples/new_project/package.json app.main > build/new-project.lbc
 ./build/l run build/new-project.lbc                       # Exit code 42
+node bootstrap/stage1/compile_project.mjs --manifest examples/new_project/package.json app.echo > build/new-echo.lbc
+printf 'abc\n' | ./build/l run build/new-echo.lbc          # Copies stdin to stdout; greeting on stderr
 node tests/stage1.mjs ./build/l
 node tests/stage1-expressions.mjs ./build/l
 node tests/stage1-statements.mjs ./build/l

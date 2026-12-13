@@ -22,6 +22,12 @@ pub int annotation(int id) {
     return Void;
 }
 
+pub int result_annotation(int id) {
+    expressions::Node type = expressions::node(id);
+    if (type.kind == expressions::kind::Type && type.value == expressions::type_kind::Void) return Void;
+    return annotation(id);
+}
+
 pub int unary(int op, int operand) {
     if (op == expressions::op::Bang && operand == Bool) return Bool;
     if ((op == expressions::op::Plus || op == expressions::op::Minus) && operand == Int) return Int;

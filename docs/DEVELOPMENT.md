@@ -187,6 +187,8 @@ arithmetic, lexical `let/in`, assignment and typed `if/then/else`. For imports,
 use the [Stage 1 project driver](../bootstrap/stage1/README.md#compiling-multiple-modules)
 with an explicit package manifest and entry module name. Module-level `let`
 values of these types are immutable and folded before bytecode emission.
+For a Stage 1 project with stdin, stdout and stderr, see the
+[standard stream example](../bootstrap/stage1/README.md#standard-stream-io).
 
 For binary-safe input/output through shared static storage:
 

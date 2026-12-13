@@ -5,7 +5,7 @@ import l.compiler.expressions as expressions;
 
 pub enum Error { None, Source, Unsupported, Name, Type, Limit, Internal, Duplicate, Entry,
                  Arity, NotCallable, Private, Import, Immutable, Constant, Cycle, Overflow, Division, ByteRange,
-                 StringLimit, StringProperty, StringBounds };
+                 StringLimit, StringProperty, StringBounds, Intrinsic, VoidBinding };
 pub struct Diagnostic { Error kind; int start; int length; int line; int column; };
 
 static Error failure = Error::None;
@@ -57,6 +57,8 @@ pub string message(Error error) {
         case Error::StringLimit: return "compiler string pool limit exceeded";
         case Error::StringProperty: return "string has only a length property";
         case Error::StringBounds: return "invalid constant expression: string index out of bounds";
+        case Error::Intrinsic: return "extern requires a supported public std.io signature";
+        case Error::VoidBinding: return "void initializer requires an unannotated discard binding (let _)";
         default: return "compiler error";
     }
 }

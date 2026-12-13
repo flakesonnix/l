@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 
 const vm = resolve(process.argv[2]);
@@ -13,8 +13,8 @@ const adapter = resolve(bootstrap, 'compile_project.mjs');
 let commands = 0;
 let projects = 0;
 
-function run(bin, args, expected) {
-  const result = spawnSync(bin, args, { timeout: 30_000 });
+function run(bin, args, expected, options = {}) {
+  const result = spawnSync(bin, args, { timeout: 30_000, ...options });
   assert.ifError(result.error);
   assert.equal(result.status, expected, `${args.join(' ')}\n${result.stderr}`);
   commands++;
@@ -39,7 +39,10 @@ function writeProject(tree, sources, roots, dependencies) {
 
 // Compare the result or diagnostic class for equivalent programs. Rejections
 // must occur at the same phase: compilation or execution of verified bytecode.
-function pair(name, modules, { value = 42, error, trap, reference = error ?? trap, roots = ownRoots, dependencies = [] } = {}) {
+function pair(name, modules, {
+  value = 42, error, trap, reference = error ?? trap, roots = ownRoots, dependencies = [],
+  input, stdout = Buffer.alloc(0), stderr = Buffer.alloc(0),
+} = {}) {
   projects++;
   const modern = {};
   const legacy = {};
@@ -53,7 +56,7 @@ function pair(name, modules, { value = 42, error, trap, reference = error ?? tra
   const legacyManifest = writeProject(stage0Folder, legacy, roots, dependencies);
   const stage1 = run(process.execPath, [adapter, '--vm', vm, '--driver', driver, '--manifest', manifest, 'app.main'], error ? 65 : 0);
   const status = trap ? 70 : value;
-  const stage0 = run(vm, ['run', resolve(stage0Folder, 'src/main.l'), '--manifest', legacyManifest], error ? 65 : status);
+  const stage0 = run(vm, ['run', resolve(stage0Folder, 'src/main.l'), '--manifest', legacyManifest], error ? 65 : status, { input });
   if (error) {
     assert.equal(stage1.stdout.length, 0, name);
     assert.equal(stage0.stdout.length, 0, name);
@@ -65,14 +68,15 @@ function pair(name, modules, { value = 42, error, trap, reference = error ?? tra
     const bytecode = resolve(stage1Folder, 'program.lbc');
     writeFileSync(bytecode, stage1.stdout);
     assert.equal(run(vm, ['check', bytecode], 0).stderr.length, 0, name);
-    const result = run(vm, ['run', bytecode], status);
+    const result = run(vm, ['run', bytecode], status, { input });
     assert.deepEqual(result.stdout, stage0.stdout, name);
     if (trap) {
       assert.match(result.stderr.toString(), trap, name);
       assert.match(stage0.stderr.toString(), reference, name);
     } else {
-      assert.equal(result.stderr.length, 0, name);
-      assert.equal(stage0.stderr.length, 0, name);
+      assert.deepEqual(result.stdout, stdout, name);
+      assert.deepEqual(result.stderr, stderr, name);
+      assert.deepEqual(stage0.stderr, stderr, name);
     }
   }
   return stage1.stdout;
@@ -516,6 +520,121 @@ for (const [name, expression, error, reference = error] of [
   ['invalid-string-escape', String.raw`"\q".length`, /invalid source/, /unsupported string escape/],
 ]) {
   pair(name, { 'src/main.l': main('', expression) }, { error, reference });
+}
+
+const ioDependencies = [{ from: 'app', to: 'stdlib' }];
+const ioProject = {
+  roots: [...ownRoots, { package: 'stdlib', prefix: 'std', path: resolve(root, 'stdlib') }],
+  dependencies: ioDependencies,
+};
+const stdout = Buffer.from([0, 42, 0, 255]);
+const stderr = Buffer.from('warn\0x');
+pair('stream-routing', {
+  'src/main.l': [
+    'module app.main; import std.io;',
+    String.raw`let emit: fn(bool, string): void = fn(to_error: bool, text: string): void =>
+    if to_error then std::io::write_error(text) else std::io::write_string(text);
+pub let main = fn(): int =>
+    let _ = std::io::write_byte(byte(0)); _ = emit(false, "*\0\xff"); _ = emit(true, "warn\0x"); in 42;`,
+    String.raw`void emit(bool to_error,string text){if(to_error)std::io::write_error(text);else std::io::write_string(text);}
+int main(){std::io::write_byte(byte(0));emit(false,"*\0\xff");emit(true,"warn\0x");return 42;}`,
+  ],
+}, { ...ioProject, stdout, stderr });
+pair('stream-string-output', {
+  'src/main.l': [
+    'module app.main; import std.io as io;',
+    String.raw`pub let main = fn(): int => let _ = io::write_string("*\0\xff"); in 42;`,
+    String.raw`int main(){io::write_string("*\0\xff");return 42;}`,
+  ],
+}, { ...ioProject, stdout: Buffer.from([42, 0, 255]) });
+
+const bytes = Buffer.from(Array.from({ length: 256 }, (_, i) => i));
+pair('stream-all-bytes', {
+  'src/main.l': [
+    'module app.main; import std.io::{read_byte as read, write_byte as write}; import app.copy as copy;',
+    `pub let main = fn(): int =>
+    let _ = copy::pairs(128); first = read(); next = read(); in
+    if first == -1 then (if next == -1 then 42 else 0) else 0;`,
+    'int main(){copy::pairs(128);int first=read();int next=read();if(first==-1 && next==-1)return 42;return 0;}',
+  ],
+  'src/copy.l': [
+    'module app.copy; import std.io as io;',
+    `pub let pairs = fn(n: int): void =>
+    if n == 0 then io::write_string("") else
+    let _ = io::write_byte(byte(io::read_byte())); _ = io::write_byte(byte(io::read_byte())); in pairs(n - 1);`,
+    'pub void pairs(int n){for(int i=0;i<n;i++){io::write_byte(byte(io::read_byte()));io::write_byte(byte(io::read_byte()));}io::write_string("");}',
+  ],
+}, { ...ioProject, input: bytes, stdout: bytes });
+pair('stream-eof', {
+  'src/main.l': [
+    'module app.main; import std.io as io;',
+    'pub let main = fn(): int => if io::read_byte() == -1 then 42 else 0;',
+    'int main(){if(io::read_byte()==-1)return 42;return 0;}',
+  ],
+}, ioProject);
+
+function assertStreamFailure(name, redirection, diagnostic, output = Buffer.alloc(0)) {
+  const tree = resolve(work, name);
+  const stage0 = ['run', resolve(tree, 'stage0/src/main.l'), '--manifest', resolve(tree, 'stage0/package.json')];
+  const stage1 = ['run', resolve(tree, 'stage1/program.lbc')];
+  for (const args of [stage0, stage1]) {
+    const result = run('sh', ['-c', `exec "$@" ${redirection}`, 'stream-check', vm, ...args], 70);
+    assert.deepEqual(result.stdout, output);
+    if (diagnostic) assert.match(result.stderr.toString(), diagnostic);
+    else assert.equal(result.stderr.length, 0);
+  }
+}
+assertStreamFailure('stream-routing', '1>&-', /output write failure/);
+assertStreamFailure('stream-string-output', '1>&-', /output write failure/);
+assertStreamFailure('stream-routing', '2>&-', null, stdout);
+assertStreamFailure('stream-eof', '0<&-', /input read failure/);
+if (existsSync('/dev/full')) assertStreamFailure('stream-routing', '>/dev/full', /output write failure/);
+
+for (const [name, expr, oldBody, error, reference] of [
+  ['write-byte-requires-byte', 'let _ = io::write_byte(42); in 42', 'io::write_byte(42);return 42;',
+    /type mismatch/, /no matching function overload/],
+  ['write-string-requires-string', 'let _ = io::write_string(byte(0)); in 42', 'io::write_string(byte(0));return 42;',
+    /type mismatch/, /no matching function overload/],
+  ['read-byte-arity', 'io::read_byte(0)', 'return io::read_byte(0);', /wrong number of arguments/, /no matching function overload/],
+  ['write-returns-void', 'io::write_string("x")', 'return io::write_string("x");', /type mismatch/, /expected int, got void/],
+  ['void-has-no-local-value', 'let saved = io::write_error("x"); in 42', 'auto saved=io::write_error("x");return 42;',
+    /void initializer requires/, /void/],
+  ['discard-is-not-a-variable', 'let _ = io::write_byte(byte(0)); in _', 'io::write_byte(byte(0));return _;',
+    /unknown binding/, /unknown local variable/],
+]) {
+  pair(name, {
+    'src/main.l': ['module app.main; import std.io as io;',
+      `pub let main = fn(): int => ${expr};`, `int main(){${oldBody}}`],
+  }, { ...ioProject, error, reference });
+}
+pair('stream-read-is-not-constant', {
+  'src/main.l': [
+    'module app.main; import std.io as io;',
+    'let c = io::read_byte(); pub let main = fn(): int => 42;',
+    'const int c=io::read_byte();int main(){return 42;}',
+  ],
+}, { ...ioProject, error: /unsupported form in a constant initializer/, reference: /not a constant expression/ });
+pair('stream-import-is-not-implicit', {
+  'src/main.l': main('', 'std::io::read_byte()'),
+}, { ...ioProject, error: /unknown binding/, reference: /unknown qualified name/ });
+pair('extern-outside-std-io', {
+  'src/main.l': [
+    'module app.main;',
+    'pub extern int read_byte(); pub let main = fn(): int => 42;',
+    'pub extern int read_byte(); int main(){return 42;}',
+  ],
+}, { error: /extern requires a supported public std.io signature/, reference: /extern declarations are only supported in module std\.io/ });
+for (const declaration of ['extern int read_byte();', 'pub extern string read_byte();',
+  'pub extern void write_byte(int value);', 'pub extern void write_string(string a, string b);',
+  'pub extern void unsupported(string value);']) {
+  const error = /extern requires a supported public std.io signature/;
+  pair(`invalid-extern-${declaration.replaceAll(/[^a-z]+/gi, '-')}`, {
+    'src/main.l': main('import std.io;', '42'),
+    'dep/io.l': ['module std.io;', declaration, declaration],
+  }, {
+    roots: [...ownRoots, { package: 'stdlib', prefix: 'std', path: 'dep' }],
+    dependencies: ioDependencies, error, reference: /extern declarations must be public|unsupported std.io intrinsic declaration/,
+  });
 }
 
 console.log(`stage1 project: ${projects} projects compared against Stage 0, ${commands} commands passed`);
