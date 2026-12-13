@@ -22,7 +22,8 @@ function command(status, args, options = {}) {
 }
 const e = (kind, start, length, fields = {}) => ({ kind, start, length, op: 'None', value: 0, text: '', left: null, right: null, next: null, ...fields });
 const d = (kind, start, length, fields = {}) => ({ kind, start, length, nameStart: 0, nameLength: 0, exported: false,
-  header: null, type: null, items: null, body: null, next: null, immutable: false, external: false, array: null, ...fields });
+  header: null, type: null, items: null, body: null, next: null, immutable: false, external: false, array: null,
+  separateSignature: false, ...fields });
 const h = (kind, start, length, fields = {}) => ({ kind, start, length, path: null, alias: null, items: null, next: null, ...fields });
 const s = (kind, start, length, fields = {}) => ({ kind, start, length, expression: null, init: null, condition: null,
   step: null, body: null, other: null, next: null, declaredType: 'Invalid', typeName: null, nameStart: 0,
@@ -36,6 +37,8 @@ const block = (children = []) => ({ kind: 'Block', children });
 const ret = value => ({ kind: 'Return', value });
 const fn = (body = integer(42), fields = {}) => ({ kind: 'Function', name: 'main', type: 'Int', parameters: [],
   body: body.kind === 'Block' ? body : block([ret(body)]), ...fields });
+const nix = (body, fields = {}) => fn(undefined, { body, separateSignature: true, ...fields });
+const apply = (left, ...args) => ({ kind: 'Application', left, args });
 const constant = (fields = {}) => ({ kind: 'Constant', name: 'answer', type: 'Int', body: integer(42), ...fields });
 const storage = (fields = {}) => ({ kind: 'Static', name: 'value', type: 'Int', body: integer(1), ...fields });
 const record = (fields = [], options = {}) => ({ kind: 'Record', name: 'Pair', fields, ...options });
@@ -69,6 +72,23 @@ function rendered(name, declarations, options = {}) {
     return e('Type', start, text.length, { value: types.indexOf(tag) + 1, left });
   }
   function expression(tree) {
+    if (tree.kind === 'Application') {
+      const left = expression(tree.left); put(gap);
+      const start = input.length;
+      if (!tree.args.length) { put(`(${gap})`); return e('Call', start, 1, { left }); }
+      let first = null, last = null;
+      for (const arg of tree.args) {
+        if (last) put(gap);
+        const group = arg.kind === 'Application';
+        if (group) put('(');
+        const item = expression(arg);
+        if (group) put(')');
+        if (last) last.next = item; else first = item;
+        last = item;
+      }
+      const head = /^[A-Za-z_][A-Za-z_0-9]*|^[0-9]+|^"[^"]*"/.exec(input.slice(start));
+      return e('Call', start, head?.[0].length ?? 1, { left, right: first });
+    }
     if (tree.kind === 'Integer') return e('Integer', put(tree.number), tree.number.length, { value: -Number(BigInt(tree.number)) });
     if (tree.kind === 'Bool') { const text = String(tree.bool); return e('Bool', put(text), text.length, { value: Number(tree.bool) }); }
     if (tree.kind === 'Text') { const text = quote(tree.text); return e('Text', put(text), text.length, { text: tree.text }); }
@@ -227,6 +247,28 @@ function rendered(name, declarations, options = {}) {
     for (const declaration of trees) {
       const start = input.length;
       if (declaration.exported) put(`pub${gap}`);
+      if (declaration.separateSignature) {
+        const nameStart = put(declaration.name);
+        const item = d('Function', start, declaration.exported ? 3 : declaration.name.length,
+          { nameStart, nameLength: declaration.name.length, exported: !!declaration.exported, separateSignature: true });
+        put(`:${gap}`);
+        const parameters = declaration.parameters.map(param => {
+          const declared = type(param.type, param.typeName); put(`${gap}->${gap}`);
+          return d('Parameter', declared.start, declared.length, { type: declared });
+        });
+        if (!parameters.length) put(`(${gap})${gap}->${gap}`);
+        item.type = type(declaration.type, declaration.typeName);
+        put(`;${gap}${declaration.name}${gap}=${gap}`);
+        for (const [index, param] of declaration.parameters.entries()) {
+          const current = parameters[index];
+          current.nameStart = put(param.name); current.nameLength = param.name.length;
+          put(`:${gap}`);
+          if (index) parameters[index - 1].next = current; else item.items = current;
+        }
+        item.body = expression(declaration.body); put(`;${gap}`);
+        if (last) last.next = item; else first = item; last = item;
+        continue;
+      }
       if (declaration.kind === 'Function') {
         if (declaration.external) put(`extern${gap}`);
         const declared = type(declaration.type, declaration.typeName); put(gap);
@@ -321,7 +363,7 @@ function rendered(name, declarations, options = {}) {
 function bad(input, error, marker = '', nested = {}) {
   const start = typeof marker === 'number' ? marker : marker ? input.lastIndexOf(marker) : input.length;
   assert.ok(start >= 0, marker);
-  const tail = input.slice(start), token = /^[A-Za-z_][A-Za-z_0-9]*|^[0-9]+|^(?:=>|::|\+\+|--)/.exec(tail);
+  const tail = input.slice(start), token = /^[A-Za-z_][A-Za-z_0-9]*|^[0-9]+|^(?:=>|->|::|\+\+|--)/.exec(tail);
   const length = start === input.length ? 0 : token?.[0].length ?? 1;
   fixtures.push({ name: `bad ${JSON.stringify(input.slice(0, 65))}`, input, error, start, length,
     header: 'None', statement: 'None', expression: 'None', lexical: 'None', ...nested });
@@ -330,6 +372,58 @@ rendered('header only', []);
 rendered('approved spelling', [fn({ kind: 'Binary', operator: '+', left: named('a'), right: named('b') },
   { name: 'add', exported: true, parameters: [{ name: 'a', type: 'Int' }, { name: 'b', type: 'Int' }] }),
 fn(letIn([local('value', { kind: 'Call', left: named('add'), arguments: [integer(20), integer(22)] }, { type: 'Int' })], named('value'), { bare: true }))]);
+const addBody = { kind: 'Binary', operator: '+', bare: true, left: named('a'), right: named('b') };
+const nixAdd = nix(addBody, { name: 'add', exported: true, parameters: [{ name: 'a', type: 'Int' }, { name: 'b', type: 'Int' }] });
+for (const gap of [' ', '\n', '/*gap*/', '//gap\n']) {
+  rendered(`Nix functions and ordered application ${JSON.stringify(gap)}`, [nixAdd,
+    nix(apply(named('add'), integer(20), integer(22))),
+    fn({ kind: 'Call', left: named('add'), arguments: [integer(1), integer(2)] }, { name: 'legacy' }), constant()], { gap });
+}
+rendered('qualified types and calls in namespace', [namespace('ns', [
+  nix(apply(named('nested::id'), named('value')), { name: 'copy', type: 'Named', typeName: 'pkg::T',
+    parameters: [{ name: 'value', type: 'Named', typeName: 'pkg::T' }] }),
+])], { imports: [{ path: 'app.types', alias: 'pkg' }] });
+rendered('application binds above infix with grouped nested call', [nix({
+  kind: 'Binary', operator: '+', bare: true,
+  left: apply(named('add'), apply(named('zero')), integer(2)),
+  right: { kind: 'Binary', operator: '*', bare: true, left: integer(3), right: apply(named('one')) },
+})]);
+rendered('argument postfix and conversion, conditional and let atoms', [nix(apply(named('consume'),
+  { kind: 'Index', left: named('text'), right: integer(1) },
+  { kind: 'Convert', operator: 'byte', left: integer(3) },
+  conditional(named('flag'), integer(7), integer(8)),
+  letIn([local('x', integer(9))], named('x')),
+  named('do'), { kind: 'Text', text: '\0\xff' }))]);
+rendered('unit call postfix follows the call result', [nix({ kind: 'Index', left: apply(named('text')), right: integer(0) })]);
+rendered('application is inside unary operand', [nix({ kind: 'Unary', operator: '-', left: apply(named('go'), integer(1)) })]);
+rendered('unknown names and duplicate parameters remain syntax-only', [
+  nix(apply(named('missing'), named('x')), { parameters: [{ name: 'x', type: 'Bool' }, { name: 'x', type: 'Auto' }] }),
+]);
+for (const [tail, error, marker, nested] of [
+  ['f:(int)->int;f=42;', 'ExpectedSignatureUnit', 'int)->'],
+  ['f:() int;f=42;', 'ExpectedSignatureArrow', 'int'],
+  ['f:()->int->int;f=42;', 'ExpectedSignatureEnd', '->int;'],
+  ['f:int->;f=x:0;', 'Expression', ';f', { expression: 'ExpectedType' }],
+  ['f:int->int f=x:0;', 'ExpectedSignatureEnd', 'f='],
+  ['f:()->int;', 'ExpectedDefinition', ''],
+  ['f:()->int;g=42;', 'MismatchedDefinition', 'g='],
+  ['f:()->int;pub f=42;', 'ExpectedDefinition', 'pub'],
+  ['f:()->int;f:42;', 'ExpectedAssign', ':42'],
+  ['f:int->int;f=1;', 'ExpectedName', '1'],
+  ['f:int->int;f=x 1;', 'ExpectedLambdaColon', '1'],
+  ['f:()->int;f=x:42;', 'ExpectedSemicolon', ':42'],
+  ['f:()->int;f=g(1,2);', 'Expression', ',', { expression: 'ExpectedClose' }],
+  ['f:()->int;f=g 1 ();', 'Expression', ');', { expression: 'ExpectedExpression' }],
+  ['f:()->int;f=g (/*\0*/);', 'Expression', '/*', { expression: 'Lexical', lexical: 'Nul', length: 3 }],
+  ['f:()->int;f=do /*gap*/ {x=42;};', 'UnsupportedDoBody', 'do'],
+  ['f:()->int;f=g do {x=42;};', 'ExpectedSemicolon', 'do'],
+  ['f:()->int;f=g 42; int c(){return g 42;}', 'Statement', '42;}', { statement: 'ExpectedSemicolon' }],
+  ['f:()->int;f=g 42; x:int=g 42;', 'ExpectedSemicolon', '42'],
+]) bad(`module m; ${tail}`, error, marker, nested);
+const fullNixBudget = Array.from({ length: 255 }, () => fn(block([])));
+rendered('Nix and C functions share the function limit', [...fullNixBudget, nix(integer(42))]);
+const overflowNixBudget = rendered('overflow mixed function limit', [...fullNixBudget, fn(block([])), nix(integer(42))]);
+fixtures.pop(); bad(overflowNixBudget.input, 'TooManyFunctions', 'main:');
 for (const tag of types) for (const exported of [false, true]) {
   for (const immutable of [false, true]) rendered(`function ${tag} ${exported} ${immutable}`, [fn(integer(0), { type: tag, exported, parameters: [{ name: 'p', type: tag, immutable }] })]);
   rendered(`constant ${tag} ${exported}`, [constant({ type: tag, exported })]);
@@ -1137,8 +1231,9 @@ function flatten(roots, links) {
 function arenas(tree) {
   const d = flatten([tree], ['items', 'next']);
   const h = flatten(d.nodes.map(n => n.header).filter(Boolean), ['path', 'alias', 'items', 'next']);
-  const s = flatten(d.nodes.filter(n => n.kind === 'Function').map(n => n.body), ['body', 'other', 'next', 'declaration']);
-  const e = flatten([...d.nodes.flatMap(n => [n.type, n.kind === 'Function' ? null : n.body, n.array]),
+  const cFunction = n => n.kind === 'Function' && !n.separateSignature;
+  const s = flatten(d.nodes.filter(cFunction).map(n => n.body), ['body', 'other', 'next', 'declaration']);
+  const e = flatten([...d.nodes.flatMap(n => [n.type, cFunction(n) ? null : n.body, n.array]),
     ...s.nodes.flatMap(n => [n.expression, n.init, n.condition, n.step, n.typeName, n.array])].filter(Boolean), ['left', 'right', 'next']);
   return { d, h, s, e };
 }
@@ -1229,14 +1324,14 @@ static int hids[headers::max_nodes]; static bool hseen[headers::max_nodes];
 static int sids[statements::max_nodes]; static bool sseen[statements::max_nodes];
 static int eids[expressions::max_nodes]; static bool eseen[expressions::max_nodes];
 bool load(string input){lexer::reset();for(int i=0;i<input.length;i++)if(!lexer::append(input[i]))return false;return true;}
-bool invalid(int id){parser::Node n=parser::node(id);return n.kind==parser::kind::Invalid&&n.start==0&&n.length==0&&n.line==0&&n.column==0&&n.name_start==0&&n.name_length==0&&!n.exported&&n.header==-1&&n.type==-1&&n.items==-1&&n.body==-1&&n.next==-1&&!n.immutable&&!n.external&&n.array==-1;}
-bool check_d(int index,int kind,int start,int length,int line,int column,int ns,int nl,bool exported,int header,int type,int items,int body,int next,bool immutable,bool external,int array){
+bool invalid(int id){parser::Node n=parser::node(id);return n.kind==parser::kind::Invalid&&n.start==0&&n.length==0&&n.line==0&&n.column==0&&n.name_start==0&&n.name_length==0&&!n.exported&&n.header==-1&&n.type==-1&&n.items==-1&&n.body==-1&&n.next==-1&&!n.immutable&&!n.external&&n.array==-1&&!n.separate_signature;}
+bool check_d(int index,int kind,int start,int length,int line,int column,int ns,int nl,bool exported,int header,int type,int items,int body,int next,bool immutable,bool external,int array,bool separate){
  int id=dids[index];if(id<0||id>=parser::node_count()||dseen[id])return false;dseen[id]=true;parser::Node n=parser::node(id);
-   if(n.kind!=kind||n.start!=start||n.length!=length||n.line!=line||n.column!=column||n.name_start!=ns||n.name_length!=nl||n.exported!=exported||n.immutable!=immutable||n.external!=external)return false;
+   if(n.kind!=kind||n.start!=start||n.length!=length||n.line!=line||n.column!=column||n.name_start!=ns||n.name_length!=nl||n.exported!=exported||n.immutable!=immutable||n.external!=external||n.separate_signature!=separate)return false;
  if(header==-1){if(n.header!=-1)return false;}else hids[header]=n.header;
  if(type==-1){if(n.type!=-1)return false;}else eids[type]=n.type;
  if(items==-1){if(n.items!=-1)return false;}else dids[items]=n.items;
-  if(body==-1){if(n.body!=-1)return false;}else if(n.kind==parser::kind::Function)sids[body]=n.body;else eids[body]=n.body;
+   if(body==-1){if(n.body!=-1)return false;}else if(n.kind==parser::kind::Function&&!n.separate_signature)sids[body]=n.body;else eids[body]=n.body;
   if(next==-1){if(n.next!=-1)return false;}else dids[next]=n.next;
   if(array==-1){if(n.array!=-1)return false;}else eids[array]=n.array;return true;
 }
@@ -1289,7 +1384,7 @@ function runBatch(batch) {
           const at = position(fixture.input, node.start), prefix = `${id},${{ d: 'parser', h: 'headers', s: 'statements', e: 'expressions' }[arena]}::kind::${node.kind}`;
           const metadata = `${node.start},${node.length},${at.line},${at.column}`;
           let args;
-          if (arena === 'd') args = `${prefix},${metadata},${node.nameStart},${node.nameLength},${node.exported},${ref('h', node.header)},${ref('e', node.type)},${ref('d', node.items)},${ref(node.kind === 'Function' ? 's' : 'e', node.body)},${ref('d', node.next)},${node.immutable},${node.external},${ref('e', node.array)}`;
+          if (arena === 'd') args = `${prefix},${metadata},${node.nameStart},${node.nameLength},${node.exported},${ref('h', node.header)},${ref('e', node.type)},${ref('d', node.items)},${ref(node.kind === 'Function' && !node.separateSignature ? 's' : 'e', node.body)},${ref('d', node.next)},${node.immutable},${node.external},${ref('e', node.array)},${node.separateSignature}`;
           if (arena === 'h') args = `${prefix},${metadata},${[node.path, node.alias, node.items, node.next].map(n => ref('h', n)).join(',')}`;
           if (arena === 'e') args = `${prefix},expressions::op::${node.op},${metadata},${node.value},${quote(node.text)},${[node.left, node.right, node.next].map(n => ref('e', n)).join(',')}`;
           if (arena === 's') args = `${prefix},${metadata},${[node.expression, node.init, node.condition, node.step].map(n => ref('e', n)).join(',')},${[node.body, node.other, node.next].map(n => ref('s', n)).join(',')},statements::type_kind::${node.declaredType},${ref('e', node.typeName)},${node.nameStart},${node.nameLength},${node.immutable},${ref('e', node.array)},${ref('s', node.declaration)}`;
@@ -1297,8 +1392,9 @@ function runBatch(batch) {
         }
         checks[arena] += nodes.length * 2 * (fixture.passes ?? 2);
       }
-      for (let at = 0; at < tests.length; at += 24) {
-        const name = `check_${index}_${at}`; functions.push(`bool ${name}(){${tests.slice(at, at + 24).join('\n')}return true;}`); chunks.push(`if(!${name}())return false;`);
+      // Keep full-arena probes below Stage 0's shared function limit.
+      for (let at = 0; at < tests.length; at += 32) {
+        const name = `check_${index}_${at}`; functions.push(`bool ${name}(){${tests.slice(at, at + 32).join('\n')}return true;}`); chunks.push(`if(!${name}())return false;`);
       }
       assertions = `int root=parser::parse();if(root==-1||!invalid(-1)||!invalid(parser::node_count()))return false;${assertions}dids[0]=root;lexer::rewind();lexer::next();${chunks.join('')}
         parser::Diagnostic n=parser::diagnostic();if(n.kind!=parser::Error::None||n.header!=headers::Error::None||n.statement!=statements::Error::None||n.expression!=expressions::Error::None||n.lexical!=lexer::Error::None||n.start!=0||n.length!=0||n.line!=1||n.column!=1)return false;`;
@@ -1336,6 +1432,9 @@ int main(){for(int pass=0;pass<2;pass++){
  if(parser::parse()!=-1||parser::node_count()!=0||statements::node_count()!=0||expressions::node_count()!=0)return 4;
  if(!load("module m; int f(){return let in @;}")||parser::parse()!=-1)return 5;
  if(!load("{int alias=0;return alias;}")||statements::parse()==-1)return 10;
+ if(!load("module m; f:()->int;f=g (1,);")||parser::parse()!=-1)return 11;
+ if(!load("g(1,2)")||expressions::parse()==-1)return 12;
+ if(!load("g 1")||expressions::parse()!=-1||expressions::diagnostic().kind!=expressions::Error::TrailingInput)return 13;
 }return 0;}`);
 const isolation = resolve(work, 'isolation.lbc');
 command(0, ['run', source, '--manifest', manifest]); command(0, ['compile', source, '--manifest', manifest, '-o', isolation]);
@@ -1345,6 +1444,9 @@ command(0, ['compile', driver, '--manifest', driverManifest, '-o', output]);
 const driverBad = (input, marker, message) => [input, 65, `binding:1:${(marker ? input.indexOf(marker) : input.length) + 1}: error: ${message}\n`];
 for (const [input, status, error] of [
   ['module m; pub int add(int a,int b){return a+b;} int main(){return let value:int=add(20,22); in value;}', 0, ''],
+  ['module m; add:int->int->int;add=a:b:a+b; main:()->int;main=add 20 22;', 0, ''],
+  driverBad('module m; f:()->int;g=0;', 'g=', 'function definition must match preceding signature'),
+  driverBad('module m; f:()->int;f=do {};', 'do', "'do' function bodies are not supported by this parser yet"),
   ['module m; int main(){return let var x=0; in x=unknown();}', 0, ''],
   ['module m; void main(){unknown(2147483648);}', 0, ''],
   ['module m; int main(){return if true then 42 else unknown(1/0);}', 0, ''],
@@ -1389,4 +1491,18 @@ for (const [input, status, error] of [
   [Buffer.concat([Buffer.from('module m;'), Buffer.alloc(65526, 32)]), 0, ''],
   [Buffer.alloc(65536, 32), 65, 'binding: source exceeds 65535 bytes\n'],
 ]) for (const args of [['run', driver, '--manifest', driverManifest], ['run', output]]) command(status, args, { input, error });
+
+// Stage 0 checks the same valid programs. Execution here is by Stage 0 only;
+// successful Stage 1 syntax parsing does not imply semantic acceptance.
+for (const program of [
+  'add:int->int->int;add=x:y:x+y;main:()->int;main=add 20 22;',
+  'n=namespace{pub add:int->int->int;add=x:y:x+y;}; int two(){return 2;} main:()->int;main=n::add (two ()) 40;',
+  'text:()->string;text="*";main:()->int;main=int(text (/* trivia */)[0]);',
+]) {
+  const input = `module tests.main; ${program}`;
+  writeFileSync(source, input);
+  command(0, ['run', output], { input });
+  command(0, ['check', source, '--manifest', manifest]);
+  command(42, ['run', source, '--manifest', manifest]);
+}
 console.log(`stage1 bindings: ${fixtures.length} fixtures, ${JSON.stringify(checks)} modeled node checks, ${batches} batches, ${commands} commands passed`);

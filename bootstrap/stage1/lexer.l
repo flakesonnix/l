@@ -11,7 +11,7 @@ pub enum Kind {
     LeftBrace, RightBrace, LeftParen, RightParen, LeftBracket, RightBracket,
     Semicolon, Colon, Comma, Dot, Plus, Minus, Star, Slash, Percent,
     Bang, Less, Greater, Assign, Equal, NotEqual, LessEqual, GreaterEqual,
-    And, Or, Increment, Decrement, Scope, Let, In, Var, Arrow, Then, Record, Alias
+    And, Or, Increment, Decrement, Scope, Let, In, Var, Arrow, Then, Record, Alias, ThinArrow
 };
 
 pub enum Error {
@@ -236,6 +236,7 @@ Kind pair(int first, int second) {
     if (first == 124 && second == 124) return Kind::Or;
     if (first == 43 && second == 43) return Kind::Increment;
     if (first == 45 && second == 45) return Kind::Decrement;
+    if (first == 45 && second == 62) return Kind::ThinArrow;
     if (first == 58 && second == 58) return Kind::Scope;
     return Kind::Invalid;
 }
@@ -265,16 +266,12 @@ Kind single(int value) {
     return Kind::Invalid;
 }
 
-pub Token next() {
-    sealed = true;
-    if (failure != Error::None) return token(Kind::Invalid);
-    magnitude = 0;
-    text_length = 0;
+Error skip_trivia() {
     while (true) {
         start = position;
         token_line = line;
         token_column = column;
-        if (position == source_length) return token(Kind::End);
+        if (position == source_length) break;
         int value = peek(0);
         if (value == 32 || value == 9 || value == 13 || value == 10) {
             advance();
@@ -284,7 +281,7 @@ pub Token next() {
             while (position < source_length && peek(0) != 10) {
                 int current = peek(0);
                 advance();
-                if (current == 0) return reject(Error::Nul);
+                if (current == 0) return Error::Nul;
             }
             continue;
         }
@@ -301,13 +298,44 @@ pub Token next() {
                 }
                 int current = peek(0);
                 advance();
-                if (current == 0) return reject(Error::Nul);
+                if (current == 0) return Error::Nul;
             }
-            if (!closed) return reject(Error::UnterminatedComment);
+            if (!closed) return Error::UnterminatedComment;
             continue;
         }
         break;
     }
+    return Error::None;
+}
+
+// Look past trivia for a single-byte delimiter without scanning the next token
+// or overwriting the current token's decoded text. next() still owns errors.
+pub bool followed_by(Kind delimiter) {
+    if (failure != Error::None) return false;
+    int saved_position = position;
+    int saved_line = line;
+    int saved_column = column;
+    int saved_start = start;
+    int saved_token_line = token_line;
+    int saved_token_column = token_column;
+    bool found = skip_trivia() == Error::None && position < source_length && single(peek(0)) == delimiter;
+    position = saved_position;
+    line = saved_line;
+    column = saved_column;
+    start = saved_start;
+    token_line = saved_token_line;
+    token_column = saved_token_column;
+    return found;
+}
+
+pub Token next() {
+    sealed = true;
+    if (failure != Error::None) return token(Kind::Invalid);
+    magnitude = 0;
+    text_length = 0;
+    Error trivia = skip_trivia();
+    if (trivia != Error::None) return reject(trivia);
+    if (position == source_length) return token(Kind::End);
     int value = peek(0);
     if (value == 34) return text();
     if (alpha(value)) {

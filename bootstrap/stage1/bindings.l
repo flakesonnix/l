@@ -34,7 +34,9 @@ pub enum Error { None, Header, Statement, Expression, ExpectedName, ExpectedAssi
                  ExpectedEnumOpen, ExpectedEnumName, ExpectedEnumClose, TooManyEnums,
                  ExpectedStructName, ExpectedStructOpen, ExpectedStructFieldName, ExpectedStructFieldSemicolon, ExpectedStructClose,
                  ExpectedStaticName, ExpectedStaticInitializer, ExpectedStaticSemicolon,
-                 ExpectedArrayClose, ArrayInitializer, ExpectedExternSemicolon };
+                 ExpectedArrayClose, ArrayInitializer, ExpectedExternSemicolon,
+                 ExpectedSignatureUnit, ExpectedSignatureArrow, ExpectedSignatureEnd,
+                 ExpectedDefinition, MismatchedDefinition, ExpectedLambdaColon, UnsupportedDoBody };
 pub struct Diagnostic {
     Error kind;
     headers::Error header;
@@ -58,11 +60,12 @@ pub struct Node {
     int header;
     int type;
     int items;
-    int body;
+    int body; // Statement-arena body for C functions; expression-arena body for Nix functions and initializers.
     int next;
     bool immutable; // Written const on a parameter; false for other declarations.
     bool external; // Written extern on a function; false for other declarations.
     int array; // Expression-arena length for a static array; absent otherwise.
+    bool separate_signature; // Written Nix-style function signature and definition.
 };
 
 static int kinds[max_nodes];
@@ -81,6 +84,7 @@ static int nexts[max_nodes];
 static bool immutables[max_nodes];
 static bool externals[max_nodes];
 static int arrays[max_nodes];
+static bool separate_signatures[max_nodes];
 static int used = 0;
 static int function_count = 0;
 static int record_count = 0;
@@ -159,6 +163,7 @@ int make_node(int kind, lexer::Token at) {
     immutables[id] = false;
     externals[id] = false;
     arrays[id] = -1;
+    separate_signatures[id] = false;
     return id;
 }
 int type() {
@@ -188,14 +193,18 @@ int parameter() {
     }
     return result;
 }
+int function_node(lexer::Token start) {
+    if (ok() && function_count == max_functions) reject(Error::TooManyFunctions, start);
+    if (!ok()) return -1;
+    function_count++;
+    return make_node(kind::Function, start);
+}
 int function(lexer::Token start, bool exported, int declared, bool external) {
     lexer::Token name = current();
     expect(lexer::Kind::Name, Error::ExpectedName);
     expect(lexer::Kind::LeftParen, Error::ExpectedOpen);
-    if (ok() && function_count == max_functions) reject(Error::TooManyFunctions, start);
-    if (!ok()) return -1;
-    function_count++;
-    int result = make_node(kind::Function, start);
+    int result = function_node(start);
+    if (result == -1) return -1;
     int first = -1;
     int last = -1;
     if (!take(lexer::Kind::RightParen)) {
@@ -223,6 +232,59 @@ int function(lexer::Token start, bool exported, int declared, bool external) {
     name_lengths[result] = name.length;
     exports[result] = exported;
     externals[result] = external;
+    return result;
+}
+bool same_name(lexer::Token first, lexer::Token second) {
+    if (first.length != second.length) return false;
+    for (int i = 0; i < first.length; i++) {
+        if (lexer::source_byte(first.start + i) != lexer::source_byte(second.start + i)) return false;
+    }
+    return true;
+}
+int nix_function(lexer::Token start, lexer::Token name, lexer::Token type_start, int declared) {
+    int result = function_node(start);
+    if (result == -1) return -1;
+    int last = -1;
+    if (take(lexer::Kind::LeftParen)) {
+        expect(lexer::Kind::RightParen, Error::ExpectedSignatureUnit);
+        expect(lexer::Kind::ThinArrow, Error::ExpectedSignatureArrow);
+        declared = type();
+    } else {
+        while (take(lexer::Kind::ThinArrow)) {
+            int item = make_node(kind::Parameter, type_start);
+            if (item == -1) return -1;
+            types[item] = declared;
+            if (last == -1) items[result] = item;
+            else nexts[last] = item;
+            last = item;
+            type_start = current();
+            declared = type();
+        }
+    }
+    expect(lexer::Kind::Semicolon, Error::ExpectedSignatureEnd);
+    lexer::Token definition = current();
+    if (ok() && definition.kind == lexer::Kind::Name && !same_name(name, definition))
+        reject(Error::MismatchedDefinition, definition);
+    expect(lexer::Kind::Name, Error::ExpectedDefinition);
+    expect(lexer::Kind::Assign, Error::ExpectedAssign);
+    for (int item = items[result]; item != -1 && ok(); item = nexts[item]) {
+        lexer::Token parameter = current();
+        expect(lexer::Kind::Name, Error::ExpectedName);
+        expect(lexer::Kind::Colon, Error::ExpectedLambdaColon);
+        name_starts[item] = parameter.start;
+        name_lengths[item] = parameter.length;
+    }
+    if (!ok()) return -1;
+    if (expressions::starts_do_block()) {
+        reject(Error::UnsupportedDoBody, current());
+        return -1;
+    }
+    int body = expressions::parse_nix_body();
+    expect(lexer::Kind::Semicolon, Error::ExpectedSemicolon);
+    if (!ok()) return -1;
+    separate_signatures[result] = true;
+    types[result] = declared;
+    bodies[result] = body;
     return result;
 }
 int static_declaration(lexer::Token start, bool exported) {
@@ -398,12 +460,18 @@ int declaration() {
     }
     int result = -1;
     if (take(lexer::Kind::Colon)) {
-        int declared = type();
-        expect(lexer::Kind::Assign, Error::ExpectedAssign);
-        int initial = value();
-        expect(lexer::Kind::Semicolon, Error::ExpectedSemicolon);
-        result = make_node(kind::Constant, start);
-        if (result != -1) { types[result] = declared; bodies[result] = initial; }
+        lexer::Token type_start = current();
+        int declared = -1;
+        if (type_start.kind != lexer::Kind::LeftParen) declared = type();
+        if (ok() && (type_start.kind == lexer::Kind::LeftParen || current().kind == lexer::Kind::ThinArrow)) {
+            result = nix_function(start, name, type_start, declared);
+        } else {
+            expect(lexer::Kind::Assign, Error::ExpectedAssign);
+            int initial = value();
+            expect(lexer::Kind::Semicolon, Error::ExpectedSemicolon);
+            result = make_node(kind::Constant, start);
+            if (result != -1) { types[result] = declared; bodies[result] = initial; }
+        }
     } else {
         expect(lexer::Kind::Assign, Error::ExpectedAssign);
         if (take(lexer::Kind::Record)) result = record_declaration(start);
@@ -474,9 +542,9 @@ pub int parse() {
 }
 pub int node_count() { return used; }
 pub Node node(int id) {
-    if (id < 0 || id >= used) return Node{kind::Invalid, 0, 0, 0, 0, 0, 0, false, -1, -1, -1, -1, -1, false, false, -1};
+    if (id < 0 || id >= used) return Node{kind::Invalid, 0, 0, 0, 0, 0, 0, false, -1, -1, -1, -1, -1, false, false, -1, false};
     return Node{kinds[id], starts[id], lengths[id], lines[id], columns[id], name_starts[id], name_lengths[id],
-        exports[id], header_ids[id], types[id], items[id], bodies[id], nexts[id], immutables[id], externals[id], arrays[id]};
+        exports[id], header_ids[id], types[id], items[id], bodies[id], nexts[id], immutables[id], externals[id], arrays[id], separate_signatures[id]};
 }
 pub Diagnostic diagnostic() {
     return Diagnostic{failure, header_failure, statement_failure, expression_failure, lexical_failure,
@@ -522,6 +590,13 @@ pub string error_message(Error error) {
         case Error::ExpectedArrayClose: return "expected ']' after static array length";
         case Error::ArrayInitializer: return "static arrays initialize to zero and cannot have an initializer";
         case Error::ExpectedExternSemicolon: return "expected ';' after extern declaration";
+        case Error::ExpectedSignatureUnit: return "expected '()' for a zero-parameter signature";
+        case Error::ExpectedSignatureArrow: return "expected '->' after '()'";
+        case Error::ExpectedSignatureEnd: return "expected ';' after function signature";
+        case Error::ExpectedDefinition: return "expected matching function definition after signature";
+        case Error::MismatchedDefinition: return "function definition must match preceding signature";
+        case Error::ExpectedLambdaColon: return "expected ':' after lambda parameter";
+        case Error::UnsupportedDoBody: return "'do' function bodies are not supported by this parser yet";
         default: return "unknown binding-file error";
     }
 }

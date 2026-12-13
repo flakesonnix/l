@@ -18,14 +18,13 @@ expressions. The superseded `=>` definitions are out; name-first records, aliase
 namespaces and enums are in. C-style structs remain the second aggregate spelling.
 This is a source migration in progress, not two permanent user grammars.
 
-The **C compiler** now also accepts typed Nix-style functions and application:
+The C compiler and the replacement binding driver accept typed Nix-style
+expression-bodied functions and application:
 `add : int -> int -> int; add = a: b: a + b;`, called as `add 20 22`.
-`do { ... }` allows an imperative function body with the existing loops, name-first
-`var` locals, half-open `for i in a..b: do { ... }` ranges and `while cond: do { ... }`
-loops. These are still complete
-direct calls, not curried functions or closures. This is a Stage 0 extension: none of
-these new forms is added to the L-written drivers in this slice. Their documented
-node and syntax contracts remain unchanged.
+These are complete direct calls, not curried functions or closures. The C
+compiler also supports `do { ... }` function bodies, name-first `var` locals,
+half-open `for i in a..b: do { ... }` ranges and `while cond: do { ... }` loops.
+Those imperative forms are not yet supported by the L-written driver.
 
 The executable stack through **#37 is already merged** at `e2ca42a3`, but that work
 is in the **C frontend**, not these L modules:
@@ -176,9 +175,9 @@ magnitude is legal; the lexer does not accept it as an ordinary positive int val
 
 ASCII identifiers, decimal literals, comments and literal-backed string escapes
 match Stage 0's lexical subset. The scanner additionally recognizes replacement
-keywords `let`, `in`, `var`, `then`, `record`, `alias` and the adjacent `=>` token.
-The latter remains lexable for diagnostics/models, but arrow function definitions
-are no longer replacement syntax. Legacy parser cursors temporarily expose those six keywords as names
+keywords `let`, `in`, `var`, `then`, `record`, `alias` and the adjacent `->` token
+for signatures. `=>` remains lexable for diagnostics/models, but is not part of
+replacement syntax. Legacy parser cursors temporarily expose those six keywords as names
 to keep existing bootstrap inputs usable; the replacement parser reserves them
 in both headers and bodies. This compatibility is migration scaffolding, not a
 permanent second source grammar. Comments are non-nesting and may contain high bytes, but not NUL.
@@ -517,7 +516,7 @@ int main() {
 }
 ```
 
-Top-level constants require a written type. Functions use `[pub] Type name([const]
+Top-level constants require a written type. C-style functions use `[pub] Type name([const]
 Type parameter, ...) { statements }`, without a trailing semicolon. Parameters/results
 use the same primitive/qualified written types as bindings and fields. Named result
 types are distinguished from name-first bindings without backtracking or retaining
@@ -525,6 +524,25 @@ extra name nodes for ordinary binding identifiers. No parameter defaults,
 array/pointer/variadic signatures, `(void)` shorthand or prototypes without
 `extern` are added. Empty parameter lists use `()`. External declarations keep
 the same signature grammar with leading `extern` and a trailing `;`, not a body.
+
+Nix-style expression-bodied functions use adjacent signatures and definitions:
+
+```text
+pub add: int -> int -> int;
+add = a: b: a + b;
+main: () -> int;
+main = add 20 22;
+```
+
+The last written type is the result. The definition repeats the exact signature
+name and supplies one `name:` per parameter, in signature order. `()` is required
+for a zero-parameter signature. In the expression body, `f arg1 arg2` puts both
+arguments in one call, application binds above infix operators, and `f ()` calls
+with no arguments. Group nested calls, conditionals, `let` and unary operands
+when passing them as arguments. Field and index tails bind to an argument unless
+the application is grouped or was a zero-argument call. There is no comma
+separator in application. C-style bodies and initializers keep `f(...)`.
+Arity at call sites, name resolution and types are not checked by this driver.
 
 C-style bodies compose the existing statement parser in replacement-expression
 mode: blocks, `if`/optional `else`, `while`, `for`, `switch`/`case`/`default`,
@@ -546,9 +564,9 @@ Local bindings inside `let` may omit `: Type`, but require `= expression;`.
 `var` marks a mutable local; plain locals are immutable. Empty binding lists and
 nested `let/in` expressions are syntax-valid. The body after `in` is a full
 expression; grouping bounds its extent when it is used before another operator.
-Calls use `f(...)`, not whitespace application. Existing scalar expressions,
-qualification, conversions, field/index access and update/assignment syntax can
-be recorded, but positional legacy struct literals are rejected in this mode.
+Existing scalar expressions, qualification, conversions, field/index access and
+update/assignment syntax can be recorded, but positional legacy struct literals
+are rejected in this mode.
 
 The intended binding semantics are **eager and sequential**. This parser records
 source order, names, written types and mutability; it does not implement scope
@@ -571,8 +589,8 @@ primitive/qualified grammar as other written types. This does not add local
 statics, `static const`, multidimensional arrays or name-first static syntax.
 
 External functions use `[pub] extern Type name([const] Type parameter, ...);`.
-The `extern` marker is required for a bodyless signature; ordinary definitions
-still require their block. External declarations require `;` and reject a body,
+The `extern` marker is required for a standalone signature; ordinary C-style
+definitions still require their block. External declarations require `;` and reject a body,
 default parameters, array/pointer/variadic signatures or external variables.
 Leading parameter `const` keeps the same readonly-intent metadata as definitions.
 
@@ -813,8 +831,8 @@ not language limits or an executable namespace implementation.
 `bindings::parse()` replays input and requires EOF. It returns a `Module` root in
 its own **1024-node declaration arena**; at most **256 functions** fit. Parameters
 and constants use declaration nodes but do not count as functions. The shared
-header and expression arenas each retain their **2048-node** limit; function bodies
-share the existing **1024-node statement arena**. All budgets cover the whole file;
+header and expression arenas each retain their **2048-node** limit; C-style
+function bodies share the existing **1024-node statement arena**. All budgets cover the whole file;
 the shared expression/statement depth remains **48**, including `let`
 initializers and bodies. Iterative sibling/parameter lists add no depth level;
 each active namespace body adds one.
@@ -825,7 +843,7 @@ absent links; IDs expire at source replacement or any shared-parser restart.
 
 Declaration nodes expose token start/length/line/column, identifier
 `name_start`/`name_length`, `exported`, parameter-only `immutable`, function-only
-`external` and six links:
+`external` and `separate_signature`, and six links:
 
 - `Module.header` is a header-arena ID; `items` is its first declaration.
 - `Constant.type` is an expression-arena `Type`; `body` is its initializer.
@@ -833,9 +851,9 @@ Declaration nodes expose token start/length/line/column, identifier
   in `body` and absent `array`; an array has its length in expression-arena `array`
   and absent `body`. `items`/`header` are absent and `immutable` is false.
 - `Function.type` is its written result `Type`; `items` is the first declaration-
-  arena `Parameter`. Definitions have a statement-arena block in `body`, not an
-  expression ID; externs have `external` true and absent `body`.
-  This ownership replaces the superseded expression-body contract.
+  arena `Parameter`. C-style definitions have a statement-arena block in `body`;
+  externs have `external` true and absent `body`. Nix-style definitions have
+  `separate_signature` true and an expression-arena ID in `body`.
 - `Parameter.type` is its written `Type`; `immutable` records leading `const`.
   Parameters have no initializer. Other declaration kinds keep `immutable` false,
   including constants whose kind already records their separate intended meaning.
@@ -861,11 +879,14 @@ Declaration nodes expose token start/length/line/column, identifier
   in-memory AST data, not a permanent API or serialized/artifact change.
   Declaration metadata refers to the leading `pub`, `static`, `extern`, `struct`, result type or binding name,
   not the whole span. Parameter metadata refers to leading `const` or its written
-  type token, with a separate identifier span.
+  type token, with a separate identifier span (in the definition for a Nix parameter).
 
 The existing expression `Node` shape is unchanged. Replacement-only internal kinds use
 the same expression arena:
 
+- Applications reuse `Call`: `left` is the callee and `right` is the first
+  argument or -1. Argument siblings are linked through `next` in written order.
+  The token span points to the first argument (or `(` in `f ()`).
 - `Type.value` is `expressions::type_kind` (`Int`, `Bool`, `Byte`, `String`, `Void`,
   `Auto` or `Named`). A named type has its retained `Name` chain in `left`.
 - `Binding` metadata refers to its identifier. `value` is 0 for plain bindings or
