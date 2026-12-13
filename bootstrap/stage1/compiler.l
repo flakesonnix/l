@@ -176,6 +176,16 @@ int find_local(expressions::Node at) {
     return -1;
 }
 
+// Named annotations use the same lexical precedence as constructor names.
+int scoped_annotation(int id) {
+    expressions::Node type = expressions::node(id);
+    if (type.kind == expressions::kind::Type && type.value == expressions::type_kind::Named) {
+        expressions::Node name = expressions::node(type.left);
+        if (find_local(name) != -1) { reject(Error::RecordType, name); return type_tag::Void; }
+    }
+    return types::annotation(id, false);
+}
+
 int resolve_call(int id) {
     expressions::Node name = expressions::node(id);
     if (name.kind == expressions::kind::Name && find_local(name) != -1) {
@@ -429,7 +439,7 @@ int compile_expression(int id, int depth) {
                 initial = binding.next;
                 continue;
             }
-            if (binding.right != -1) declared = types::annotation(binding.right, false);
+            if (binding.right != -1) declared = scoped_annotation(binding.right);
             if (!ok()) return -1;
             if (declared != value_type(value)) { reject(Error::Type, binding); return -1; }
             int variable = slot(declared, binding);
@@ -610,7 +620,7 @@ bool compile_statement(int id, int depth) {
         int value = compile_expression(binding.left, depth + 1);
         if (!ok()) return false;
         int type = value_type(value);
-        if (binding.right != -1 && types::annotation(binding.right, false) != type) {
+        if (binding.right != -1 && scoped_annotation(binding.right) != type) {
             reject(Error::Type, binding);
             return false;
         }
@@ -765,11 +775,15 @@ void resolve_signature(int id, bool standard_io) {
     while (parameter_id != -1) {
         expressions::Node parameter = expressions::node(parameter_id);
         if (end - start == max_frame_slots) { reject(Error::Limit, parameter); return; }
-        int type = types::annotation(parameter.left, false);
+        int type = scoped_annotation(parameter.left);
         types::check_public(type, declaration.exported, parameter.left);
         if (!ok()) return;
         if (end == expressions::max_nodes) { reject(Error::Limit, parameter); return; }
         parameter_types[end++] = type;
+        // Earlier parameters are in scope for later annotations, but do not
+        // allocate slots until body lowering.
+        bind_local(parameter, no_register, type);
+        if (!ok()) return;
         parameter_id = parameter.next;
     }
     if (binding.right != -1) {
@@ -886,8 +900,10 @@ void compile_file() {
     }
     if (current_module >= 0) symbols::bind_imports(header.items);
     if (!ok()) return;
+    restore_bindings(0);
     for (int function = first; function < function_count; function++) {
         resolve_signature(function, standard_io);
+        restore_bindings(0);
         if (!ok()) return;
     }
     if (current_module <= 0 && entry == -1) {

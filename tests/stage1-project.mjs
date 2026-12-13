@@ -826,4 +826,93 @@ int main(){return Wide{${fields.map(() => '42').join(',')}}.f63;}`,
   ],
 });
 
+pair('record-local-shadowing-and-restoration', {
+  'src/main.l': [
+    'module app.main;',
+    `type Point = { x: int; };
+pub let main = fn(): int => do {
+    var total = 0;
+    { var Point = 2; total = Point; }
+    return let p: Point = Point { x = 40; }; in p.x + total;
+};`,
+    `struct Point{int x;};
+int main(){int total=0;{int Point=2;total=Point;}Point p=Point{40};return p.x+total;}`,
+  ],
+});
+pair('record-annotation-shadowed-by-local', {
+  'src/main.l': [
+    'module app.main;',
+    `type Point = { x: int; };
+pub let main = fn(): int => let saved = Point { x = 42; }; Point = 0; copy: Point = saved; in copy.x;`,
+    `struct Point{int x;}; int main(){Point saved=Point{42};int Point=0;Point copy=saved;return copy.x;}`,
+  ],
+}, { error: /expected a nominal record type/, reference: /local binding is not callable or a namespace/ });
+pair('record-annotation-shadowed-by-parameter', {
+  'src/main.l': [
+    'module app.main;',
+    `type Point = { x: int; };
+let take = fn(Point: int, p: Point): int => p.x;
+pub let main = fn(): int => take(0, Point { x = 42; });`,
+    `struct Point{int x;}; int take(int Point,Point p){return p.x;}int main(){return take(0,Point{42});}`,
+  ],
+}, { error: /expected a nominal record type/, reference: /local binding is not callable or a namespace/ });
+pair('qualified-record-annotation-shadowed-by-local', {
+  'src/points.l': points,
+  'src/main.l': [
+    'module app.main; import app.points as points;',
+    `pub let main = fn(): int => let saved = points::build(20); points = 0; copy: points::Point = saved; in copy.x;`,
+    `int main(){points::Point saved=points::build(20);int points=0;points::Point copy=saved;return copy.x;}`,
+  ],
+}, { error: /expected a nominal record type/, reference: /local binding is not callable or a namespace/ });
+pair('private-record-qualified-import', {
+  'src/main.l': [
+    'module app.main; import app.points as points;',
+    'pub let main = fn(): int => points::Hidden { x = 42; }.x;',
+    'int main(){return points::Hidden{42}.x;}',
+  ],
+  'src/points.l': ['module app.points;', 'type Hidden = {x:int;};', 'struct Hidden{int x;};'],
+}, { error: /inaccessible symbol/, reference: /inaccessible symbol/ });
+pair('record-copy-across-calls', {
+  'src/main.l': [
+    'module app.main;',
+    `type Packet = { code: byte; label: string; valid: bool; number: int; };
+let copy = fn(p: Packet): Packet => p;
+let update = fn(p: Packet): Packet => Packet { number = p.number + 20; code = p.code; valid = p.valid; label = p.label; };
+pub let main = fn(): int => do {
+    return let original = Packet { label = "tag"; code = byte(2); number = 20; valid = true; };
+        saved: Packet = copy(original); updated: Packet = update(saved);
+    in if original.number != 20 then 1 else if saved.number != 20 then 2
+        else if updated.label != "tag" then 3 else if !updated.valid then 4
+        else if saved.code != byte(2) then 5 else updated.number + int(updated.code);
+};`,
+    `struct Packet{byte code;string label;bool valid;int number;};
+Packet copy(Packet p){return p;}
+Packet update(Packet p){p.number=p.number+20;return p;}
+int main(){
+Packet original=Packet{byte(2),"tag",true,20};
+Packet saved=copy(original);Packet updated=update(saved);
+if(original.number!=20)return 1;if(saved.number!=20)return 2;
+if(updated.label!="tag")return 3;if(!updated.valid)return 4;if(saved.code!=byte(2))return 5;
+return updated.number+int(updated.code);}`,
+  ],
+});
+for (const [order, imports] of [
+  ['left-first', 'import app.left as l; import app.right as r;'],
+  ['right-first', 'import app.right as r; import app.left as l;'],
+]) {
+  pair(`record-import-order-${order}`, {
+    'src/main.l': main(imports, 'l::get(l::make()) + r::get(r::make())'),
+    'src/left.l': [
+      'module app.left;',
+      'pub type Tag = { x: int; }; pub let make = fn(): Tag => Tag {x=22;}; pub let get = fn(t: Tag): int => t.x;',
+      'pub struct Tag{int x;};pub Tag make(){return Tag{22};}pub int get(Tag t){return t.x;}',
+    ],
+    'src/right.l': [
+      'module app.right;',
+      'pub type Tag = { text: string; x: int; }; pub let make = fn(): Tag => Tag {x=17; text="tag";}; pub let get = fn(t: Tag): int => t.x+t.text.length;',
+      'pub struct Tag{string text;int x;};pub Tag make(){return Tag{"tag",17};}pub int get(Tag t){return t.x+t.text.length;}',
+    ],
+  });
+}
+
 console.log(`stage1 project: ${projects} projects compared against Stage 0, ${commands} commands passed`);

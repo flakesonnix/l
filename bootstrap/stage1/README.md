@@ -1141,7 +1141,8 @@ pub let sum = fn(p: Point): int => p.x + p.y;
 
 Each `type Name = { ... };` declares a distinct identity, even when two
 layouts match. A record must declare 1–64 uniquely named fields of type
-`int`, `bool`, `byte` or `string`. All fields are readable. The compiler
+`int`, `bool`, `byte` or `string`. Fields of a visible record are readable;
+there is no separate per-field visibility syntax in this slice. The compiler
 uses the existing 1.9 struct table (up to 256 record types); there is no
 new runtime representation.
 
@@ -1150,7 +1151,9 @@ types. Initializers evaluate in written order; storage follows field declaration
 order. Record values can be held by local `let` bindings, read via `p.field`,
 passed as parameters and returned by value. `pub` record types can be imported
 by qualification or selective import. A public function cannot expose a
-private record type in its signature.
+private record type in its signature. Type annotations and constructors both
+honor lexical shadowing: a local can hide a type or module alias, and an
+earlier parameter can hide a name in a later parameter's annotation.
 
 Anonymous record types and legacy positional constructors remain syntax-only.
 Field writes, mutable record bindings, nested records, record equality, module
