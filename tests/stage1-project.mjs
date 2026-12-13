@@ -198,4 +198,128 @@ pair('ambiguous-root', crossPackage, {
   error: /ambiguous module resolution/,
 });
 
+const settings = ['module app.settings;',
+  `pub let answer: int = base + hidden;
+let hidden = 2;
+let base: int = 40;
+pub let enabled = answer == 42;
+pub let twice = fn(n: int): int => n * 2;`,
+  `pub const int answer = base + hidden;
+const int hidden = 2;
+const int base = 40;
+pub const bool enabled = answer == 42;
+pub int twice(int n){return n*2;}`,
+];
+pair('qualified-values-and-forward-references', {
+  'src/main.l': [
+    'module app.main; import app.settings;',
+    'let answer = app::settings::answer; pub let main = fn(): int => if app::settings::enabled then answer else 0;',
+    'const int answer = app::settings::answer; int main(){if(app::settings::enabled)return answer;return 0;}',
+  ],
+  'src/settings.l': settings,
+});
+pair('alias-values', {
+  'src/main.l': main('import app.settings as cfg;', 'cfg::twice(cfg::answer / 2)'),
+  'src/settings.l': settings,
+});
+pair('selective-values-and-functions', {
+  'src/main.l': main('import app.settings::{answer as result, twice};', 'twice(result / 2)'),
+  'src/settings.l': settings,
+});
+pair('lexical-and-module-shadowing', {
+  'src/main.l': [
+    'module app.main; import app.settings::{answer as n, twice};',
+    `let n = 20;
+let extra = fn(n: int): int => twice(n);
+pub let main = fn(): int => n + (let n = 11; in extra(n));`,
+    `const int n = 20;
+int extra(int n){return twice(n);}
+int main(){int x=n;{int n=11;return x+extra(n);}}`,
+  ],
+  'src/settings.l': settings,
+});
+pair('private-qualified-value', {
+  'src/main.l': main('import app.settings as c;', 'c::hidden'),
+  'src/settings.l': settings,
+}, { error: /inaccessible symbol.*private/ });
+pair('private-selective-value', {
+  'src/main.l': main('import app.settings::{hidden};', '42'),
+  'src/settings.l': settings,
+}, { error: /inaccessible symbol/, reference: /selective import requires pub/ });
+pair('transitive-value-not-visible', {
+  'src/main.l': main('import app.config;', 'app::settings::answer'),
+  'src/config.l': ['module app.config; import app.settings;',
+    'pub let result = app::settings::answer;', 'pub const int result = app::settings::answer;'],
+  'src/settings.l': settings,
+}, { error: /unknown binding/, reference: /unknown qualified name/ });
+pair('module-values-are-immutable', {
+  'src/main.l': main('import app.settings as c;', 'c::answer = 1'),
+  'src/settings.l': settings,
+}, { error: /cannot assign to a module value/, reference: /const|mutable/ });
+pair('module-values-are-not-callable', {
+  'src/main.l': main('import app.settings as c;', 'c::answer()'),
+  'src/settings.l': settings,
+}, { error: /not callable/, reference: /unknown function|not callable/ });
+pair('module-value-collides-with-function', {
+  'src/main.l': [
+    'module app.main;',
+    'let x = fn(): int => 0; let x = 42; pub let main = fn(): int => 42;',
+    'int x(){return 0;} const int x=42; int main(){return 42;}',
+  ],
+}, { error: /duplicate binding/, reference: /conflict|duplicate/ });
+pair('value-annotation-mismatch-in-unused-dependency', {
+  'src/main.l': main('import app.settings;', '42'),
+  'src/settings.l': ['module app.settings;', 'let invalid: bool = 1;', 'const bool invalid=1;'],
+}, { error: /settings\.l:2:[0-9]+: error: type mismatch/, reference: /settings\.l:2:[0-9]+: error:/ });
+pair('constant-dependency-cycle', {
+  'src/main.l': main('import app.settings;', '42'),
+  'src/settings.l': ['module app.settings;',
+    'let a: int = b; let b: int = c; let c: int = a;',
+    'const int a=b; const int b=c; const int c=a;'],
+}, { error: /settings\.l:2:[0-9]+: error: constant dependency cycle/ });
+pair('short-circuit-constant-dependencies', {
+  'src/main.l': [
+    'module app.main;',
+    'let ready: bool = true || ready; let no = false && (1 / 0 == 0); pub let main = fn(): int => if ready != no then 42 else 0;',
+    'const bool ready=true||ready; const bool no=false&&(1/0==0); int main(){if(ready!=no)return 42;return 0;}',
+  ],
+});
+pair('unselected-constant-reference-is-resolved', {
+  'src/main.l': [
+    'module app.main;',
+    'let bad: bool = false && missing; pub let main = fn(): int => 42;',
+    'const bool bad=false&&missing; int main(){return 42;}',
+  ],
+}, { error: /unknown binding/, reference: /unknown (?:name|local)/ });
+pair('constant-integer-boundaries', {
+  'src/main.l': [
+    'module app.main;',
+    `let min: int = -2147483648;
+let max = 2147483647;
+let correct = min - min == 0 && max * 1 == max && 0 * min == 0 && (-1073741824) * 2 == min
+    && min / 2 == -1073741824 && min % 3 == -2 && (-2147483647) * -1 == max;
+pub let main = fn(): int => if correct then 42 else 0;`,
+    `const int min=-2147483648;
+const int max=2147483647;
+const bool correct=min-min==0 && max*1==max && 0*min==0 && (-1073741824)*2==min
+    && min/2==-1073741824 && min%3==-2 && (-2147483647)*-1==max;
+int main(){if(correct)return 42;return 0;}`,
+  ],
+});
+for (const [name, expression, error] of [
+  ['add-overflow', '2147483647 + 1', /integer overflow/],
+  ['sub-overflow', '-2147483648 - 1', /integer overflow/],
+  ['mul-overflow', '(-2147483648) * -1', /integer overflow/],
+  ['neg-overflow', '-(-2147483648)', /integer overflow/],
+  ['division-overflow', '(-2147483648) / -1', /integer overflow/],
+  ['remainder-overflow', '(-2147483648) % -1', /integer overflow/],
+  ['division-by-zero', '1 / 0', /division by zero/],
+]) {
+  pair(name, {
+    'src/main.l': ['module app.main;',
+      `let bad: int = ${expression}; pub let main = fn(): int => 42;`,
+      `const int bad = ${expression}; int main(){return 42;}`],
+  }, { error });
+}
+
 console.log(`stage1 project: ${projects} projects compared against Stage 0, ${commands} commands passed`);

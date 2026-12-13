@@ -24,7 +24,7 @@ Module/namespace files also support provisional
 [type declarations](#provisional-type-declarations). A narrow
 [executable slice](#executable-slice) compiles `pub let main = fn(): int => …;`
 and direct calls to local or imported `int`/`bool` functions to existing
-1.9 bytecode.
+1.9 bytecode. It also folds immutable module-level `int`/`bool` values.
 The approved replacement is typed and Nix-inspired: declarative bindings,
 `let/in`, records and expression-oriented functions, with explicit modules.
 It is a breaking source migration, not a permanent dual grammar. The complete
@@ -1026,7 +1026,7 @@ Local `int`/`bool` annotations are optional. Local bindings are sequential and
 can shadow earlier names.
 
 Functions as values, closures, records, lists, strings, namespaces, type aliases,
-non-function file bindings and legacy declarations are not supported. The stdin
+and legacy declarations are not supported. The stdin
 driver also rejects imports. Compilation errors write a `compiler:line:column:` diagnostic
 to stderr, exit 65 and write no bytecode. Successful compilation writes only
 bytecode to stdout.
@@ -1037,6 +1037,30 @@ Arithmetic uses the existing checked opcodes, so overflow, division by zero and
 first slots of each function, followed by slots for locals and conditional
 merges. Output uses the established bytecode verifier and VM without format
 changes. The driver itself is still compiled by Stage 0, not self-hosted.
+
+### Module-level values
+
+`[pub] let name[: int|bool] = constant_expression;` declares an immutable
+module value. An omitted annotation is inferred. Values and functions share the
+same module declaration namespace. To read a value, use its unqualified name
+in the declaring module, a qualified import (`math::factor`), or a selective
+import (`import app.math::{factor as scale};`). Imports obey the same visibility
+rules as functions. Lexical bindings shadow module names as usual.
+
+Initializers support literals, value references, arithmetic, comparisons,
+short-circuit `&&`/`||`, conditionals, and pure lexical `let/in`. Function calls
+and assignments are not permitted. All initializers are type-checked, including
+unused declarations and unselected branches. Evaluation skips unselected
+branches and short-circuited operands. Forward references work; cycles in type
+inference or evaluated dependencies are errors. An explicit type can break a
+cycle in type inference, but cannot make an evaluated dependency cycle legal.
+Overflow and division by zero in evaluated initializers are compilation errors.
+
+The compiler collects declarations and binds imports before type-checking and
+folding each module's values. Function lowering emits ordinary literal
+instructions for value references: no global slots, runtime initialization, or
+bytecode changes. A linked project has at most 1024 module values; initializer
+analysis is bounded to 96 recursive expression/dependency steps on one path.
 
 ### Compiling multiple modules
 
@@ -1056,7 +1080,7 @@ module supplies `pub let main = fn(): int => …;`.
 
 Use `import app.math;` with `app::math::sum(...)`, `import app.math as math;`
 with `math::sum(...)`, or `import app.math::{sum as total};` with `total(...)`.
-Only `pub` functions are accessible from another module. Transitive imports are
+Only `pub` functions and values are accessible from another module. Transitive imports are
 loaded but are not visible unless imported directly. Functions can recurse
 within their own module; mutual recursion across modules would require a
 forbidden import cycle. Types, argument evaluation order and the 1.9 bytecode

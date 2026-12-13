@@ -35,6 +35,7 @@ build/stage1-function.lbc: build/l bootstrap/stage1/lexer.l bootstrap/stage1/exp
 
 STAGE1_COMPILER_SOURCES = bootstrap/stage1/compiler.l bootstrap/stage1/lexer.l bootstrap/stage1/expressions.l \
                           bootstrap/stage1/statements.l bootstrap/stage1/headers.l bootstrap/stage1/functions.l \
+                          bootstrap/stage1/diagnostics.l bootstrap/stage1/scalar.l bootstrap/stage1/symbols.l bootstrap/stage1/values.l \
                           bootstrap/stage1/project.l bootstrap/stage1/package.json stdlib/io.l
 
 build/stage1-compiler.lbc: build/l $(STAGE1_COMPILER_SOURCES)

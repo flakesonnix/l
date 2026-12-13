@@ -1,0 +1,46 @@
+// Scalar type rules shared by constant analysis and function lowering.
+module l.compiler.scalar;
+
+import l.compiler.expressions as expressions;
+import l.compiler.diagnostics as diag;
+
+pub const int Void = 0;
+pub const int Int = 1;
+pub const int Bool = 2;
+
+pub int annotation(int id) {
+    expressions::Node type = expressions::node(id);
+    if (type.kind == expressions::kind::Type) {
+        if (type.value == expressions::type_kind::Int) return Int;
+        if (type.value == expressions::type_kind::Bool) return Bool;
+    }
+    diag::reject(diag::Error::Unsupported, type);
+    return Void;
+}
+
+pub int unary(int op, int operand) {
+    if (op == expressions::op::Bang && operand == Bool) return Bool;
+    if ((op == expressions::op::Plus || op == expressions::op::Minus) && operand == Int) return Int;
+    return Void;
+}
+
+pub int binary(int op, int left, int right) {
+    if (left != right || left == Void) return Void;
+    if (op == expressions::op::Equal || op == expressions::op::NotEqual) return Bool;
+    if (op == expressions::op::And || op == expressions::op::Or) {
+        if (left == Bool) return Bool;
+        return Void;
+    }
+    if (left != Int) return Void;
+    if (op == expressions::op::Less || op == expressions::op::LessEqual ||
+        op == expressions::op::Greater || op == expressions::op::GreaterEqual) return Bool;
+    if (op == expressions::op::Plus || op == expressions::op::Minus || op == expressions::op::Star ||
+        op == expressions::op::Slash || op == expressions::op::Percent) return Int;
+    return Void;
+}
+
+pub bool min_literal(expressions::Node node) {
+    if (node.op != expressions::op::Minus) return false;
+    expressions::Node operand = expressions::node(node.left);
+    return operand.kind == expressions::kind::Integer && operand.value == -2147483648;
+}

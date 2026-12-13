@@ -183,7 +183,8 @@ The driver writes bytecode to stdout and diagnostics to stderr. It accepts
 functions, including forward references and recursion. Bodies support
 arithmetic, lexical `let/in`, assignment and typed `if/then/else`. For imports,
 use the [Stage 1 project driver](../bootstrap/stage1/README.md#compiling-multiple-modules)
-with an explicit package manifest and entry module name.
+with an explicit package manifest and entry module name. Module-level `let`
+values of type `int` or `bool` are immutable and folded before bytecode emission.
 
 For binary-safe input/output through shared static storage:
 

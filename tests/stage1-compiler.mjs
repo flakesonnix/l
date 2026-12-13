@@ -95,6 +95,18 @@ accepted.push(
     main('if odd(3) then 42 else 0'),
   ), 42],
   ['conditional skips call', file(main('if true then 42 else trap()'), 'let trap = fn(): int => 1 / 0;'), 42],
+  ['folded module value', file(main('answer'), 'let answer: int = base + 2;', 'let base = 40;'), 42],
+  ['pure let in initializer', file(
+    'let base = 40;',
+    'let answer = let base: int = 2; copy = external; in copy + base;',
+    'let external = base;',
+    main('answer'),
+  ), 42],
+  ['constant conditional skips evaluation', file(
+    'let ready: bool = if true then true else ready;',
+    'let answer = if ready then 42 else 1 / 0;',
+    main('answer'),
+  ), 42],
   ['function table full', file(...helpers.slice(0, 255), main('helper254()')), 42],
   ['wide signature', file(main('42'),
     `let wide = fn(${Array.from({ length: 1019 }, (_, i) => `a${i}: int`).join(',')}): int => a1018;`,
@@ -125,7 +137,11 @@ rejected.push(
   ['import', file('import lib.help;', main('42')), unsupported],
   ['namespace', file('namespace ns {let help = fn(): int => 42;}', main('42')), unsupported],
   ['type alias', file('type Count = int;', main('42')), unsupported],
-  ['nonfunction file binding', file('let value = 42;', main('42')), unsupported],
+  ['unselected arm checked', file('let answer = if true then 42 else false;', main('42')), 'type mismatch'],
+  ['constant inference cycle', file('let a = b;', 'let b = c;', 'let c = a;', main('42')), 'constant dependency cycle detected'],
+  ['constant assignment', file('let answer = 42;', main('answer = 0')), 'cannot assign to a module value'],
+  ['function call in constant', file('let answer = helper();', 'let helper = fn(): int => 42;', main('42')), 'unsupported form in a constant initializer'],
+  ['assignment in constant', file('let answer = let x = 42; in x = 21;', main('answer')), 'unsupported form in a constant initializer'],
   ['type mismatch in unused function', file(main('42'), 'let helper = fn(): bool => 1;'), 'type mismatch'],
   ['unsupported parameter type', file(main('42'), 'let helper = fn(x: [int]): int => 42;'), unsupported],
   ['cross-function local name', file('let pad = fn(x: int): int => x;', main('x')), 'unknown binding'],
@@ -197,12 +213,21 @@ assert.match(inspected.stdout, /^f2 same -> bool \(2 parameters, 2 slots,/m);
 assert.match(inspected.stdout, /call +dst=\d+ a=0 b=0 c=3 /);
 ++commands;
 
+const folded = spawnSync(compiler, ['inspect', resolve(work, '0-folded module value.lbc')], { encoding: 'utf8' });
+assert.ifError(folded.error);
+assert.equal(folded.status, 0);
+assert.equal(emitted.get(0).get('folded module value').readUInt32LE(16), 0);
+assert.match(folded.stdout, /const +dst=0 a=42 /);
+assert.doesNotMatch(folded.stdout, /add\.checked|global\./);
+++commands;
+
 const replay = resolve(work, 'replay.l');
 const replayOutput = resolve(work, 'replay.lbc');
 writeFileSync(replay, `
 module tests.replay;
 import l.compiler.lexer as lexer;
 import l.compiler.compiler as compiler;
+import l.compiler.diagnostics as diag;
 
 int compile(string source) {
     lexer::reset();
@@ -218,12 +243,18 @@ int main() {
     compiler::Function caller = compiler::function_at(1);
     if (caller.arguments != 1 || caller.parameters != 0) return 3;
     if (compile(${JSON.stringify(program('let x = 1; y = missing; in x'))}) != -1) return 4;
-    if (compiler::error() != compiler::Error::Name || compiler::function_length() != 0) return 5;
+    if (compiler::error() != diag::Error::Name || compiler::function_length() != 0) return 5;
     if (compile(${JSON.stringify(program('42'))}) != 0 || compiler::function_length() != 1) return 6;
     compiler::Function info = compiler::function_at(0);
     if (info.slots != 0 || info.arguments != 0 || info.instructions != 2) return 7;
     if (compiler::instruction_at(0, 0, 2) != 42) return 8;
-    if (compile(${JSON.stringify(program('x'))}) != -1 || compiler::error() != compiler::Error::Name) return 9;
+    if (compile(${JSON.stringify(program('x'))}) != -1 || compiler::error() != diag::Error::Name) return 9;
+    if (compile(${JSON.stringify(file('let answer = 42;', main('answer')))}) != 0) return 10;
+    if (compiler::instruction_at(0, 0, 2) != 42) return 11;
+    if (compile(${JSON.stringify(file('let answer: int = answer;', main('42')))}) != -1 ||
+        compiler::error() != diag::Error::Cycle) return 12;
+    if (compile(${JSON.stringify(file('let answer = 21;', main('answer')))}) != 0 ||
+        compiler::instruction_at(0, 0, 2) != 21) return 13;
     return 0;
 }
 `);
