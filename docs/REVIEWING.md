@@ -16,12 +16,19 @@ scalar `let`/conditional values now run through the existing C compiler.
 The L-written frontend still checks syntax; merging these features did not make
 it a self-hosted compiler.
 
-The docs refresh (#38) and aggregate-expression extension (#39) are merged
-ancestors of current `main`, through the #57–#62 stack ending at `943811f`.
-PR #63 builds on that base and is not merged yet. It moves the surface syntax
-toward Nix-style definitions/application, with imperative loops/mutation,
-while retaining direct calls and the existing backend. No merge authorization
-beyond the completed #32–#37 sequence is implied.
+The docs refresh (#38) and aggregate-expression extension (#39) are in `main`'s
+history. #62 added syntax checking for Nix-style function definitions and
+direct calls. [#63](https://github.com/flakesonnix/l/pull/63) merged as
+`3ff84b8` from `b1ade273`. It adds Stage 1 syntax checking for `do` bodies,
+name-first `var` locals, half-open range loops, Nix `while`, conditional
+expression statements and indexed call statements. The shared Stage 1 lexer
+also accepts `#` line comments. #63 adds no Stage 1 semantic checking or code
+generation and does not change IR/bytecode 1.9.
+
+The [PR run](https://github.com/flakesonnix/l/actions/runs/49313810455) and
+[push run](https://github.com/flakesonnix/l/actions/runs/49313790617) each
+passed all four jobs at `b1ade273`. The [resulting-main run](https://github.com/flakesonnix/l/actions/runs/49324631820)
+is separate. Merge authorization is specific to each PR.
 
 | Review | Preserved head branch | Original head | Merge / resulting-main CI |
 | --- | --- | --- | --- |
@@ -232,10 +239,10 @@ separately; passing a feature-head run does not prove that run passed.
   cross-spelling/imported/overloaded calls. `do` is only a contextual whole-body
   marker; preserve C-body parsing and shared function/parameter budgets. No
   first-class functions, partial application, closures or new runtime metadata.
-+  Name-first local `var` declarations must remain contextual to Nix bodies,
-+  require an initializer, infer or check the written type, and reuse ordinary
-+  mutable slots/scopes including `for` initializers and shadowing. C declarations
-+  and `let var` must keep working. Range loops must evaluate both int bounds
+  Name-first local `var` declarations must remain contextual to Nix bodies,
+  require an initializer, infer or check the written type, and reuse ordinary
+  mutable slots/scopes including `for` initializers and shadowing. C declarations
+  and `let var` must keep working. Range loops must evaluate both int bounds
   once, left to right, before binding a fresh loop local; check half-open
   iteration, empty/reversed ranges, nesting, `break`/`continue`, mutation of the
   counter and C-body rejection. There is no step/iterator/lazy-sequence feature.
