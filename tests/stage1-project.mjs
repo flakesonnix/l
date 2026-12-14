@@ -968,12 +968,87 @@ pub let main = fn(): int =>
     else if math::clamp(0, -10, 10) != 0 then 8
     else if math::clamp(0, 3, 3) != 3 then 9
     else 0;`,
+  'src/text.l': String.raw`module app.text;
+import std.ascii as ascii;
+import std.strings as strings;
+
+let digits = "0123456789";
+let upper = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+let lower = "abcdefghijklmnopqrstuvwxyz";
+let spaces = " \t\n\x0b\x0c\r";
+
+pub let test_ascii = fn(): int => do {
+    for i in 0..256: do {
+        var value = byte(i);
+        var upper_at = offset(upper, value);
+        var lower_at = offset(lower, value);
+        var digit = offset(digits, value) >= 0;
+        var alpha = if upper_at >= 0 then true else lower_at >= 0;
+        var alnum = if alpha then true else digit;
+        var expected_lower = if upper_at >= 0 then lower[upper_at] else value;
+        var expected_upper = if lower_at >= 0 then upper[lower_at] else value;
+        if (ascii::is_digit(value) != digit) return 1;
+        if (ascii::is_alpha(value) != alpha) return 2;
+        if (ascii::is_alnum(value) != alnum) return 3;
+        if (ascii::is_space(value) != (offset(spaces, value) >= 0)) return 4;
+        if (ascii::to_lower(value) != expected_lower) return 5;
+        if (ascii::to_upper(value) != expected_upper) return 6;
+    }
+    return 0;
+};
+
+let offset = fn(members: string, value: byte): int => do {
+    for i in 0..members.length: do {
+        if (members[i] == value) return i;
+    }
+    return -1;
+};
+
+pub let test_strings = fn(): int => do {
+    var payload = "\xC3\xA9\0\x80\xFF";
+    if (!strings::starts_with("", "")) return 7;
+    if (strings::starts_with("", "x")) return 8;
+    if (!strings::ends_with("abc", "")) return 9;
+    if (strings::ends_with("abc", "xabc")) return 10;
+    if (!strings::starts_with(payload, "\xC3\xA9\0")) return 11;
+    if (!strings::ends_with(payload, "\0\x80\xFF")) return 12;
+    if (strings::index_of(payload, "\xFF") != 4) return 13;
+    if (strings::index_of("abxabcabc", "abc") != 3) return 14;
+    if (strings::index_of("abx", "aba") != -1) return 15;
+    if (strings::index_of("ab", "abc") != -1) return 16;
+    if (strings::index_of("abc", "") != 0) return 17;
+    if (strings::contains(payload, "\0\x81")) return 18;
+    if (!strings::contains(payload, "\0\x80")) return 19;
+    if (strings::index_of("abca", "abba") != -1) return 20;
+    return 0;
+};`,
+  'src/libraries.l': `module app.libraries;
+import app.text as text;
+import std.fmt as fmt;
+import std.io as io;
+import std.math as math;
+
+pub let main = fn(): int => do {
+    var ascii_status = text::test_ascii();
+    if (ascii_status != 0) return ascii_status;
+    var string_status = text::test_strings();
+    if (string_status != 0) return string_status;
+    fmt::write_int(0);
+    io::write_byte(byte(124));
+    fmt::write_int(1200);
+    fmt::write_int_line(-42);
+    fmt::write_int_line(-2147483648);
+    fmt::write_int_line(2147483647);
+    fmt::write_int_line(math::clamp(12, 1, 8));
+    return 0;
+};`,
 }, [...ownRoots, { package: 'stdlib', prefix: 'std', path: resolve(root, 'stdlib/stage1') }],
 [{ from: 'app', to: 'stdlib' }]);
 
 executableProject('stdlib-math', stdlibManifest, 'app.main');
+executableProject('stdlib-together', stdlibManifest, 'app.libraries', '0|1200-42\n-2147483648\n2147483647\n8\n');
 const exampleManifest = resolve(root, 'examples/new_project/package.json');
 executableProject('config', exampleManifest, 'app.config_demo');
 executableProject('cooperative', exampleManifest, 'app.cooperative', 'ABABA');
 
-console.log(`stage1 project: ${projects} projects compared against Stage 0, 3 standalone projects, ${commands} commands passed`);
+console.log(`stage1 project: ${projects} projects compared against Stage 0, 4 standalone projects, ${commands} commands passed`);

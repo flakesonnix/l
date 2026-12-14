@@ -521,20 +521,62 @@ survives individual VM executions and trap cleanup.
 
 ### Standard library modules
 
-Import modules explicitly, for example `import std.math as math;` and
-`math::clamp(value, 1, 16)`. Set the manifest's `std` root to `stdlib/`
-for Stage 0, or `stdlib/stage1/` for the new Stage 1 syntax. Both roots
-provide `std.math` and the four `std.io` intrinsics.
+All standard modules below have the same import names and public API in
+Stage 0 and Stage 1. Register the source directory once per project:
+[`stdlib/`](stdlib/) for Stage 0 (legacy syntax) or
+[`stdlib/stage1/`](stdlib/stage1/) for Stage 1. `std.io` is also available
+from both roots.
 
 | Module | Public API |
 | --- | --- |
-| [`std.math`](stdlib/math.l) (also [Stage 1](stdlib/stage1/math.l)) | `min`, `max`, `sign` (−1, 0 or 1), `clamp(value, lower, upper)` (inclusive; reversed bounds are swapped). All take and return `int`. |
-| [`std.ascii`](stdlib/ascii.l) (Stage 0) | `is_digit`, `is_alpha`, `is_alnum`, `is_space`, `to_lower`, `to_upper` on `byte` values. Space means ASCII 9–13 or 32. Case conversion preserves all non-matching bytes. |
-| [`std.strings`](stdlib/strings.l) (Stage 0) | `starts_with`, `ends_with`, `index_of`, `contains` on byte strings. `index_of` returns the first byte offset or −1; an empty pattern matches at 0. NUL and non-ASCII bytes are ordinary bytes. |
-| [`std.fmt`](stdlib/fmt.l) (Stage 0) | `write_int` and `write_int_line` write signed 32-bit decimal to stdout. Only `write_int_line` appends LF. |
+| [`std.math`](stdlib/stage1/math.l) | `min`, `max`, `sign` (−1, 0 or 1), `clamp(value, lower, upper)` (inclusive; reversed bounds are swapped). All take and return `int`. |
+| [`std.ascii`](stdlib/stage1/ascii.l) | `is_digit`, `is_alpha`, `is_alnum`, `is_space`, `to_lower`, `to_upper` on `byte` values. Space means ASCII 9–13 or 32. Case conversion preserves all non-matching bytes. |
+| [`std.strings`](stdlib/stage1/strings.l) | `starts_with`, `ends_with`, `index_of`, `contains` on byte strings. `index_of` returns the first byte offset or −1; an empty pattern matches at 0. NUL and non-ASCII bytes are ordinary bytes. |
+| [`std.fmt`](stdlib/stage1/fmt.l) | `write_int` and `write_int_line` write signed 32-bit decimal to stdout. Only `write_int_line` appends LF. |
 
 `std.strings` substring searches scan candidate offsets directly; long,
 repetitive inputs can hit the VM instruction limit.
+
+#### Use the standard library in your own project
+
+For a Stage 1 app, put this `package.json` in your project. Replace the
+absolute path with the path to your L checkout's `stdlib/stage1` directory,
+or use a path relative to `package.json`. You do not need to copy the modules.
+
+```json
+{
+  "version": 1,
+  "package": "example",
+  "module_roots": [
+    {"package": "example", "prefix": "app", "path": "src"},
+    {"package": "stdlib", "prefix": "std", "path": "/path/to/L/stdlib/stage1"}
+  ],
+  "dependencies": [{"from": "example", "to": "stdlib"}]
+}
+```
+
+In `src/main.l`, import just the modules you use. Dependencies of those
+modules, such as `std.fmt`'s import of `std.io`, are resolved automatically.
+
+```l
+module app.main;
+
+import std.math as math;
+import std.fmt as fmt;
+
+pub let main = fn(): int => do {
+    fmt::write_int_line(math::clamp(12, 1, 8));
+    return 0;
+};
+```
+
+Build the toolchain once with `make stage1` in your L checkout. From your app
+directory, compile and run (set `L` to your L checkout's absolute path):
+
+```sh
+node "$L/bootstrap/stage1/compile_project.mjs" --manifest package.json app.main > main.lbc &&
+  "$L/build/l" run main.lbc  # Prints 8, followed by a newline
+```
 
 ### Standard stream I/O
 
