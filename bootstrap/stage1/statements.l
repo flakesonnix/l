@@ -272,7 +272,17 @@ Head simple() {
     if (type_token.kind == lexer::Kind::Name) {
         int name = expressions::parse_name();
         if (!ok()) return Head{-1, -1};
-        if (immutable || at(lexer::Kind::Name)) {
+        if (immutable) {
+            return Head{-1, declaration(start, immutable, type_kind::Named, name)};
+        }
+        if (at(lexer::Kind::Name)) {
+            // exact `Name name[index];` shape is represented as a Call tree; semantic phase reinterprets it as an array declaration when the head names a type (Stage0 indexed_statement parity).
+            if (nix_mode && !lexer::followed_by_kind(lexer::Kind::Assign)) {
+                int result = expressions::parse_from_name(name, type_token);
+                ok();
+                expect(lexer::Kind::Semicolon, Error::ExpectedSemicolon);
+                return Head{result, -1};
+            }
             return Head{-1, declaration(start, immutable, type_kind::Named, name)};
         }
         int result = expressions::parse_from_name(name, type_token);
@@ -318,6 +328,10 @@ int statement() {
             else nexts[last] = child;
             last = child;
         }
+    } else if (nix_mode && at(lexer::Kind::If) && lexer::if_expression_ahead()) {
+        Head head = simple();
+        result = make_node(kind::Expression, token);
+        if (result != -1) values[result] = head.expression;
     } else if (take(lexer::Kind::If)) {
         int test = condition();
         int yes = statement();
@@ -333,12 +347,15 @@ int statement() {
             if (at(lexer::Kind::Colon)) {
                 take(lexer::Kind::Colon);
                 body = do_body();
-            } else if (expressions::has_infix_or_postfix() ||
+            } else if ((expressions::has_infix_or_postfix() &&
+                        !at(lexer::Kind::Plus) && !at(lexer::Kind::Minus)) ||
                        (at(lexer::Kind::LeftBrace) && lexer::colon_before_semicolon())) {
                 test = expressions::parse_continuation(test);
                 expect(lexer::Kind::Colon, Error::ExpectedColon);
                 body = do_body();
-            } else if (expressions::starts_application_argument() && lexer::colon_before_semicolon()) {
+            } else if ((expressions::starts_application_argument() ||
+                        at(lexer::Kind::Plus) || at(lexer::Kind::Minus)) &&
+                       lexer::colon_before_semicolon()) {
                 test = expressions::parse_continuation(test);
                 expect(lexer::Kind::Colon, Error::ExpectedColon);
                 body = do_body();

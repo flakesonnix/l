@@ -286,6 +286,14 @@ Error skip_trivia() {
             }
             continue;
         }
+        if (value == 35) {
+            while (position < source_length && peek(0) != 10) {
+                int current = peek(0);
+                advance();
+                if (current == 0) return Error::Nul;
+            }
+            continue;
+        }
         if (value == 47 && peek(1) == 42) {
             advance();
             advance();
@@ -382,6 +390,115 @@ pub bool colon_before_semicolon() {
         else if (group_depth == 0 && bindings == 0 && kind == Kind::Colon) { result = true; done = true; }
         else if (group_depth == 0 && bindings == 0 && kind == Kind::Semicolon) done = true;
         else if (kind == Kind::End || kind == Kind::Invalid) done = true;
+    }
+    position = saved_position;
+    line = saved_line;
+    column = saved_column;
+    start = saved_start;
+    token_line = saved_token_line;
+    token_column = saved_token_column;
+    failure = saved_failure;
+    magnitude = saved_magnitude;
+    text_length = saved_text_length;
+    return result;
+}
+
+// Scan clobbers decoded text; caller must have consumed the current Text token.
+pub bool if_expression_ahead() {
+    if (failure != Error::None) return false;
+    int saved_position = position;
+    int saved_line = line;
+    int saved_column = column;
+    int saved_start = start;
+    int saved_token_line = token_line;
+    int saved_token_column = token_column;
+    Error saved_failure = failure;
+    int saved_magnitude = magnitude;
+    int saved_text_length = text_length;
+    bool result = false;
+    bool done = false;
+    bool group_done = false;
+    int depth = 0;
+    Token first = next();
+    Token ahead = first;
+    if (first.kind != Kind::LeftParen) {
+        result = true;
+        done = true;
+    }
+    if (!done) {
+        depth = 1;
+        while (!group_done) {
+            Kind kind = next().kind;
+            if (kind == Kind::End || kind == Kind::Invalid) {
+                group_done = true;
+                done = true;
+            } else if (kind == Kind::LeftParen) depth++;
+            else if (kind == Kind::RightParen) {
+                depth--;
+                if (depth == 0) group_done = true;
+            }
+        }
+    }
+    if (!done) {
+        ahead = next();
+        if (ahead.kind == Kind::LeftBrace) {
+            depth = 1;
+            group_done = false;
+            while (!group_done) {
+                Kind kind = next().kind;
+                if (kind == Kind::End || kind == Kind::Invalid) {
+                    group_done = true;
+                    done = true;
+                } else if (kind == Kind::LeftBrace) depth++;
+                else if (kind == Kind::RightBrace) {
+                    depth--;
+                    if (depth == 0) group_done = true;
+                }
+            }
+            if (!done) ahead = next();
+        }
+    }
+    if (!done) {
+        bool allowed = false;
+        if (ahead.kind == Kind::Then) allowed = true;
+        else if (ahead.kind == Kind::Dot || ahead.kind == Kind::LeftBracket ||
+                 ahead.kind == Kind::Increment || ahead.kind == Kind::Decrement) allowed = true;
+        else if (ahead.kind == Kind::Assign || ahead.kind == Kind::Or || ahead.kind == Kind::And ||
+                 ahead.kind == Kind::Equal || ahead.kind == Kind::NotEqual || ahead.kind == Kind::Less ||
+                 ahead.kind == Kind::Greater || ahead.kind == Kind::LessEqual || ahead.kind == Kind::GreaterEqual ||
+                 ahead.kind == Kind::Plus || ahead.kind == Kind::Minus || ahead.kind == Kind::Star ||
+                 ahead.kind == Kind::Slash || ahead.kind == Kind::Percent) allowed = true;
+        else if (ahead.kind == Kind::Name) {
+            allowed = !(ahead.length == 2 && source_byte(ahead.start) == 100 &&
+                        source_byte(ahead.start + 1) == 111 && followed_by(Kind::LeftBrace));
+        } else if (ahead.kind == Kind::Integer || ahead.kind == Kind::Text || ahead.kind == Kind::True ||
+                   ahead.kind == Kind::False || ahead.kind == Kind::LeftParen || ahead.kind == Kind::Int ||
+                   ahead.kind == Kind::Byte) allowed = true;
+        if (!allowed) done = true;
+    }
+    if (!done) {
+        int groups = 0;
+        int bindings = 0;
+        int conditions = 0;
+        Kind kind = ahead.kind;
+        while (!done) {
+            if (kind == Kind::LeftParen || kind == Kind::LeftBracket || kind == Kind::LeftBrace) groups++;
+            else if (kind == Kind::RightParen || kind == Kind::RightBracket || kind == Kind::RightBrace) {
+                groups--;
+                if (groups < 0) done = true;
+            } else if (kind == Kind::Let) bindings++;
+            else if (kind == Kind::In && bindings > 0) bindings--;
+            else if (kind == Kind::If) conditions++;
+            else if (kind == Kind::Then) {
+                if (conditions > 0) conditions--;
+                else if (groups == 0 && bindings == 0) {
+                    result = true;
+                    done = true;
+                }
+            } else if (kind == Kind::Semicolon && groups == 0 && bindings == 0) done = true;
+            else if (kind == Kind::End || kind == Kind::Invalid) done = true;
+            if (!done) kind = next().kind;
+        }
     }
     position = saved_position;
     line = saved_line;

@@ -589,7 +589,7 @@ pub int parse_nix_body() {
 }
 // Migration-only entry point: the legacy bootstrap parsers stay in legacy mode.
 pub void replacement() { replacement_mode = true; current_kind = scanned_kind; }
-pub void discard() { used = 0; text_used = 0; }
+pub void discard() { used = 0; text_used = 0; nix_calls = false; }
 
 // Parse exactly one expression from the lexer's current source, replaying it.
 pub int parse() {
