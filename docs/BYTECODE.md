@@ -12,8 +12,9 @@ IR and bytecode have separate versions, both currently 1.9. The loader
 accepts only the exact bytecode version. Recompile all older artifacts
 from source, including scalar-only 1.8 programs. Version 1.8 added four
 stream opcodes to 1.7; 1.9 added global array lengths and indexed global
-access without changing type or opcode IDs. Stage 1 emits the same 1.9
-format. Parser ASTs and VM traces are not serialized.
+access without changing type or opcode IDs. The
+[experimental Stage 1 compiler](../bootstrap/stage1/README.md#executable-slice)
+emits the same 1.9 format. Syntax-driver ASTs and VM traces are not serialized.
 
 Artifacts contain no timestamps or absolute source paths. With the same
 source dependency closure and package identities, relocation and root

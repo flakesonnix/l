@@ -22,32 +22,17 @@ namespace kind {
     pub const int Index = 11;
     pub const int Postfix = 12;
     pub const int Convert = 13;
-    pub const int Let = 14;
+    pub const int Type = 14;
     pub const int Binding = 15;
-    pub const int Type = 16;
-    pub const int Record = 17;
-    pub const int If = 18;
-    pub const int Branches = 19;
-    pub const int Function = 20;
-    pub const int Signature = 21;
-    pub const int Parameter = 22;
-    pub const int TypeField = 23;
-    pub const int List = 24;
-    pub const int Block = 25;
-    pub const int Variable = 26;
-    pub const int While = 27;
-    pub const int Range = 28;
-    pub const int RangeBounds = 29;
-    pub const int Return = 30;
-    pub const int Break = 31;
-    pub const int Continue = 32;
-    pub const int Statement = 33;
-    pub const int Guard = 34;
-    pub const int NamedRecord = 35;
+    pub const int Let = 16;
+    pub const int Conditional = 17;
+    pub const int Branches = 18;
+    pub const int Record = 19;
+    pub const int FieldInit = 20;
 }
 
+// Written types in the replacement parser, not resolved semantic types.
 namespace type_kind {
-    pub const int Invalid = 0;
     pub const int Int = 1;
     pub const int Bool = 2;
     pub const int Byte = 3;
@@ -55,9 +40,6 @@ namespace type_kind {
     pub const int Void = 5;
     pub const int Auto = 6;
     pub const int Named = 7;
-    pub const int Function = 8;
-    pub const int Record = 9;
-    pub const int List = 10;
 }
 
 namespace op {
@@ -85,9 +67,8 @@ namespace op {
 
 pub enum Error { None, Lexical, ExpectedExpression, ExpectedName, ExpectedOpen,
                  ExpectedClose, TrailingInput, TooDeep, TooManyNodes,
-                 ExpectedAssign, ExpectedSemicolon, ExpectedIn, ExpectedType,
-                 ExpectedThen, ExpectedElse, ExpectedParameters, ExpectedColon, ExpectedArrow,
-                 ExpectedTypeSemicolon, ExpectedBlock, ExpectedRange, ExpectedDo, ExpectedFieldInitializer };
+                 ExpectedType, ExpectedAssign, ExpectedSemicolon, ExpectedThen, ExpectedElse,
+                 ExpectedRecordType, ExpectedFieldAssign, ExpectedFieldSemicolon };
 pub struct Diagnostic {
     Error kind;
     lexer::Error lexical;
@@ -103,7 +84,7 @@ pub struct Node {
     int length;
     int line;
     int column;
-    // Negative magnitude for Integer; 0/1 for Bool; type_kind for Type; otherwise zero.
+    // Integer magnitude, Bool 0/1, Type tag, or Binding mutability (0/1).
     int value;
     int text_length;
     int left;
@@ -127,8 +108,11 @@ static byte text[lexer::capacity];
 static int used = 0;
 static int text_used = 0;
 static int depth = 0;
+static bool replacement_mode = false;
+static bool nix_calls = false;
 
 static lexer::Kind current_kind = lexer::Kind::End;
+static lexer::Kind scanned_kind = lexer::Kind::End;
 static lexer::Error current_error = lexer::Error::None;
 static int current_start = 0;
 static int current_length = 0;
@@ -162,7 +146,14 @@ void reject(Error error, lexer::Token at) {
 void advance() {
     if (failure != Error::None) return;
     lexer::Token at = lexer::next();
+    scanned_kind = at.kind;
     current_kind = at.kind;
+    // Temporary bootstrap compatibility: these are names in the legacy grammar.
+    switch (at.kind) {
+        case lexer::Kind::Let: case lexer::Kind::In: case lexer::Kind::Var: case lexer::Kind::Then: case lexer::Kind::Record: case lexer::Kind::Alias:
+            if (!replacement_mode) current_kind = lexer::Kind::Name;
+            break;
+    }
     current_error = at.error;
     current_start = at.start;
     current_length = at.length;
@@ -262,13 +253,8 @@ int arguments(lexer::Kind closing, bool trailing_comma) {
     return first;
 }
 
-// Read a type/name prefix without consuming a following declaration identifier.
-pub int parse_name() {
-    if (failure != Error::None) return -1;
-    if (current_kind != lexer::Kind::Name) { reject(Error::ExpectedName, look()); return -1; }
-    int result = make_node(kind::Name, op::None, look(), -1, -1);
+int name_tail(int result) {
     int last = result;
-    advance();
     while (take(lexer::Kind::Scope)) {
         if (current_kind != lexer::Kind::Name) { reject(Error::ExpectedName, look()); break; }
         int part = make_node(kind::Name, op::None, look(), -1, -1);
@@ -281,6 +267,24 @@ pub int parse_name() {
     return result;
 }
 
+// Read a type/name prefix without consuming a following declaration identifier.
+pub int parse_name() {
+    if (failure != Error::None) return -1;
+    if (current_kind != lexer::Kind::Name) { reject(Error::ExpectedName, look()); return -1; }
+    int result = make_node(kind::Name, op::None, look(), -1, -1);
+    advance();
+    return name_tail(result);
+}
+
+// Resume a consumed identifier after distinguishing a binding from a C signature.
+pub int parse_type_from_name(lexer::Token at) {
+    if (at.kind != lexer::Kind::Name) { reject(Error::ExpectedName, at); return -1; }
+    int name = name_tail(make_node(kind::Name, op::None, at, -1, -1));
+    int result = make_node(kind::Type, op::None, at, name, -1);
+    if (result != -1) values[result] = type_kind::Named;
+    return result;
+}
+
 int conversion(lexer::Token at) {
     expect(lexer::Kind::LeftParen, Error::ExpectedOpen);
     int value = expression(1);
@@ -288,138 +292,51 @@ int conversion(lexer::Token at) {
     return make_node(kind::Convert, operation(at.kind), at, value, -1);
 }
 
-int annotated_type() {
-    if (failure != Error::None) return -1;
+pub int parse_type() {
     lexer::Token at = look();
-    if (at.kind == lexer::Kind::Fn) return function_type(at);
-    if (at.kind == lexer::Kind::LeftBrace) return record_type(at);
-    if (at.kind == lexer::Kind::LeftBracket) return list_type(at);
-    int type = type_kind::Invalid;
+    int tag = 0;
     int name = -1;
     switch (at.kind) {
-        case lexer::Kind::Int: type = type_kind::Int; break;
-        case lexer::Kind::Bool: type = type_kind::Bool; break;
-        case lexer::Kind::Byte: type = type_kind::Byte; break;
-        case lexer::Kind::String: type = type_kind::String; break;
-        case lexer::Kind::Void: type = type_kind::Void; break;
-        case lexer::Kind::Auto: type = type_kind::Auto; break;
-        case lexer::Kind::Name: type = type_kind::Named; break;
+        case lexer::Kind::Int: tag = type_kind::Int; break;
+        case lexer::Kind::Bool: tag = type_kind::Bool; break;
+        case lexer::Kind::Byte: tag = type_kind::Byte; break;
+        case lexer::Kind::String: tag = type_kind::String; break;
+        case lexer::Kind::Void: tag = type_kind::Void; break;
+        case lexer::Kind::Auto: tag = type_kind::Auto; break;
+        case lexer::Kind::Name: tag = type_kind::Named; break;
+        default: reject(Error::ExpectedType, at);
     }
-    if (type == type_kind::Invalid) { reject(Error::ExpectedType, at); return -1; }
-    if (type == type_kind::Named) name = parse_name();
+    if (failure != Error::None) return -1;
+    if (tag == type_kind::Named) name = parse_name();
     else advance();
     int result = make_node(kind::Type, op::None, at, name, -1);
-    if (result != -1) values[result] = type;
+    if (result != -1) values[result] = tag;
     return result;
 }
 
-int function_type(lexer::Token at) {
-    if (!enter_at(at)) return -1;
-    int result = make_node(kind::Type, op::None, at, -1, -1);
-    if (result != -1) values[result] = type_kind::Function;
-    advance();
-    expect(lexer::Kind::LeftParen, Error::ExpectedParameters);
-    int first = -1;
-    int last = -1;
-    if (!take(lexer::Kind::RightParen)) {
-        while (failure == Error::None) {
-            int parameter = annotated_type();
-            if (parameter == -1) break;
-            if (last == -1) first = parameter;
-            else nexts[last] = parameter;
-            last = parameter;
-            if (!take(lexer::Kind::Comma)) break;
-        }
-        expect(lexer::Kind::RightParen, Error::ExpectedClose);
-    }
-    expect(lexer::Kind::Colon, Error::ExpectedColon);
-    int type = annotated_type();
-    leave();
-    if (failure != Error::None) return -1;
-    lefts[result] = first;
-    rights[result] = type;
-    return result;
-}
-
-int record_type(lexer::Token at) {
-    if (!enter_at(at)) return -1;
-    int result = make_node(kind::Type, op::None, at, -1, -1);
-    if (result != -1) values[result] = type_kind::Record;
-    advance();
-    int first = -1;
-    int last = -1;
-    while (failure == Error::None && current_kind != lexer::Kind::RightBrace) {
-        lexer::Token name = look();
-        if (name.kind == lexer::Kind::End) { reject(Error::ExpectedClose, name); break; }
-        expect(lexer::Kind::Name, Error::ExpectedName);
-        expect(lexer::Kind::Colon, Error::ExpectedColon);
-        int type = annotated_type();
-        expect(lexer::Kind::Semicolon, Error::ExpectedTypeSemicolon);
-        int field = make_node(kind::TypeField, op::None, name, type, -1);
-        if (field == -1) break;
-        if (last == -1) first = field;
-        else nexts[last] = field;
-        last = field;
-    }
-    expect(lexer::Kind::RightBrace, Error::ExpectedClose);
-    leave();
-    if (failure != Error::None) return -1;
-    lefts[result] = first;
-    return result;
-}
-
-int list_type(lexer::Token at) {
-    if (!enter_at(at)) return -1;
-    int result = make_node(kind::Type, op::None, at, -1, -1);
-    if (result != -1) values[result] = type_kind::List;
-    advance();
-    int element = annotated_type();
-    expect(lexer::Kind::RightBracket, Error::ExpectedClose);
-    leave();
-    if (failure != Error::None) return -1;
-    lefts[result] = element;
-    return result;
-}
-
-// Parse one binding from the current name; callers own depth and rollback.
-pub int parse_binding() {
-    if (failure != Error::None) return -1;
-    lexer::Token name = look();
-    expect(lexer::Kind::Name, Error::ExpectedName);
-    int annotation = -1;
-    if (take(lexer::Kind::Colon)) annotation = annotated_type();
-    expect(lexer::Kind::Assign, Error::ExpectedAssign);
-    int value = expression(1);
-    expect(lexer::Kind::Semicolon, Error::ExpectedSemicolon);
-    return make_node(kind::Binding, op::None, name, value, annotation);
-}
-
-// Let bindings and record value fields share syntax, ordering and the same arena.
-int binding_list(lexer::Kind closing, Error missing_close) {
-    int first = -1;
-    int last = -1;
-    while (failure == Error::None && current_kind != closing) {
-        lexer::Token name = look();
-        if (name.kind != lexer::Kind::Name) {
-            if (name.kind == lexer::Kind::End) reject(missing_close, name);
-            else reject(Error::ExpectedName, name);
-            break;
-        }
-        int binding = parse_binding();
-        if (binding == -1) break;
-        if (last == -1) first = binding;
-        else nexts[last] = binding;
-        last = binding;
-    }
-    expect(closing, missing_close);
-    if (failure != Error::None) return -1;
-    return first;
-}
-
-// Provisional replacement slice: optionally annotated bindings and a full body.
 int let_expression(lexer::Token at) {
+    advance();
     int result = make_node(kind::Let, op::None, at, -1, -1);
-    int first = binding_list(lexer::Kind::In, Error::ExpectedIn);
+    int first = -1;
+    int last = -1;
+    while (failure == Error::None && !take(lexer::Kind::In)) {
+        bool mutable = take(lexer::Kind::Var);
+        lexer::Token name = look();
+        expect(lexer::Kind::Name, Error::ExpectedName);
+        int item = make_node(kind::Binding, op::None, name, -1, -1);
+        int declared = -1;
+        if (take(lexer::Kind::Colon)) declared = parse_type();
+        expect(lexer::Kind::Assign, Error::ExpectedAssign);
+        int value = expression(1);
+        expect(lexer::Kind::Semicolon, Error::ExpectedSemicolon);
+        if (failure != Error::None) break;
+        lefts[item] = declared;
+        rights[item] = value;
+        if (mutable) values[item] = 1;
+        if (last == -1) first = item;
+        else nexts[last] = item;
+        last = item;
+    }
     int body = expression(1);
     if (failure != Error::None) return -1;
     lefts[result] = first;
@@ -427,154 +344,19 @@ int let_expression(lexer::Token at) {
     return result;
 }
 
-int record_expression(lexer::Token at) {
-    int result = make_node(kind::Record, op::None, at, -1, -1);
-    int fields = binding_list(lexer::Kind::RightBrace, Error::ExpectedClose);
-    if (failure != Error::None) return -1;
-    lefts[result] = fields;
-    return result;
-}
-
-int list_expression(lexer::Token at) {
-    int result = make_node(kind::List, op::None, at, -1, -1);
-    int elements = arguments(lexer::Kind::RightBracket, true);
-    if (failure != Error::None) return -1;
-    lefts[result] = elements;
-    return result;
-}
-
-int if_expression(lexer::Token at) {
-    int result = make_node(kind::If, op::None, at, -1, -1);
+int conditional(lexer::Token at) {
+    advance();
+    int result = make_node(kind::Conditional, op::None, at, -1, -1);
     int condition = expression(1);
-    lexer::Token separator = look();
     expect(lexer::Kind::Then, Error::ExpectedThen);
-    int yes = expression(1);
+    int positive = expression(1);
+    lexer::Token otherwise = look();
     expect(lexer::Kind::Else, Error::ExpectedElse);
-    int no = expression(1);
-    int branches = make_node(kind::Branches, op::None, separator, yes, no);
+    int negative = expression(1);
+    int branches = make_node(kind::Branches, op::None, otherwise, positive, negative);
     if (failure != Error::None) return -1;
     lefts[result] = condition;
     rights[result] = branches;
-    return result;
-}
-
-// Imperative bodies share this arena and recursion budget with the expressions
-// they contain. Legacy function/statement ASTs remain separate.
-int do_block() {
-    lexer::Token at = look();
-    expect(lexer::Kind::LeftBrace, Error::ExpectedBlock);
-    int block = make_node(kind::Block, op::None, at, -1, -1);
-    int last = -1;
-    while (failure == Error::None && current_kind != lexer::Kind::RightBrace && current_kind != lexer::Kind::End) {
-        int next = do_statement();
-        if (next == -1) return -1;
-        if (last == -1) lefts[block] = next;
-        else nexts[last] = next;
-        last = next;
-    }
-    expect(lexer::Kind::RightBrace, Error::ExpectedClose);
-    if (failure != Error::None) return -1;
-    return block;
-}
-
-int loop_block() {
-    expect(lexer::Kind::Colon, Error::ExpectedColon);
-    expect(lexer::Kind::Do, Error::ExpectedDo);
-    return do_block();
-}
-
-int do_item() {
-    lexer::Token at = look();
-    if (current_kind == lexer::Kind::LeftBrace) return do_block();
-    if (take(lexer::Kind::Var)) {
-        int binding = parse_binding();
-        return make_node(kind::Variable, op::None, at, binding, -1);
-    }
-    if (take(lexer::Kind::While)) {
-        int condition = expression(1);
-        int body = loop_block();
-        return make_node(kind::While, op::None, at, condition, body);
-    }
-    if (take(lexer::Kind::For)) {
-        lexer::Token name = look();
-        expect(lexer::Kind::Name, Error::ExpectedName);
-        expect(lexer::Kind::In, Error::ExpectedIn);
-        int start = expression(1);
-        expect(lexer::Kind::Range, Error::ExpectedRange);
-        int end = expression(1);
-        int bounds = make_node(kind::RangeBounds, op::None, name, start, end);
-        int body = loop_block();
-        return make_node(kind::Range, op::None, at, bounds, body);
-    }
-    if (take(lexer::Kind::If)) {
-        expect(lexer::Kind::LeftParen, Error::ExpectedOpen);
-        int condition = expression(1);
-        expect(lexer::Kind::RightParen, Error::ExpectedClose);
-        int yes = do_statement();
-        int no = -1;
-        if (take(lexer::Kind::Else)) no = do_statement();
-        int arms = make_node(kind::Branches, op::None, at, yes, no);
-        return make_node(kind::Guard, op::None, at, condition, arms);
-    }
-    if (take(lexer::Kind::Return)) {
-        int value = -1;
-        if (current_kind != lexer::Kind::Semicolon) value = expression(1);
-        expect(lexer::Kind::Semicolon, Error::ExpectedSemicolon);
-        return make_node(kind::Return, op::None, at, value, -1);
-    }
-    if (take(lexer::Kind::Break) || take(lexer::Kind::Continue)) {
-        int tag = kind::Break;
-        if (at.kind == lexer::Kind::Continue) tag = kind::Continue;
-        expect(lexer::Kind::Semicolon, Error::ExpectedSemicolon);
-        return make_node(tag, op::None, at, -1, -1);
-    }
-    int value = -1;
-    if (current_kind != lexer::Kind::Semicolon) value = expression(1);
-    expect(lexer::Kind::Semicolon, Error::ExpectedSemicolon);
-    return make_node(kind::Statement, op::None, at, value, -1);
-}
-
-int do_statement() {
-    if (failure != Error::None || !enter()) return -1;
-    int result = do_item();
-    leave();
-    return result;
-}
-
-int function_expression(lexer::Token at) {
-    int result = make_node(kind::Function, op::None, at, -1, -1);
-    expect(lexer::Kind::LeftParen, Error::ExpectedParameters);
-    int first = -1;
-    int last = -1;
-    if (!take(lexer::Kind::RightParen)) {
-        while (failure == Error::None) {
-            lexer::Token name = look();
-            expect(lexer::Kind::Name, Error::ExpectedName);
-            expect(lexer::Kind::Colon, Error::ExpectedColon);
-            int type = annotated_type();
-            int parameter = make_node(kind::Parameter, op::None, name, type, -1);
-            if (parameter == -1) break;
-            if (last == -1) first = parameter;
-            else nexts[last] = parameter;
-            last = parameter;
-            if (!take(lexer::Kind::Comma)) break;
-        }
-        expect(lexer::Kind::RightParen, Error::ExpectedClose);
-    }
-    lexer::Token separator = look();
-    expect(lexer::Kind::Colon, Error::ExpectedColon);
-    int type = annotated_type();
-    expect(lexer::Kind::Arrow, Error::ExpectedArrow);
-    int body = -1;
-    if (take(lexer::Kind::Do)) {
-        if (current_kind != lexer::Kind::LeftBrace) reject(Error::ExpectedBlock, look());
-        else body = do_statement();
-    }
-    else body = expression(1);
-    int signature = make_node(kind::Signature, op::None, separator, type, body);
-    if (failure != Error::None) return -1;
-    lefts[result] = first;
-    rights[result] = signature;
     return result;
 }
 
@@ -605,21 +387,9 @@ int primary() {
     } else if (at.kind == lexer::Kind::Int || at.kind == lexer::Kind::Byte) {
         advance();
         result = conversion(at);
-    } else if (at.kind == lexer::Kind::Let) {
-        advance();
-        result = let_expression(at);
-    } else if (at.kind == lexer::Kind::LeftBrace) {
-        advance();
-        result = record_expression(at);
-    } else if (at.kind == lexer::Kind::LeftBracket) {
-        advance();
-        result = list_expression(at);
-    } else if (at.kind == lexer::Kind::If) {
-        advance();
-        result = if_expression(at);
-    } else if (at.kind == lexer::Kind::Fn) {
-        advance();
-        result = function_expression(at);
+    } else if (replacement_mode && (at.kind == lexer::Kind::Let || at.kind == lexer::Kind::If)) {
+        if (at.kind == lexer::Kind::Let) result = let_expression(at);
+        else result = conditional(at);
     } else if (take(lexer::Kind::LeftParen)) {
         result = expression(1);
         expect(lexer::Kind::RightParen, Error::ExpectedClose);
@@ -632,49 +402,43 @@ int primary() {
     return postfix(result);
 }
 
-int constructor(int receiver, lexer::Token at) {
-    if (take(lexer::Kind::RightBrace)) return make_node(kind::Struct, op::None, at, receiver, -1);
-    int first = expression(1);
-    if (failure != Error::None) return -1;
-    int last = first;
-    int tag = kind::Struct;
-    // A semicolon selects named fields. Commas still describe the legacy
-    // positional AST, including positional assignment expressions.
-    if (current_kind == lexer::Kind::Semicolon) {
-        tag = kind::NamedRecord;
-        while (failure == Error::None) {
-            int name = lefts[last];
-            if (kinds[last] != kind::Assign || name == -1 || kinds[name] != kind::Name || rights[name] != -1) {
-                reject(Error::ExpectedFieldInitializer, look());
-                break;
-            }
-            expect(lexer::Kind::Semicolon, Error::ExpectedSemicolon);
-            if (failure != Error::None || current_kind == lexer::Kind::RightBrace) break;
-            int item = expression(1);
-            if (failure != Error::None) break;
-            nexts[last] = item;
-            last = item;
-        }
-    } else {
-        while (take(lexer::Kind::Comma) && current_kind != lexer::Kind::RightBrace) {
-            int item = expression(1);
-            if (failure != Error::None) break;
-            nexts[last] = item;
-            last = item;
-        }
+int record_literal(int name, lexer::Token at) {
+    if (name < 0 || kinds[name] != kind::Name) { reject(Error::ExpectedRecordType, at); return -1; }
+    advance();
+    int result = make_node(kind::Record, op::None, at, name, -1);
+    int first = -1;
+    int last = -1;
+    while (failure == Error::None && !take(lexer::Kind::RightBrace)) {
+        if (current_kind == lexer::Kind::End) { reject(Error::ExpectedClose, look()); break; }
+        lexer::Token field = look();
+        expect(lexer::Kind::Name, Error::ExpectedName);
+        expect(lexer::Kind::Assign, Error::ExpectedFieldAssign);
+        int value = expression(1);
+        expect(lexer::Kind::Semicolon, Error::ExpectedFieldSemicolon);
+        int item = make_node(kind::FieldInit, op::None, field, value, -1);
+        if (failure != Error::None) break;
+        if (last == -1) first = item;
+        else nexts[last] = item;
+        last = item;
     }
-    expect(lexer::Kind::RightBrace, Error::ExpectedClose);
-    return make_node(tag, op::None, at, receiver, first);
+    if (failure != Error::None) return -1;
+    rights[result] = first;
+    return result;
 }
 
 int postfix(int result) {
     while (failure == Error::None) {
         lexer::Token at = look();
-        if (take(lexer::Kind::LeftParen)) {
+        if (!nix_calls && take(lexer::Kind::LeftParen)) {
             int first = arguments(lexer::Kind::RightParen, false);
             result = make_node(kind::Call, op::None, at, result, first);
-        } else if (take(lexer::Kind::LeftBrace)) {
-            result = constructor(result, at);
+        } else if (current_kind == lexer::Kind::LeftBrace) {
+            if (replacement_mode) result = record_literal(result, at);
+            else {
+                advance();
+                int first = arguments(lexer::Kind::RightBrace, true);
+                result = make_node(kind::Struct, op::None, at, result, first);
+            }
         } else if (take(lexer::Kind::Dot)) {
             lexer::Token field = look();
             expect(lexer::Kind::Name, Error::ExpectedName);
@@ -701,10 +465,50 @@ bool enter_at(lexer::Token at) {
 pub bool enter() { return enter_at(look()); }
 pub void leave() { depth--; }
 
+pub bool starts_do_block() {
+    return current_kind == lexer::Kind::Name && current_length == 2 &&
+        lexer::source_byte(current_start) == 100 && lexer::source_byte(current_start + 1) == 111 &&
+        lexer::followed_by(lexer::Kind::LeftBrace);
+}
+
+bool application_argument() {
+    switch (current_kind) {
+        case lexer::Kind::Name: return !starts_do_block();
+        case lexer::Kind::Integer: case lexer::Kind::Text:
+        case lexer::Kind::True: case lexer::Kind::False:
+        case lexer::Kind::LeftParen: case lexer::Kind::Int: case lexer::Kind::Byte: return true;
+        default: return false;
+    }
+}
+
+int application(int left, lexer::Token at) {
+    int call = make_node(kind::Call, op::None, at, left, -1);
+    if (call == -1) return -1;
+    if (at.kind == lexer::Kind::LeftParen && lexer::followed_by(lexer::Kind::RightParen)) {
+        advance();
+        expect(lexer::Kind::RightParen, Error::ExpectedClose);
+        return postfix(call);
+    }
+    int last = -1;
+    while (failure == Error::None && application_argument()) {
+        int argument = primary();
+        if (failure != Error::None) return -1;
+        if (last == -1) rights[call] = argument;
+        else nexts[last] = argument;
+        last = argument;
+    }
+    return call;
+}
+
 int continuation(int left, int minimum) {
-    while (failure == Error::None && precedence(current_kind) >= minimum) {
+    while (failure == Error::None) {
+        if (nix_calls && application_argument()) {
+            left = application(left, look());
+            continue;
+        }
+        int level = precedence(current_kind);
+        if (level < minimum) break;
         lexer::Token at = look();
-        int level = precedence(at.kind);
         int tag = kind::Binary;
         int next = level + 1;
         if (at.kind == lexer::Kind::Assign) { tag = kind::Assign; next = level; }
@@ -734,6 +538,19 @@ pub int parse_from_name(int id, lexer::Token at) {
     return result;
 }
 
+pub void set_nix_calls(bool value) { nix_calls = value; }
+pub bool starts_application_argument() { return application_argument(); }
+pub bool has_infix_or_postfix() { return precedence(current_kind) != 0 || current_kind == lexer::Kind::Dot || current_kind == lexer::Kind::LeftBracket || current_kind == lexer::Kind::Increment || current_kind == lexer::Kind::Decrement; }
+pub int parse_continuation(int id) {
+    if (!enter_at(look())) return -1;
+    if (id < 0 || id >= used) reject(Error::ExpectedExpression, look());
+    int result = postfix(id);
+    result = continuation(result, 1);
+    leave();
+    if (failure != Error::None) return -1;
+    return result;
+}
+
 pub int parse_from_conversion(lexer::Token at) {
     if (!enter_at(at)) return -1;
     if (at.kind != lexer::Kind::Int && at.kind != lexer::Kind::Byte) reject(Error::ExpectedExpression, at);
@@ -750,6 +567,8 @@ pub void begin() {
     used = 0;
     text_used = 0;
     depth = 0;
+    replacement_mode = false;
+    nix_calls = false;
     failure = Error::None;
     lexical_failure = lexer::Error::None;
     failure_start = 0;
@@ -762,8 +581,15 @@ pub void begin() {
 pub lexer::Token current() { return look(); }
 pub bool consume(lexer::Kind kind) { return take(kind); }
 pub int parse_next() { return expression(1); }
-pub int parse_type() { return annotated_type(); }
-pub void discard() { used = 0; text_used = 0; }
+pub int parse_nix_body() {
+    nix_calls = true;
+    int result = expression(1);
+    nix_calls = false;
+    return result;
+}
+// Migration-only entry point: the legacy bootstrap parsers stay in legacy mode.
+pub void replacement() { replacement_mode = true; current_kind = scanned_kind; }
+pub void discard() { used = 0; text_used = 0; nix_calls = false; }
 
 // Parse exactly one expression from the lexer's current source, replaying it.
 pub int parse() {
@@ -797,21 +623,15 @@ pub string error_message(Error error) {
         case Error::ExpectedClose: return "expected closing delimiter";
         case Error::TrailingInput: return "unexpected token after expression";
         case Error::TooDeep: return "expression nesting exceeds 48";
-        case Error::ExpectedBlock: return "expected '{' after do";
-        case Error::ExpectedRange: return "expected '..' between range bounds";
-        case Error::ExpectedDo: return "expected do after loop header";
-        case Error::ExpectedFieldInitializer: return "expected a named field initializer";
         case Error::TooManyNodes: return "expression exceeds 2048 AST nodes";
-        case Error::ExpectedAssign: return "expected '=' after binding";
-        case Error::ExpectedSemicolon: return "expected ';' after binding";
-        case Error::ExpectedIn: return "expected 'in' after bindings";
-        case Error::ExpectedType: return "expected type";
+        case Error::ExpectedType: return "expected primitive or qualified type";
+        case Error::ExpectedAssign: return "expected '=' after local binding name/type";
+        case Error::ExpectedSemicolon: return "expected ';' after local binding";
         case Error::ExpectedThen: return "expected 'then' after condition";
         case Error::ExpectedElse: return "expected 'else' after conditional branch";
-        case Error::ExpectedParameters: return "expected '(' after 'fn'";
-        case Error::ExpectedColon: return "expected ':' before type";
-        case Error::ExpectedArrow: return "expected '=>' before function body";
-        case Error::ExpectedTypeSemicolon: return "expected ';' after type field";
+        case Error::ExpectedRecordType: return "record literal requires a type name";
+        case Error::ExpectedFieldAssign: return "expected '=' after record field name";
+        case Error::ExpectedFieldSemicolon: return "expected ';' after record field value";
         default: return "unknown expression error";
     }
 }

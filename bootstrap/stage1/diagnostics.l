@@ -1,7 +1,7 @@
 // First semantic or lowering error in the current compilation.
 module l.compiler.diagnostics;
 
-import l.compiler.expressions as expressions;
+import l.compiler.provisional.expressions as expressions;
 
 pub enum Error { None, Source, Unsupported, Name, Type, Limit, Internal, Duplicate, Entry,
                  Arity, NotCallable, Private, Import, Immutable, Constant, Cycle, Overflow, Division, ByteRange,

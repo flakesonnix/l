@@ -79,7 +79,7 @@ good('qualified named type declaration', 'ns::Counter count=1;');
 good('array declaration', 'int items[3];');
 good('const array declaration', 'const byte buffer[4];');
 good('qualified struct initializer declaration', 'ns::Pair pair=ns::Pair{1,2};');
-good('let expression initializer declaration', 'int value=let x=2; in x;');
+good('contextual words as declaration and expression names', 'type fn=do;');
 
 // --- Expression statements, assignment and empty statements ---------------
 good('assignment expression statement', 'total=total+1;');
@@ -114,9 +114,10 @@ bad('declaration with numeric name', 'int 1=2;', 'expected variable name');
 bad('declaration with empty initializer', 'int x=;', 'expected expression');
 bad('array with initializer', 'int xs[2]=0;', 'arrays initialize to zero');
 bad('trailing second statement', ';;', 'unexpected token after statement');
-// `var` is a keyword for imperative let-bindings, not a statement declaration.
-bad('var is not a statement declaration', 'var x=1;', 'expected expression');
-// Range-for belongs to the imperative expression body grammar, not statements.
-bad('range for is unsupported in statements', 'for(i in 0..3){}', "expected ';' after statement");
+// The standalone checker maps var to a legacy name. It does not enable the
+// name-first declaration or range-loop grammar from the replacement do body.
+good('var can name a type in the legacy grammar', 'var x=1;');
+bad('name-first var declaration needs a do body', 'var x:int=1;', 'local scalar declarations require an initializer');
+bad('range for is unsupported in statements', 'for(i in 0..3){}', 'local scalar declarations require an initializer');
 bad('case label outside switch', 'case 1:;', 'case/default requires an enclosing switch body');
 bad('invalid switch label', 'switch(1){;}', 'expected case or default label');

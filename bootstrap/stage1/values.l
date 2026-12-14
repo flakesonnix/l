@@ -2,7 +2,7 @@
 // Only scalar types and folded bits survive into subsequent modules.
 module l.compiler.values;
 
-import l.compiler.expressions as expressions;
+import l.compiler.provisional.expressions as expressions;
 import l.compiler.symbols as symbols;
 import l.compiler.aliases as aliases;
 import l.compiler.scalar as scalar;

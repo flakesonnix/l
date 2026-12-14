@@ -2,9 +2,9 @@
 // retained across the lexer/AST replay of successive modules.
 module l.compiler.symbols;
 
-import l.compiler.lexer as lexer;
-import l.compiler.expressions as expressions;
-import l.compiler.headers as headers;
+import l.compiler.provisional.lexer as lexer;
+import l.compiler.provisional.expressions as expressions;
+import l.compiler.provisional.headers as headers;
 import l.compiler.project as project;
 import l.compiler.diagnostics as diag;
 

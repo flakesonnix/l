@@ -1,7 +1,7 @@
 // Scalar type rules shared by constant analysis and function lowering.
 module l.compiler.scalar;
 
-import l.compiler.expressions as expressions;
+import l.compiler.provisional.expressions as expressions;
 import l.compiler.diagnostics as diag;
 
 pub const int Void = 0;

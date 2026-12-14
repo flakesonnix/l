@@ -1,10 +1,10 @@
 // Recognize only the standard stream declarations backed by bytecode 1.9.
 module l.compiler.intrinsics;
 
-import l.compiler.lexer as lexer;
+import l.compiler.provisional.lexer as lexer;
 import l.compiler.units as units;
-import l.compiler.headers as headers;
-import l.compiler.expressions as expressions;
+import l.compiler.provisional.headers as headers;
+import l.compiler.provisional.expressions as expressions;
 import l.compiler.scalar as scalar;
 
 pub const int ReadByte = 33;

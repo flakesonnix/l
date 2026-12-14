@@ -18,7 +18,7 @@ build/l: $(SOURCES) bootstrap/stage0/l.h
 
 STAGE1_TARGETS = build/stage1-lexer.lbc build/stage1-expression.lbc \
                  build/stage1-statement.lbc build/stage1-header.lbc \
-                 build/stage1-function.lbc build/stage1-compiler.lbc \
+                 build/stage1-function.lbc build/stage1-binding.lbc build/stage1-compiler.lbc \
                  build/stage1-compiler-driver.lbc build/stage1-project-driver.lbc
 STAGE1_MANIFEST = bootstrap/stage1/package.json
 
@@ -46,8 +46,14 @@ build/stage1-function.lbc: bootstrap/stage1/function_main.l \
                           bootstrap/stage1/headers.l bootstrap/stage1/functions.l
 	./build/l compile $< --manifest $(STAGE1_MANIFEST) -o $@
 
-STAGE1_COMPILER_SOURCES = bootstrap/stage1/compiler.l bootstrap/stage1/lexer.l bootstrap/stage1/expressions.l \
-                          bootstrap/stage1/headers.l bootstrap/stage1/units.l \
+build/stage1-binding.lbc: bootstrap/stage1/binding_main.l \
+                         bootstrap/stage1/lexer.l bootstrap/stage1/expressions.l bootstrap/stage1/statements.l \
+                         bootstrap/stage1/headers.l bootstrap/stage1/bindings.l
+	./build/l compile $< --manifest $(STAGE1_MANIFEST) -o $@
+
+STAGE1_COMPILER_SOURCES = bootstrap/stage1/compiler.l bootstrap/stage1/provisional/lexer.l \
+                          bootstrap/stage1/provisional/expressions.l bootstrap/stage1/provisional/headers.l \
+                          bootstrap/stage1/units.l \
                           bootstrap/stage1/diagnostics.l bootstrap/stage1/scalar.l bootstrap/stage1/strings.l bootstrap/stage1/symbols.l \
                           bootstrap/stage1/values.l bootstrap/stage1/intrinsics.l bootstrap/stage1/records.l bootstrap/stage1/types.l \
                           bootstrap/stage1/aliases.l bootstrap/stage1/project.l
@@ -73,11 +79,13 @@ build/lpkg.lbc: build/l bootstrap/lpkg/resolver.l bootstrap/lpkg/package.json st
 test: build/l lpkg
 	sh tests/run.sh ./build/l
 	node tests/modules.mjs ./build/l
+	node tests/replacement.mjs ./build/l
 	node tests/stage1.mjs ./build/l
 	node tests/stage1-expressions.mjs ./build/l
 	node tests/stage1-statements.mjs ./build/l
 	node tests/stage1-headers.mjs ./build/l
 	node tests/stage1-functions.mjs ./build/l
+	node tests/stage1-bindings.mjs ./build/l
 	node tests/stage1-compiler.mjs ./build/l
 	node tests/stage1-project.mjs ./build/l
 	node tests/lpkg.mjs ./build/lpkg ./build/l
@@ -90,7 +98,7 @@ test: build/l lpkg
 	node tests/unit-executable.mjs ./build/l
 	$(CC) $(CPPFLAGS) $(CFLAGS) -DL_NO_MAIN $(SOURCES) tests/frontend.c $(LDFLAGS) -o build/frontend-test
 	./build/frontend-test
-	$(CC) $(CPPFLAGS) $(CFLAGS) -DL_NO_MAIN $(SOURCES) tests/faults.c $(LDFLAGS) -Wl,--wrap=calloc,--wrap=fread,--wrap=ferror,--wrap=fclose,--wrap=stat -o build/faults-test
+	$(CC) $(CPPFLAGS) $(CFLAGS) -DL_NO_MAIN $(SOURCES) tests/faults.c $(LDFLAGS) -Wl,--wrap=calloc,--wrap=fopen,--wrap=fread,--wrap=ferror,--wrap=fclose,--wrap=stat -o build/faults-test
 	./build/faults-test
 	$(CC) $(CPPFLAGS) $(CFLAGS) -DL_NO_MAIN $(SOURCES) tests/verifier.c $(LDFLAGS) -o build/verifier-test
 	./build/verifier-test

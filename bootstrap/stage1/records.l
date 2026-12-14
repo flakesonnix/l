@@ -1,9 +1,9 @@
 // Nominal identities and scalar field layouts for the 1.9 struct table.
 module l.compiler.records;
 
-import l.compiler.lexer as lexer;
-import l.compiler.headers as headers;
-import l.compiler.expressions as expressions;
+import l.compiler.provisional.lexer as lexer;
+import l.compiler.provisional.headers as headers;
+import l.compiler.provisional.expressions as expressions;
 import l.compiler.symbols as symbols;
 import l.compiler.aliases as aliases;
 import l.compiler.scalar as scalar;

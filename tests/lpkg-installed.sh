@@ -3,7 +3,7 @@
 set -eu
 
 [ "$#" -eq 1 ] || { printf 'usage: %s OUT\n' "$0" >&2; exit 64; }
-out=${1%/}
+out=$(cd "$1" && pwd -P)
 lpkg_bin=$out/bin/lpkg
 vm=$out/bin/l
 checkout=$(pwd -P)
@@ -16,30 +16,24 @@ die() { printf 'lpkg-installed: %s\n' "$*" >&2; exit 1; }
 [ -f "$out/share/l/stdlib/stage1/lpkg.l" ] || die "missing bundled stdlib manifest"
 [ -f "$out/share/l/stdlib/stage1/io.l" ] || die "missing bundled std.io"
 
-shopt -s nullglob
-helpers=("$out/libexec/lpkg"/*)
-shopt -u nullglob
-[ "${#helpers[@]}" -gt 0 ] || die "empty $out/libexec/lpkg"
+for helper in VERSION lpkg.mjs data.mjs git.mjs lock.mjs source-hash.mjs \
+              lpkg.lbc stage1-project-driver.lbc compile_project.mjs; do
+  [ -s "$out/libexec/lpkg/$helper" ] || die "missing or empty installed helper: $helper"
+done
 
 # Work strictly outside the checkout, with a scrubbed environment: the installed
 # wrapper must find its VM, resolver and compiler on its own.
 work=$(mktemp -d "${TMPDIR:-/tmp}/lpkg-installed.XXXXXX")
 work=$(cd "$work" && pwd -P)
+trap 'rm -rf -- "$work"' EXIT
 case $work in "$checkout"|"$checkout"/*) die "temp dir inside checkout: $work" ;; esac
 cd "$work"
 
 lpkg() {
-  env -i PATH="$PATH" HOME="${HOME:-$work}" TMPDIR="$work" "$lpkg_bin" "$@"
+  env -i PATH=/nonexistent HOME="$work" TMPDIR="$work" "$lpkg_bin" "$@"
 }
 
-version_file=
-for candidate in VERSION bootstrap/lpkg/VERSION \
-                 "$out/share/lpkg/VERSION" "$out/share/l/VERSION" \
-                 "$out/VERSION" "$out/libexec/lpkg/VERSION"; do
-  if [ -f "$candidate" ]; then version_file=$candidate; break; fi
-done
-[ -n "$version_file" ] || die "no VERSION file found"
-expected_version="lpkg $(tr -d '\r' < "$version_file")"
+expected_version="lpkg $(tr -d '\r' < "$out/libexec/lpkg/VERSION")"
 actual_version=$(lpkg --version)
 [ "$actual_version" = "$expected_version" ] ||
   die "--version: expected '$expected_version', got '$actual_version'"
@@ -61,11 +55,14 @@ L
 
 lpkg add "$out/share/l/stdlib/stage1"
 lpkg lock
-lpkg check
-built=$(lpkg build)
+lpkg check --locked --offline
+[ ! -e target ] || die "check created target/ for a local project"
+built=$(lpkg build --locked --offline)
+[ "$built" = "$work/hello/target/hello.lbc" ] || die "unexpected build path: $built"
 [ -f "$built" ] || die "build artifact missing: $built"
+"$vm" check "$built"
 [ ! -e build ] || die "build/ directory created in cwd"
-output=$(lpkg run)
+output=$(lpkg run --locked --offline)
 [ "$output" = "lpkg-installed ok" ] || die "unexpected output: $output"
 
 printf 'lpkg-installed: ok\n'

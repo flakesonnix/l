@@ -17,7 +17,7 @@ static int keyword(Token token) {
         {"switch", TK_SWITCH}, {"case", TK_CASE}, {"default", TK_DEFAULT},
         {"import", TK_IMPORT}, {"as", TK_AS}, {"pub", TK_PUB}, {"namespace", TK_NAMESPACE}, {"static", TK_STATIC},
         {"using", TK_USING}, {"struct", TK_STRUCT}, {"enum", TK_ENUM}, {"byte", TK_BYTE}, {"string", TK_STRING},
-        {"extern", TK_EXTERN}
+        {"extern", TK_EXTERN}, {"let", TK_LET}, {"in", TK_IN}, {"var", TK_VAR}, {"then", TK_THEN}
     };
     for (size_t i = 0; i < sizeof(keywords) / sizeof(*keywords); ++i)
         if (strlen(keywords[i].name) == token.length &&
@@ -76,7 +76,7 @@ Token *lex(Context *ctx, const char *source, size_t length, size_t *count) {
         }
         Token token = { source + at, 1, line, column, c, 0 };
         size_t start = at;
-        if (c == '/' && at + 1 < length && source[at + 1] == '/') {
+        if (c == '#' || (c == '/' && at + 1 < length && source[at + 1] == '/')) {
             while (at < length && source[at] != '\n') {
                 if (!source[at]) token_fail(ctx, token, "NUL byte in source");
                 ++at; ++column;
@@ -120,7 +120,9 @@ Token *lex(Context *ctx, const char *source, size_t length, size_t *count) {
                 else if (c == '|' && next == '|') token.kind = TK_OR;
                 else if (c == '+' && next == '+') token.kind = TK_INC;
                 else if (c == '-' && next == '-') token.kind = TK_DEC;
+                else if (c == '-' && next == '>') token.kind = TK_ARROW;
                 else if (c == ':' && next == ':') token.kind = TK_SCOPE;
+                else if (c == '.' && next == '.') token.kind = TK_RANGE;
                 if (token.kind >= TK_EQ) { ++at; token.length = 2; }
             }
             if (token.kind < 256 && !strchr("{}()[];:,.+-*/%!<>=", c))

@@ -6,17 +6,34 @@
 
 This document replaces sections 2.2 and 2.3 of Language L Specification 0.1.0.
 
-> **Implementation note (non-normative):** These examples use Stage 0-style
-> syntax to show the module rules. Some use features the bootstrap does not
-> implement: `println`, `read_line`, classes, `float` and function prototypes.
-> The manifest in §3.1 is illustrative, not accepted by the bootstrap. For
-> runnable code, see the
-> [implemented subset](../README.md#supported-subset),
-> [JSON manifest format](../README.md#modules-and-manifests) and
-> [stream I/O interface](../README.md#standard-stream-io). For Stage 1 syntax,
-> see [source syntax status](../README.md#source-syntax-status).
+> **Implementation note (not normative):** The examples below use the old
+> bootstrap spelling. The executable replacement stack through #37 is merged:
+> the C compiler also accepts supported C-style functions, scalar `let` and
+> conditionals, name-first constants, aliases, namespaces, enums and named-field
+> records. The L-written frontend still checks syntax only, and the full source
+> migration is unfinished.
+> The aggregate-expression extension also allows nominal record/struct values in
+> runtime `let` and conditional results using existing copies, not reference
+> semantics. It does not add aggregate globals, arrays or nested aggregate fields.
+> The Nix-function extension adds explicit adjacent signatures/definitions,
+> colon parameters, complete direct application and imperative `do` function
+> bodies to the C compiler. Existing module/type/visibility rules still apply;
+> this does not add function values, currying or closures to the runtime, or new
+> syntax to the L-written drivers. The range-loop extension adds half-open
+> `for i in a..b: do { ... }` int ranges in C-compiler function bodies, desugared
+> to existing locals/counting loops; it adds no iterator or runtime type and does
+> not change module identity, visibility or resolution rules. `while cond: do { ... }`
+> is the Nix spelling of the existing condition loop, with no change to module rules.
+>
+> This document defines module behavior, not parser progress. Changing a
+> declaration's spelling does not change module identity, explicit imports,
+> resolution, visibility or dependency-cycle rules. Everything below remains
+> normative. For what the compiler actually runs today, see the
+> [source syntax status](../README.md#source-syntax-status).
 
 ## 1. Module model
+
+L uses an explicit, file-based module system.
 
 A module is an independent compilation unit identified by a fully qualified module path.
 
@@ -31,13 +48,21 @@ import std.io;
 import std.net;
 ```
 
-Module identity consists of the package identity, fully qualified module path
-and source file location. Module paths are case-sensitive. In version 0.1, a
-module MUST NOT be defined by more than one source file in the same package.
+The module identity consists of:
+
+- Package identity
+- Fully qualified module path
+- Source file location
+
+Module paths are case-sensitive.
+
+A module MUST NOT be defined by more than one source file in the same package.
+
+Multiple files contributing declarations to the same module are not supported in version 0.1.
 
 ### 1.1 Module naming
 
-A module path is a dot-separated sequence of identifiers:
+Module paths consist of dot-separated identifiers.
 
 ```
 module app.main;
@@ -46,7 +71,11 @@ module app.network.http;
 module std.io;
 ```
 
-Use `::` to access declarations:
+The dot (`.`) separates module path components.
+
+The namespace resolution operator (`::`) is used for accessing declarations.
+
+Example:
 
 ```
 app::network::http::Client client;
@@ -71,12 +100,12 @@ src/
 
 Corresponding module declarations:
 
-| File | Module |
-| --- | --- |
-| `src/app/main.l` | `app.main` |
-| `src/app/network.l` | `app.network` |
-| `src/app/network/http.l` | `app.network.http` |
-| `src/std/io.l` | `std.io` |
+| File                     | Module             |
+| ------------------------ | ------------------ |
+| `src/app/main.l`          | `app.main`         |
+| `src/app/network.l`       | `app.network`      |
+| `src/app/network/http.l`  | `app.network.http` |
+| `src/std/io.l`            | `std.io`           |
 
 The module declaration MUST match the canonical path derived from the source root.
 
@@ -84,18 +113,28 @@ No implicit `index.l`, header files or directory merging are supported.
 
 ## 2. Import syntax
 
-Imports are compile-time declarations. They MUST NOT execute code, introduce
-implicit runtime initialization or include source text. All imports MUST appear
-after the module declaration and before other top-level declarations.
+Imports are compile-time declarations.
+
+They do not execute code and do not perform textual source inclusion.
+
+All imports MUST appear after the module declaration and before other top-level declarations.
 
 ### 2.1 Module import
-
-A module import lets you refer to declarations by qualified name without
-bringing their unqualified names into scope.
 
 ```
 module app.main;
 
+import std.io;
+import std.network;
+```
+
+A module import makes the specified module available for qualified name resolution.
+
+It does not automatically import individual declarations into the current scope.
+
+Example:
+
+```
 import std.io;
 
 int main() {
@@ -118,8 +157,9 @@ Usage:
 http::Client client;
 ```
 
-An alias is local to the importing module and MUST be unique within its import
-scope.
+The alias is local to the importing module.
+
+Aliases MUST be unique within the module's import scope.
 
 ### 2.3 Selective imports
 
@@ -153,11 +193,15 @@ import std.io::{
 
 ### 2.4 Wildcard imports
 
-In version 0.1, a wildcard import MUST produce a compilation error:
+Wildcard imports are NOT supported in version 0.1.
+
+The following syntax MUST produce a compilation error:
 
 ```
 import std.io::*;
 ```
+
+This restriction prevents accidental namespace pollution and ambiguous unqualified names.
 
 ### 2.5 Duplicate imports
 
@@ -169,19 +213,20 @@ Conflicting aliases or selective imports MUST generate a compilation error.
 
 The following constructs are excluded from version 0.1:
 
-- Textual `#include` and header inclusion
-- Implicit module imports, including standard library imports
+- Textual `#include`
+- Implicit module imports
 - Implicit namespace imports
 - Wildcard imports
 - Conditional imports
-- Runtime imports and module loading
+- Runtime module loading
 - Module re-exports
 - Circular imports
 
 ## 3. Module resolution
 
-Every import MUST resolve to exactly one module. Resolution MUST be deterministic
-and independent of the current working directory.
+Every import MUST resolve to exactly one module.
+
+Module resolution MUST be deterministic and independent of the current working directory.
 
 ### 3.1 Module roots
 
@@ -226,8 +271,11 @@ The compiler MUST:
 6. Verify that the module is accessible.
 7. Add the resolved module to the dependency graph.
 
-The compiler MUST select the longest matching registered prefix. If two package
-registrations match equally well, compilation MUST fail with an ambiguity error.
+The longest matching registered module prefix MUST be selected.
+
+If two package registrations have equally valid resolution for a module path, compilation MUST fail with an ambiguity error.
+
+The compiler MUST NOT silently select one candidate.
 
 ### 3.3 Resolution failures
 
@@ -256,7 +304,9 @@ All source roots MUST be declared by the build configuration.
 
 ## 4. Visibility
 
-Declarations are private by default. Use `pub` to export a declaration.
+Visibility is defined at the module declaration level.
+
+Declarations are private by default.
 
 ### 4.1 Private declarations
 
@@ -272,10 +322,13 @@ int internal_helper() {
 }
 ```
 
-Without `pub`, declarations are visible only inside their defining module,
-including its namespaces.
+Without `pub`, declarations are visible only inside their defining module.
+
+Sibling modules MUST NOT access private declarations.
 
 ### 4.2 Public declarations
+
+The `pub` modifier exports a declaration from its module.
 
 ```
 module app.database;
@@ -302,12 +355,25 @@ int main() {
 }
 ```
 
-A public declaration's signature MUST use only publicly accessible types.
+A public declaration MUST have all required publicly accessible types in its signature.
+
+A public function MUST NOT expose an inaccessible private type through its public interface.
 
 ### 4.3 Visibility rules
 
-Functions, structs, classes, enums, type aliases, constants and globals are
-private unless marked `pub`. Namespaces are scoped to their module.
+| Declaration                   | Default visibility |
+| ----------------------------- | ------------------ |
+| Functions                     | Private            |
+| Structs                       | Private            |
+| Classes                       | Private            |
+| Enums                         | Private            |
+| Type aliases                  | Private            |
+| Constants                     | Private            |
+| Global variables              | Private            |
+| Namespaces                    | Module-scoped      |
+| Public declaration with `pub`  | Public             |
+
+The `pub` modifier is required for external module access.
 
 ### 4.4 Struct and class members
 
@@ -338,18 +404,27 @@ External module visibility does not override class access restrictions.
 
 ### 4.5 Private access
 
-A module MUST NOT access another module's private declarations, even within
-the same package.
+Private declarations can be referenced:
+
+- From functions in their defining module
+- From other namespaces in their defining module
+- From other declarations in the same module
+
+Private declarations cannot be referenced from another module, even when that module belongs to the same package.
 
 ### 4.6 Re-exports
 
-Version 0.1 does not support re-exports. A module MUST NOT expose another module's
-declarations through an implicit import. A future version MAY allow explicit
-public re-exports.
+Re-exporting imported declarations is not supported in version 0.1.
+
+A module MUST NOT expose declarations from another module through an implicit import.
+
+A future specification MAY introduce explicit public re-exports.
 
 ## 5. Namespaces
 
-Namespaces are compile-time scopes within a module, not separate compilation units.
+Namespaces organize declarations inside modules.
+
+They are logical scopes and do not constitute separate compilation units.
 
 Example:
 
@@ -395,8 +470,11 @@ graphics::rendering::Renderer renderer;
 
 ### 5.2 Namespace reopening
 
-A namespace MAY appear more than once in a module. All its declarations share
-one scope. The compiler MUST reject duplicate symbol definitions.
+A namespace MAY appear multiple times within one module.
+
+Declarations in reopened namespaces belong to the same logical namespace.
+
+Duplicate symbol definitions MUST be rejected.
 
 ### 5.3 Namespace limitations
 
@@ -407,6 +485,8 @@ Namespaces MUST NOT:
 - Create runtime objects
 - Perform initialization
 - Introduce implicit imports
+
+Namespaces are compile-time organizational structures.
 
 ## 6. Name lookup
 
@@ -474,10 +554,15 @@ Dynamic arguments require runtime overload resolution only when explicitly suppo
 
 ## 7. Circular dependency handling
 
+Version 0.1 uses a strictly acyclic module dependency graph.
+
+Circular imports are prohibited.
+
 ### 7.1 Dependency graph
 
-Each module is a node, and each import creates a directed edge from the importing
-module to the imported module. The graph MUST be acyclic.
+Each module is represented as a directed graph node.
+
+An import creates a directed dependency edge.
 
 For example:
 
@@ -491,13 +576,21 @@ app.network
 app.database
 ```
 
+Every module dependency graph MUST be a directed acyclic graph (DAG).
+
 ### 7.2 Cycle detection
 
 The compiler MUST detect cycles after resolving all imports and before code generation.
 
-This includes self-imports and cycles of any length, even across package
-boundaries or through the standard library. The compiler MAY use a three-state
-depth-first search or an equivalent algorithm.
+A depth-first search with three-state visitation or an equivalent graph algorithm MAY be used.
+
+The compiler MUST detect:
+
+- Direct self-imports
+- Two-module cycles
+- Multi-module cycles
+- Cycles involving standard library modules
+- Cycles crossing package boundaries
 
 ### 7.3 Cycle errors
 
@@ -515,18 +608,30 @@ import app.a;
 
 The compiler MUST reject the dependency graph.
 
-The compiler SHOULD report the complete cycle path, for example:
+Expected diagnostic:
 
 ```
-Module dependency cycle: app.a -> app.b -> app.a
+Module dependency cycle detected.
+
+  app.a
+    -> app.b
+    -> app.a
+
+Circular module dependencies are not supported
+in Language L 0.1.
 ```
+
+The compiler SHOULD report the complete cycle path.
 
 ### 7.4 No partial module compilation
 
-The compiler MUST NOT resolve a cycle by exposing partially compiled modules,
-and MUST NOT allow partially initialized module symbols. Cycles are errors even
-if they involve only types. Version 0.1 does not support type-only imports or
-forward module declarations.
+The compiler MUST NOT resolve a circular dependency by exposing partially compiled modules.
+
+Partially initialized module symbols are not permitted.
+
+Import cycles are rejected regardless of whether they contain only types or runtime functions.
+
+Type-only imports and forward module declarations are not supported in version 0.1.
 
 ### 7.5 Compilation order
 
@@ -568,8 +673,10 @@ const int maximum = 100;
 ```
 
 The compiler MUST NOT execute arbitrary module initialization code before `main`.
-Static storage with a constant initializer is initialized before `main` according
-to the target runtime's zero- and constant-initialization rules.
+
+This guarantees that importing a module does not introduce hidden runtime side effects.
+
+Static storage with a constant initializer is initialized before `main`, following the target runtime's defined zero-initialization and constant-initialization rules.
 
 ## 9. Semantic analysis pipeline
 
@@ -596,5 +703,24 @@ This ordering ensures that module lookup does not depend on filesystem traversal
 
 ## 10. Compatibility and future extensions
 
-Version 0.1 does not support partial module compilation. Future versions MAY add
-features, provided existing import and visibility semantics remain compatible.
+The following features are deliberately excluded from version 0.1:
+
+- Wildcard imports
+- Module re-exports
+- Circular imports
+- Partial module compilation
+- Type-only imports
+- Runtime imports
+- Conditional imports
+- Multiple files per module
+- Header inclusion
+- Implicit module search paths
+- Implicit standard library imports
+
+Future versions MAY introduce additional capabilities, provided existing import and visibility semantics remain compatible.
+
+**Normative summary:**
+
+Language L uses one source file per module, explicit imports, explicit aliases, selective imports, private-by-default declarations, explicit public exports, deterministic name lookup and a strictly acyclic module dependency graph.
+
+The module system is compile-time only. Importing a module MUST NOT execute code or introduce implicit runtime initialization.

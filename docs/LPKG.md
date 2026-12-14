@@ -1,8 +1,9 @@
 # `lpkg`
 
-`lpkg` builds [Stage 1 projects](../README.md#supported-stage-1-subset).
-The resolver is written in L; the Node.js adapter handles filesystem and
-Git I/O.
+`lpkg` builds projects for the [experimental Stage 1 compiler](../README.md#supported-stage-1-subset)
+using the original `fn`/`let`/`type` input, not the #63 binding-checker
+grammar. The resolver is written in L; the Node.js adapter handles
+filesystem and Git I/O.
 
 ## From a checkout
 
@@ -48,8 +49,9 @@ lpkg add "$(nix build --no-link --print-out-paths /path/to/L#lpkg)/share/l/stdli
 
 ## Manifest
 
-`lpkg.l` describes one package. `lpkg` turns it into the compiler's internal
-JSON manifest; the compiler's CLI doesn't change.
+`lpkg.l` describes one package. `lpkg` turns it into the project compiler's
+internal JSON manifest. Stage 0 still uses its own explicit `--manifest`
+input and does not discover `lpkg.l`.
 
 ```l
 {

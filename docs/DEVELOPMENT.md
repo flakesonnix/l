@@ -1,17 +1,26 @@
 # Building and testing
 
+## Checkout and prerequisites
+
 Run commands from the repository root. Native builds need a C11 compiler
 and GNU Make. Tests also need Node.js 22+, Git and a POSIX shell. Git tests
 use local fixtures. Coverage needs GCC and its matching gcov. Fault tests
 use Linux facilities, including `/dev/full` and GNU linker wrapping.
 Sanitizers need AddressSanitizer and UndefinedBehaviorSanitizer support.
 
+Stage 0 compiles the landed replacement syntax. The six L-written syntax
+drivers, including the #63 binding checker, do not evaluate their input.
+The separate [experimental compiler](../bootstrap/stage1/README.md#executable-slice)
+checks and compiles the original `fn`/`let`/`type` subset using private parser
+modules in `bootstrap/stage1/provisional/`. Stage 0 builds and runs both sets
+of tools; neither is self-hosted.
+
 ## Native workflow
 
 | Command | What it does |
 | --- | --- |
 | `make` | Builds the Stage 0 compiler and VM (`build/l`). |
-| `make stage1` | Builds the [Stage 1 drivers](../bootstrap/stage1/README.md#build-and-run). |
+| `make stage1` | Builds the [syntax drivers](../bootstrap/stage1/README.md#build-and-run) and the [experimental compiler drivers](../bootstrap/stage1/README.md#executable-slice). |
 | `make lpkg` | Builds [`lpkg`](LPKG.md) and its driver bytecode. |
 | `make test` | Runs compiler, VM, Stage 1 and package manager suites, including deterministic mutation and model tests. No prior `make stage1` needed. |
 | `make fuzz` | Runs just the deterministic mutation and model tests. See `build/fuzz.log`. |
@@ -39,9 +48,11 @@ and CLI filter checks. Stage 1 tests build their own fixtures.
 | --- | --- |
 | CLI and integration | `sh tests/run.sh ./build/l` |
 | Modules and imports | `node tests/modules.mjs ./build/l` |
+| Stage 0 replacement syntax | `node tests/replacement.mjs ./build/l` |
 | Stage 1 lexer | `node tests/stage1.mjs ./build/l` |
 | Stage 1 syntax parsers | `node tests/stage1-expressions.mjs ./build/l` (also `stage1-statements`, `stage1-headers`, `stage1-functions`) |
-| Stage 1 compiler | `node tests/stage1-compiler.mjs ./build/l` (also `stage1-project`) |
+| Stage 1 replacement binding checker | `node tests/stage1-bindings.mjs ./build/l` |
+| Experimental Stage 1 compiler | `node tests/stage1-compiler.mjs ./build/l` and `node tests/stage1-project.mjs ./build/l` |
 | CLI filters | `node tests/cli-examples.mjs ./build/lpkg ./build/l` |
 | Package manager | `node tests/lpkg.mjs ./build/lpkg ./build/l` and `node tests/lpkg-git.mjs ./build/lpkg` |
 | Workflow concurrency | `node tests/workflow.mjs` |
@@ -49,6 +60,17 @@ and CLI filter checks. Stage 1 tests build their own fixtures.
 
 See the [`Makefile`](../Makefile) for C harnesses and focused Stage 1 unit
 suites. The workflow checks are separate from `make test`.
+
+The Stage 0 replacement suite checks exact types and visibility, written field
+and argument order, aggregate copies, control flow, and source/bytecode
+agreement. Keep module DAGs and bounded semantic models independent of the
+implementation; compare trap recovery as well as successful results. The
+binding suite checks syntax trees, spans, replay and rollback for Nix `do`
+bodies, contextual `var`, range loops, `while` lookahead, conditionals, indexed
+calls and `#` comments. Keep grouped-condition regressions, especially C blocks
+followed by unrelated colons and lookahead over decoded string tokens. The
+experimental compiler suites separately verify emitted bytecode and compare
+results and diagnostics against equivalent Stage 0 programs.
 
 ## CLI examples
 
@@ -104,7 +126,8 @@ The installed compiler keeps standard Nix hardening.
 `nix build` installs `result/bin/l` and copies examples, libraries, docs,
 the specification and Stage 1 sources under `result/share/l/`. It does not
 install precompiled Stage 1 drivers. Installed manifests keep their
-relative source roots:
+relative source roots. The install checks exercise the replacement examples
+and all six syntax-driver sources:
 
 ```sh
 ./result/bin/l check ./result/share/l/examples/io_demo.l \

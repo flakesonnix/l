@@ -1,7 +1,7 @@
 // Transparent aliases resolve to an existing scalar or nominal VM type ID.
 module l.compiler.aliases;
 
-import l.compiler.expressions as expressions;
+import l.compiler.provisional.expressions as expressions;
 import l.compiler.symbols as symbols;
 import l.compiler.scalar as scalar;
 import l.compiler.diagnostics as diag;

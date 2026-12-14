@@ -211,9 +211,9 @@ pub let answer = fn(): int => leaf::answer();
   assert.deepEqual(readFileSync(lock), updated);
   const recoveredArtifact = readFileSync(artifact);
 
-  // The files use genuine Stage 1 expression syntax, but lpkg treats them as data.
+  // These are also provisional expressions, but lpkg treats them as data.
   const expression = join(work, 'data-expression.lbc');
-  command(vm, ['compile', join(root, 'bootstrap/stage1/expression_main.l'),
+  command(vm, ['compile', join(root, 'bootstrap/stage1/provisional/expression_main.l'),
     '--manifest', join(root, 'bootstrap/stage1/package.json'), '-o', expression], 0);
   command(vm, ['run', expression], 0, { input: readFileSync(config(app)) });
   command(vm, ['run', expression], 0, { input: updated });

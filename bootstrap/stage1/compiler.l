@@ -2,10 +2,10 @@
 // Collect file declarations, resolve imports and analyze values before lowering.
 module l.compiler.compiler;
 
-import l.compiler.lexer as lexer;
-import l.compiler.expressions as expressions;
+import l.compiler.provisional.lexer as lexer;
+import l.compiler.provisional.expressions as expressions;
 import l.compiler.units as units;
-import l.compiler.headers as headers;
+import l.compiler.provisional.headers as headers;
 import l.compiler.project as project;
 import l.compiler.diagnostics::{Error, reject, reject_at, ok, reset as reset_diagnostics, diagnostic, message as diagnostic_message};
 import l.compiler.symbols as symbols;

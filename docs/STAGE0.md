@@ -1,7 +1,9 @@
 # Stage 0 reference
 
-This describes the C11 compiler's bootstrap syntax. See the [README](../README.md)
-for the Stage 1 subset and the standard library.
+This describes the C11 compiler's bootstrap syntax and core semantics.
+See the [executable replacement subset](../README.md#first-executable-replacement-subset)
+for the landed Nix-style forms and the [standard library](../README.md#standard-library-modules)
+for its two source roots.
 
 ## Module resolution
 
@@ -10,6 +12,8 @@ fields shown there. Unknown or duplicate keys, invalid UTF-8 or escapes,
 and unregistered dependency packages are errors. JSON accepts standard
 escapes, including surrogate pairs. Package names start with an ASCII
 letter or `_`, followed by ASCII letters, digits, `_` or `-`.
+Root prefixes are empty or contiguous dotted identifiers after JSON
+decoding. Whitespace or source comments inside a prefix are invalid.
 
 Source paths must be canonical, and module declarations must match their
 root-relative paths. Source-file symlinks cannot alias module identities.
@@ -33,7 +37,9 @@ Enum members do not count as module constants.
 
 ## Expressions and control flow
 
-Identifiers are ASCII. Numbers are decimal; comments use `//` or `/* … */`.
+Identifiers are ASCII. Numbers are decimal; line comments use `#` or `//`
+and block comments use non-nested `/* … */`. A `#` comment ends at LF or EOF;
+`#` inside a string remains data.
 Expressions use C precedence, with assignment, postfix `++`/`--`, unary
 `+`/`-`/`!`, arithmetic, comparisons and short-circuit `&&`/`||`. Operands
 and arguments evaluate left to right. There are no implicit conversions.

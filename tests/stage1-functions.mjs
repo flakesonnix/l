@@ -31,7 +31,6 @@ const snode = (kind, start, length, fields = {}) => ({ kind, start, length, expr
   step: null, body: null, other: null, next: null, declaredType: 'Invalid', typeName: null,
   nameStart: 0, nameLength: 0, immutable: false, array: null, declaration: null, ...fields });
 const enode = (kind, start, length, fields = {}) => ({ kind, start, length, op: 'None', value: 0, text: '', left: null, right: null, next: null, ...fields });
-const typeValues = { Int: 1, Bool: 2, Byte: 3, String: 4, Void: 5, Auto: 6, Named: 7 };
 const fixtures = [];
 function bad(input, error, start = input.length, length = start === input.length ? 0 : 1, nested = {}) {
   fixtures.push({ name: `bad ${JSON.stringify(input.slice(0, 55))}`, input, error, start, length,
@@ -47,16 +46,6 @@ const alias = (type, options = {}) => ({ kind: 'Alias', type, name: 'Count', ...
 const storage = (kind, type, options = {}) => ({ kind, type, name: 'value', value: integer(1), ...options });
 const parameter = (type, options = {}) => ({ type, name: 'p', ...options });
 const local = (type, options = {}) => ({ kind: 'Declaration', type, name: 'local', value: integer(1), ...options });
-const letValue = (value, options = {}) => ({ kind: 'Let', bindings: [{ name: 'x', value, ...options }], body: named('x') });
-const recordValue = (value, options = {}) => ({ kind: 'Record', bindings: [{ name: 'x', value, ...options }] });
-const conditional = (condition, yes, no) => ({ kind: 'If', condition, yes, no });
-const functionValue = (parameters, body, result = { type: 'Int' }) => ({ kind: 'Function', parameters, body, result });
-const functionType = (parameters = [], result = { type: 'Int' }) => ({ type: 'Function', parameters, result });
-const recordType = (fields = []) => ({ type: 'Record', fields });
-const listValue = (elements = [], trailing = false) => ({ kind: 'List', elements, trailing });
-const listType = (element = { type: 'Int' }) => ({ type: 'List', element });
-const fileBinding = (options = {}) => ({ kind: 'Binding', name: 'value', value: integer(42), ...options });
-const typeDeclaration = (type = 'Int', options = {}) => ({ kind: 'TypeAlias', name: 'Item', type, ...options });
 
 // Independent trees are emitted with exact spans, not reparsed into an oracle.
 function rendered(name, tree, options = {}) {
@@ -77,84 +66,11 @@ function rendered(name, tree, options = {}) {
     if (tree.type === 'Named') return chain(tree.typeName ?? 'ns::T', '::', enode);
     put(tree.type.toLowerCase()); return null;
   }
-  function annotation(tree) {
-    if (tree.type === 'List') {
-      const result = enode('Type', put('['), 1, { value: 10 }); result.left = annotation(tree.element); put(']'); return result;
-    }
-    if (tree.type === 'Record') {
-      const result = enode('Type', put('{'), 1, { value: 9 }); let last = null;
-      for (const field of tree.fields) {
-        const current = enode('TypeField', put(field.name), field.name.length); put(':'); current.left = annotation(field); put(';');
-        if (last) last.next = current; else result.left = current;
-        last = current;
-      }
-      put('}'); return result;
-    }
-    if (tree.type === 'Function') {
-      const result = enode('Type', put('fn'), 2, { value: 8 }); put('('); let last = null;
-      for (const parameter of tree.parameters) {
-        if (last) put(',');
-        const current = annotation(parameter);
-        if (last) last.next = current; else result.left = current;
-        last = current;
-      }
-      put('):'); result.right = annotation(tree.result); return result;
-    }
-    const start = input.length, name = type(tree);
-    return enode('Type', start, tree.type === 'Named' ? (tree.typeName ?? 'ns::T').split('::')[0].length : tree.type.length,
-      { value: typeValues[tree.type], left: name });
-  }
   function expr(tree) {
     if (tree.kind === 'Integer') { const text = String(tree.value); return enode('Integer', put(text), text.length, { value: -tree.value }); }
     if (tree.kind === 'Bool') { const text = String(tree.value); return enode('Bool', put(text), text.length, { value: Number(tree.value) }); }
     if (tree.kind === 'Name') return chain(tree.name, '::', enode);
     if (tree.kind === 'Text') { const text = quote(tree.text); return enode('Text', put(text), text.length, { text: tree.text }); }
-    if (tree.kind === 'List') {
-      const result = enode('List', put('['), 1); let last = null;
-      for (const element of tree.elements) {
-        if (last) put(',');
-        const current = expr(element);
-        if (last) last.next = current; else result.left = current;
-        last = current;
-      }
-      if (tree.trailing && last) put(',');
-      put(']'); return result;
-    }
-    if (tree.kind === 'If') {
-      const result = enode('If', put('if'), 2); put(' '); result.left = expr(tree.condition);
-      put(' '); const branches = enode('Branches', put('then'), 4); put(' '); branches.left = expr(tree.yes);
-      put(' else '); branches.right = expr(tree.no); result.right = branches; return result;
-    }
-    if (tree.kind === 'Function') {
-      const result = enode('Function', put('fn'), 2); put('('); let last = null;
-      for (const parameter of tree.parameters) {
-        if (last) put(',');
-        const current = enode('Parameter', put(parameter.name), parameter.name.length); put(':'); current.left = annotation(parameter);
-        if (last) last.next = current; else result.left = current;
-        last = current;
-      }
-      put(')'); const signature = enode('Signature', put(':'), 1); signature.left = annotation(tree.result);
-      put('=>'); signature.right = expr(tree.body); result.right = signature; return result;
-    }
-    if (tree.kind === 'Let' || tree.kind === 'Record') {
-      const result = enode(tree.kind, put(tree.kind === 'Record' ? '{' : 'let'), tree.kind === 'Record' ? 1 : 3); let last = null;
-      for (const binding of tree.bindings) {
-        put(' '); const current = enode('Binding', put(binding.name), binding.name.length);
-        if (binding.type) {
-          put(':'); current.right = annotation(binding);
-        }
-        put('='); current.left = expr(binding.value); put(';');
-        if (last) last.next = current; else result.left = current;
-        last = current;
-      }
-      if (tree.kind === 'Record') put('}');
-      else { put(' in '); result.right = expr(tree.body); }
-      return result;
-    }
-    if (tree.kind === 'Field') {
-      put('('); const left = expr(tree.left); put(').');
-      return enode('Field', put(tree.field), tree.field.length, { left });
-    }
     if (tree.kind === 'Chain') {
       let result = enode('Name', put('x'), 1);
       for (let index = 0; index < tree.count; index++) result = enode('Postfix', put('++'), 2, { op: 'Increment', left: result });
@@ -233,24 +149,6 @@ function rendered(name, tree, options = {}) {
         if (functionTree.exported) put(`pub${gap}`);
         put(`using${gap}`); item.nameStart = put(functionTree.name); item.nameLength = functionTree.name.length;
         put('='); item.typeName = type(functionTree); put(';');
-        if (last) last.next = item; else first = item;
-        last = item; continue;
-      }
-      if (functionTree.kind === 'Binding') {
-        const item = fnode('Binding', input.length, 3, { exported: !!functionTree.exported });
-        if (functionTree.exported) put(`pub${gap}`);
-        put(`let${gap}`); const binding = enode('Binding', put(functionTree.name), functionTree.name.length);
-        item.nameStart = binding.start; item.nameLength = binding.length;
-        if (functionTree.type) { put(':'); binding.right = annotation(functionTree); }
-        put('='); binding.left = expr(functionTree.value); put(';'); item.expression = binding;
-        if (last) last.next = item; else first = item;
-        last = item; continue;
-      }
-      if (functionTree.kind === 'TypeAlias') {
-        const item = fnode('TypeAlias', input.length, functionTree.exported ? 3 : 4, { exported: !!functionTree.exported });
-        if (functionTree.exported) put(`pub${gap}`);
-        put(`type${gap}`); item.nameStart = put(functionTree.name); item.nameLength = functionTree.name.length;
-        put('='); item.expression = annotation(functionTree); put(';');
         if (last) last.next = item; else first = item;
         last = item; continue;
       }
@@ -360,6 +258,7 @@ for (const [text, error, marker, nested] of [
   ['', 'ExpectedType', ''], ['int', 'ExpectedName', ''], ['int f', 'ExpectedOpen', ''], ['int f(', 'ExpectedType', ''],
   ['int f(void)', 'ExpectedName', ')'], ['int f(int)', 'ExpectedName', ')'], ['int f(int p,)', 'ExpectedType', ')'],
   ['int f(int p=1){}', 'ExpectedClose', '='], ['int f(const p){}', 'ExpectedName', ')'],
+  ['int take(var value){return 42;}', 'ExpectedType', 'var value'],
   ['int f(int p[3]){}', 'ArrayParameter', '['], ['extern int f(){}', 'ExpectedSemicolon', '{'],
   ['int f();', 'ExpectedBody', ';'], ['int f()return 1;', 'ExpectedBody', 'return'], ['extern pub int f();', 'ExpectedType', 'pub'],
   ['int ns::f(){}', 'ExpectedOpen', '::'], ['ns.T f(){}', 'ExpectedName', '.'], ['int f(int p int q){}', 'ExpectedClose', 'int q'],
@@ -509,8 +408,6 @@ for (const [text, error, marker, nested] of [
   ['using T;', 'ExpectedAliasAssign', ';'], ['using T::U=int;', 'ExpectedAliasAssign', '::'],
   ['using T.U=int;', 'ExpectedAliasAssign', '.'], ['using T=', 'ExpectedType', ''],
   ['using T=;', 'ExpectedType', ';'], ['using T=const int;', 'ExpectedType', 'const'],
-  ['using T={f:int;};', 'ExpectedType', '{'],
-  ['using T=[int];', 'ExpectedType', '['],
   ['using T=int', 'ExpectedAliasSemicolon', ''], ['using T=int[3];', 'ExpectedAliasSemicolon', '['],
   ['using T=int(1);', 'ExpectedAliasSemicolon', '('], ['using T=ns.Type;', 'ExpectedAliasSemicolon', '.'],
   ['using T=ns::;', 'Expression', ';', { expressionError: 'ExpectedName' }],
@@ -585,243 +482,6 @@ rendered('storage is syntax only and strings survive scopes', { imports: [{ path
   namespace('n', [storage('Constant', 'Void'), storage('Static', 'Auto', { value: named('unknown') })]),
   storage('Static', 'String', { name: 'first', value: { kind: 'Text', text: 'last' } }),
 ] });
-rendered('let expressions share global and function arenas', { functions: [
-  storage('Constant', 'Int', { value: letValue(integer(42)) }),
-  namespace('n', [storage('Static', 'String', { value: letValue({ kind: 'Text', text: 'saved\0\xff' }) }),
-    fn({ body: block([local('Auto', { value: letValue(named('unknown')) }),
-      { kind: 'Return', value: letValue({ kind: 'Text', text: 'body\x80' }) }]) })]),
-  storage('Static', 'Byte', { array: letValue(integer(3)) }),
-] });
-rendered('annotated bindings retain strings and qualified types across declarations', { functions: [
-  storage('Constant', 'Int', { value: letValue(integer(42), { type: 'Int' }) }),
-  namespace('n', [storage('Static', 'String', { value: letValue({ kind: 'Text', text: 'saved\0\xff' }, { type: 'String' }) }),
-    fn({ body: block([local('Auto', { value: letValue(named('unknown'), { type: 'Named', typeName: 'types::Item' }) }),
-      { kind: 'Return', value: letValue(named('unknown'), { type: 'Void' }) }]) })]),
-] });
-rendered('records retain fields and strings across declarations', { functions: [
-  storage('Constant', 'Auto', { value: recordValue(integer(42), { type: 'Int' }) }),
-  namespace('n', [storage('Static', 'Named', { typeName: 'Record', value: recordValue({ kind: 'Text', text: 'saved\0\xff' }, { type: 'String' }) }),
-    fn({ body: block([local('Auto', { value: recordValue(recordValue(named('unknown'), { type: 'Named', typeName: 'types::Item' })) }),
-      { kind: 'Return', value: { kind: 'Field', left: recordValue(letValue(integer(42))), field: 'x' } }]) })]),
-] });
-rendered('conditionals retain branches and strings across declarations', { functions: [
-  storage('Constant', 'Auto', { value: conditional(named('a'), { kind: 'Text', text: 'yes\0\xff' }, { kind: 'Text', text: 'no\x80' }) }),
-  namespace('n', [fn({ body: block([local('Auto', { value: conditional(named('b'), recordValue(integer(1)), recordValue(integer(2))) }),
-    { kind: 'Return', value: conditional(named('c'), letValue(integer(3)), named('unknown')) }]) })]),
-] });
-rendered('function values stay in the expression arena across declarations', { functions: [
-  storage('Constant', 'Auto', { value: functionValue([{ name: 'value', type: 'Named', typeName: 'types::Item' }], named('value'), { type: 'Named', typeName: 'types::Item' }) }),
-  namespace('n', [fn({ body: block([local('Auto', { value: functionValue([], { kind: 'Text', text: 'retained\0\xff' }, { type: 'String' }) }),
-    { kind: 'Return', value: functionValue([{ name: 'x', type: 'Int' }], conditional(named('ready'), named('x'), integer(0))) }]) })]),
-] });
-rendered('function types retain nested signatures across declarations', { functions: [
-  storage('Constant', 'Auto', { value: letValue(named('callback'), functionType([functionType([{ type: 'Int' }]), { type: 'Named', typeName: 'types::Item' }])) }),
-  namespace('n', [fn({ body: block([local('String', { value: { kind: 'Text', text: 'retained\0\xff' } }),
-    { kind: 'Return', value: functionValue([{ name: 'callback', ...functionType([{ type: 'Int' }]) }], named('callback'), functionType([{ type: 'Int' }])) }]) })]),
-] });
-rendered('record types retain fields and strings across declarations', { functions: [
-  storage('Constant', 'Auto', { value: letValue(recordValue({ kind: 'Text', text: 'saved\0\xff' }), recordType([{ name: 'x', type: 'String' }])) }),
-  namespace('n', [fn({ body: block([local('Auto', { value: recordValue(named('unknown'), recordType()) }),
-    { kind: 'Return', value: functionValue([{ name: 'input', ...recordType([{ name: 'callback', ...functionType([], recordType()) }]) }],
-      named('input'), recordType([{ name: 'x', type: 'Named', typeName: 'types::Item' }])) }]) })]),
-] });
-rendered('list element links and strings survive declarations and namespaces', { functions: [
-  storage('Constant', 'Auto', { value: listValue([{ kind: 'Text', text: 'saved\0\xff' }, recordValue(integer(42))], true) }),
-  namespace('n', [storage('Static', 'Byte', { array: listValue([integer(3)]) }), fn({ body: block([
-    local('Auto', { value: listValue([letValue(integer(1)), listValue([integer(2), integer(3)])]) }),
-    { kind: 'Return', value: listValue([conditional(named('ready'), listValue(), listValue([integer(0)])), functionValue([], listValue())]) },
-  ]) })]),
-] });
-rendered('list types retain strings and nested descriptors across declarations', { functions: [
-  storage('Constant', 'Auto', { value: letValue(listValue([{ kind: 'Text', text: 'saved\0\xff' }]), listType({ type: 'String' })) }),
-  namespace('n', [fn({ body: block([local('Auto', { value: recordValue(named('unknown'), listType(recordType([{ name: 'value', type: 'Named', typeName: 'types::Item' }]))) }),
-    { kind: 'Return', value: functionValue([{ name: 'items', ...listType() }], listValue([named('items')]), listType(listType())) },
-  ]) })]),
-] });
-rendered('list-type nodes fill the shared file arena', { functions: [
-  storage('Constant', 'Auto', { value: letValue({ kind: 'Chain', count: 2042 }, listType()) }), fn(),
-] });
-const listTypeArenaOverflow = rendered('list-type arena overflow into later signature', { functions: [
-  storage('Constant', 'Auto', { value: letValue({ kind: 'Chain', count: 2042 }, listType()) }), fn({ type: 'Named', typeName: 'T' }),
-] });
-fixtures.pop(); bad(listTypeArenaOverflow.input, 'Expression', listTypeArenaOverflow.tree.items.next.typeName.start, 1, { expressionError: 'TooManyNodes' });
-const listTypeRootOverflow = rendered('list-type root allocation overflow after earlier declarations', { functions: [
-  storage('Constant', 'Auto', { value: { kind: 'Chain', count: 2046 } }),
-  storage('Constant', 'Auto', { value: functionValue([], integer(0), listType()) }),
-] });
-fixtures.pop(); bad(listTypeRootOverflow.input, 'Expression', listTypeRootOverflow.tree.items.next.expression.right.left.start, 1, { expressionError: 'TooManyNodes' });
-rendered('lists fill the shared file expression arena', { functions: [
-  storage('Constant', 'Auto', { value: listValue([{ kind: 'Chain', count: 2046 }]) }), fn(),
-] });
-const listArenaOverflow = rendered('list arena overflow into later signature', { functions: [
-  storage('Constant', 'Auto', { value: listValue([{ kind: 'Chain', count: 2046 }]) }), fn({ type: 'Named', typeName: 'T' }),
-] });
-fixtures.pop(); bad(listArenaOverflow.input, 'Expression', listArenaOverflow.tree.items.next.typeName.start, 1, { expressionError: 'TooManyNodes' });
-rendered('record-type nodes fill the shared file arena', { functions: [
-  storage('Constant', 'Auto', { value: letValue({ kind: 'Chain', count: 2041 }, recordType([{ name: 'f', type: 'Int' }])) }), fn(),
-] });
-const recordTypeArenaOverflow = rendered('record-type arena overflow into later signature', { functions: [
-  storage('Constant', 'Auto', { value: letValue({ kind: 'Chain', count: 2041 }, recordType([{ name: 'f', type: 'Int' }])) }), fn({ type: 'Named', typeName: 'T' }),
-] });
-fixtures.pop(); bad(recordTypeArenaOverflow.input, 'Expression', recordTypeArenaOverflow.tree.items.next.typeName.start, 1, { expressionError: 'TooManyNodes' });
-const recordTypeRootOverflow = rendered('record-type root allocation overflow after earlier declarations', { functions: [
-  storage('Constant', 'Auto', { value: { kind: 'Chain', count: 2046 } }),
-  storage('Constant', 'Auto', { value: functionValue([], integer(0), recordType()) }),
-] });
-fixtures.pop(); bad(recordTypeRootOverflow.input, 'Expression', recordTypeRootOverflow.tree.items.next.expression.right.left.start, 1, { expressionError: 'TooManyNodes' });
-rendered('function-type nodes fill the shared file arena', { functions: [
-  storage('Constant', 'Auto', { value: letValue({ kind: 'Chain', count: 2042 }, functionType()) }), fn(),
-] });
-const typeArenaOverflow = rendered('function-type arena overflow into signature', { functions: [
-  storage('Constant', 'Auto', { value: letValue({ kind: 'Chain', count: 2042 }, functionType()) }), fn({ type: 'Named', typeName: 'T' }),
-] });
-fixtures.pop(); bad(typeArenaOverflow.input, 'Expression', typeArenaOverflow.tree.items.next.typeName.start, 1, { expressionError: 'TooManyNodes' });
-rendered('function signatures fill the shared file arena', { functions: [
-  storage('Constant', 'Auto', { value: functionValue([], { kind: 'Chain', count: 2044 }) }), fn(),
-] });
-const functionValueOverflow = rendered('function value arena overflow into signature', { functions: [
-  storage('Constant', 'Auto', { value: functionValue([], { kind: 'Chain', count: 2044 }) }), fn({ type: 'Named', typeName: 'T' }),
-] });
-fixtures.pop(); bad(functionValueOverflow.input, 'Expression', functionValueOverflow.tree.items.next.typeName.start, 1, { expressionError: 'TooManyNodes' });
-rendered('function expressions do not consume declaration function count', { functions: [
-  storage('Constant', 'Auto', { value: functionValue([], integer(0)) }), ...Array.from({ length: 256 }, (_, i) => fn({ name: `f${i}`, external: true })),
-] });
-rendered('conditional branch pairs fill the shared file arena', { functions: [
-  storage('Constant', 'Auto', { value: conditional(named('a'), integer(0), { kind: 'Chain', count: 2043 }) }), fn(),
-] });
-const conditionalArenaOverflow = rendered('conditional arena overflow into signature', { functions: [
-  storage('Constant', 'Auto', { value: conditional(named('a'), integer(0), { kind: 'Chain', count: 2043 }) }), fn({ type: 'Named', typeName: 'T' }),
-] });
-fixtures.pop(); bad(conditionalArenaOverflow.input, 'Expression', conditionalArenaOverflow.tree.items.next.typeName.start, 1, { expressionError: 'TooManyNodes' });
-rendered('records fill the shared file expression arena', { functions: [
-  storage('Constant', 'Auto', { value: recordValue({ kind: 'Chain', count: 2045 }) }), fn(),
-] });
-const recordArenaOverflow = rendered('record arena overflow into signature', { functions: [
-  storage('Constant', 'Auto', { value: recordValue({ kind: 'Chain', count: 2045 }) }), fn({ type: 'Named', typeName: 'T' }),
-] });
-fixtures.pop(); bad(recordArenaOverflow.input, 'Expression', recordArenaOverflow.tree.items.next.typeName.start, 1, { expressionError: 'TooManyNodes' });
-rendered('binding annotations fill the shared file expression arena', { functions: [
-  storage('Constant', 'Int', { value: letValue({ kind: 'Chain', count: 2043 }, { type: 'Int' }) }), fn(),
-] });
-const annotationArenaOverflow = rendered('annotation arena overflow into signature', { functions: [
-  storage('Constant', 'Int', { value: letValue({ kind: 'Chain', count: 2043 }, { type: 'Int' }) }), fn({ type: 'Named', typeName: 'T' }),
-] });
-fixtures.pop(); bad(annotationArenaOverflow.input, 'Expression', annotationArenaOverflow.tree.items.next.typeName.start, 1, { expressionError: 'TooManyNodes' });
-for (const [text, error, marker, nested] of [
-  ['const int result=let x 1; in x;', 'Expression', '1', { expressionError: 'ExpectedAssign' }],
-  ['const string text="old"; int f(){return let x=; in x;}', 'Statement', '; in x',
-    { statementError: 'Expression', expressionError: 'ExpectedExpression' }],
-  ['const int result=let x:=1; in x;', 'Expression', '=1', { expressionError: 'ExpectedType' }],
-  ['const string text="old"; int f(){return let x:ns::=1; in x;}', 'Statement', '=1',
-    { statementError: 'Expression', expressionError: 'ExpectedName' }],
-  ['const auto value={x:=1;};', 'Expression', '=1', { expressionError: 'ExpectedType' }],
-  ['const string text="old"; int f(){return {x=;};}', 'Statement', ';};',
-    { statementError: 'Expression', expressionError: 'ExpectedExpression' }],
-  ['const auto value=if a 1 else 2;', 'Expression', '1', { expressionError: 'ExpectedThen' }],
-  ['const string text="old"; int f(){return if a then "yes";}', 'Statement', ';}',
-    { statementError: 'Expression', expressionError: 'ExpectedElse' }],
-  ['const auto value=fn(x):int=>x;', 'Expression', ')', { expressionError: 'ExpectedColon' }],
-  ['const string text="old"; int f(){return fn():int=>;}', 'Statement', ';}',
-    { statementError: 'Expression', expressionError: 'ExpectedExpression' }],
-  ['const string text="old"; int f(){return fn(f:fn(int,):int):int=>0;}', 'Statement', '):',
-    { statementError: 'Expression', expressionError: 'ExpectedType' }],
-  ['const auto value=let x:{f:int}=0; in x;', 'Expression', '}', { expressionError: 'ExpectedTypeSemicolon' }],
-  ['const string text="old"; int f(){return fn(x:{f:;}):int=>0;}', 'Statement', ';}',
-    { statementError: 'Expression', expressionError: 'ExpectedType' }],
-  ['const string text="old"; int f(){return fn(x:{f:@;}):int=>0;}', 'Statement', '@',
-    { statementError: 'Expression', expressionError: 'Lexical', lexical: 'UnsupportedCharacter' }],
-  ['const auto value=[1 2];', 'Expression', '2', { expressionError: 'ExpectedClose' }],
-  ['const string text="old"; int f(){return [1,,2];}', 'Statement', ',2',
-    { statementError: 'Expression', expressionError: 'ExpectedExpression' }],
-  ['const string text="old"; int f(){return [1,@];}', 'Statement', '@',
-    { statementError: 'Expression', expressionError: 'Lexical', lexical: 'UnsupportedCharacter' }],
-  ['const auto value=let x:[]=[]; in x;', 'Expression', ']', { expressionError: 'ExpectedType' }],
-  ['const string text="old"; int f(){return fn(x:[int,]):int=>0;}', 'Statement', ',',
-    { statementError: 'Expression', expressionError: 'ExpectedClose' }],
-  ['const string text="old"; int f(){return fn(x:[@]):int=>0;}', 'Statement', '@',
-    { statementError: 'Expression', expressionError: 'Lexical', lexical: 'UnsupportedCharacter' }],
-]) {
-  const input = 'module m; ' + text;
-  bad(input, error, input.indexOf(marker, 10), 1, nested);
-}
-let nestedLets = integer(0);
-for (let index = 0; index < 44; index++) nestedLets = { kind: 'Let', bindings: [], body: nestedLets };
-rendered('maximum namespace, body and let depth', { functions: [namespace('n', [fn({ body: block([{ kind: 'Return', value: nestedLets }]) })])] });
-const letDepthOverflow = rendered('overflow namespace, body and let depth', { functions: [namespace('n', [fn({
-  body: block([{ kind: 'Return', value: { kind: 'Let', bindings: [], body: nestedLets } }]),
-})])] });
-fixtures.pop(); let letLeaf = letDepthOverflow.tree.items.items.body.body.expression;
-while (letLeaf.kind === 'Let') letLeaf = letLeaf.right;
-bad(letDepthOverflow.input, 'Statement', letLeaf.start, 1, { statementError: 'TooDeep', expressionError: 'TooDeep' });
-let nestedRecords = integer(0);
-for (let index = 0; index < 44; index++) nestedRecords = recordValue(nestedRecords);
-rendered('maximum namespace, body and record depth', { functions: [namespace('n', [fn({ body: block([{ kind: 'Return', value: nestedRecords }]) })])] });
-const recordDepthOverflow = rendered('overflow namespace, body and record depth', { functions: [namespace('n', [fn({
-  body: block([{ kind: 'Return', value: recordValue(nestedRecords) }]),
-})])] });
-fixtures.pop(); let recordLeaf = recordDepthOverflow.tree.items.items.body.body.expression;
-while (recordLeaf.kind === 'Record') recordLeaf = recordLeaf.left.left;
-bad(recordDepthOverflow.input, 'Statement', recordLeaf.start, 1, { statementError: 'TooDeep', expressionError: 'TooDeep' });
-let nestedLists = integer(0);
-for (let index = 0; index < 44; index++) nestedLists = listValue([nestedLists]);
-rendered('maximum namespace, body and list element depth', { functions: [namespace('n', [fn({ body: block([{ kind: 'Return', value: nestedLists }]) })])] });
-const listDepthOverflow = rendered('overflow namespace, body and list element depth', { functions: [namespace('n', [fn({
-  body: block([{ kind: 'Return', value: listValue([nestedLists]) }]),
-})])] });
-fixtures.pop(); let listLeaf = listDepthOverflow.tree.items.items.body.body.expression;
-while (listLeaf.kind === 'List') listLeaf = listLeaf.left;
-bad(listDepthOverflow.input, 'Statement', listLeaf.start, 1, { statementError: 'TooDeep', expressionError: 'TooDeep' });
-let nestedConditionals = integer(0);
-for (let index = 0; index < 44; index++) nestedConditionals = conditional(named('a'), nestedConditionals, integer(0));
-rendered('maximum namespace, body and conditional depth', { functions: [namespace('n', [fn({ body: block([{ kind: 'Return', value: nestedConditionals }]) })])] });
-const conditionalDepthOverflow = rendered('overflow namespace, body and conditional depth', { functions: [namespace('n', [fn({
-  body: block([{ kind: 'Return', value: conditional(named('a'), nestedConditionals, integer(0)) }]),
-})])] });
-fixtures.pop(); let conditionalLeaf = conditionalDepthOverflow.tree.items.items.body.body.expression;
-while (conditionalLeaf.right.left.kind === 'If') conditionalLeaf = conditionalLeaf.right.left;
-bad(conditionalDepthOverflow.input, 'Statement', conditionalLeaf.left.start, 1, { statementError: 'TooDeep', expressionError: 'TooDeep' });
-let nestedFunctionValues = integer(0);
-for (let index = 0; index < 44; index++) nestedFunctionValues = functionValue([], nestedFunctionValues);
-rendered('maximum namespace, body and function expression depth', { functions: [namespace('n', [fn({ body: block([{ kind: 'Return', value: nestedFunctionValues }]) })])] });
-const functionDepthOverflow = rendered('overflow namespace, body and function expression depth', { functions: [namespace('n', [fn({
-  body: block([{ kind: 'Return', value: functionValue([], nestedFunctionValues) }]),
-})])] });
-fixtures.pop(); let functionLeaf = functionDepthOverflow.tree.items.items.body.body.expression;
-while (functionLeaf.kind === 'Function') functionLeaf = functionLeaf.right.right;
-bad(functionDepthOverflow.input, 'Statement', functionLeaf.start, 1, { statementError: 'TooDeep', expressionError: 'TooDeep' });
-let nestedFunctionType = { type: 'Int' };
-for (let index = 0; index < 44; index++) nestedFunctionType = functionType([], nestedFunctionType);
-rendered('maximum namespace, body and function-type depth', { functions: [namespace('n', [fn({ body: block([
-  { kind: 'Return', value: functionValue([], integer(0), nestedFunctionType) },
-]) })])] });
-const typeDepthOverflow = rendered('overflow namespace, body and function-type depth', { functions: [namespace('n', [fn({ body: block([
-  { kind: 'Return', value: functionValue([], integer(0), functionType([], nestedFunctionType)) },
-]) })])] });
-fixtures.pop(); let typeLeaf = typeDepthOverflow.tree.items.items.body.body.expression.right.left;
-while (typeLeaf.right.value === 8) typeLeaf = typeLeaf.right;
-bad(typeDepthOverflow.input, 'Statement', typeLeaf.start, 2, { statementError: 'TooDeep', expressionError: 'TooDeep' });
-let nestedRecordType = { type: 'Int' };
-for (let index = 0; index < 44; index++) nestedRecordType = recordType([{ name: 'f', ...nestedRecordType }]);
-rendered('maximum namespace, body and record-type depth', { functions: [namespace('n', [fn({ body: block([
-  { kind: 'Return', value: functionValue([], integer(0), nestedRecordType) },
-]) })])] });
-const recordTypeDepthOverflow = rendered('overflow namespace, body and record-type depth', { functions: [namespace('n', [fn({ body: block([
-  { kind: 'Return', value: functionValue([], integer(0), recordType([{ name: 'f', ...nestedRecordType }])) },
-]) })])] });
-fixtures.pop(); let recordTypeLeaf = recordTypeDepthOverflow.tree.items.items.body.body.expression.right.left;
-while (recordTypeLeaf.left.left.value === 9) recordTypeLeaf = recordTypeLeaf.left.left;
-bad(recordTypeDepthOverflow.input, 'Statement', recordTypeLeaf.start, 1, { statementError: 'TooDeep', expressionError: 'TooDeep' });
-let nestedListType = { type: 'Int' };
-for (let index = 0; index < 44; index++) nestedListType = listType(nestedListType);
-rendered('maximum namespace, body and list-type depth', { functions: [namespace('n', [fn({ body: block([
-  { kind: 'Return', value: functionValue([], integer(0), nestedListType) },
-]) })])] });
-const listTypeDepthOverflow = rendered('overflow namespace, body and list-type depth', { functions: [namespace('n', [fn({ body: block([
-  { kind: 'Return', value: functionValue([], integer(0), listType(nestedListType)) },
-]) })])] });
-fixtures.pop(); let listTypeLeaf = listTypeDepthOverflow.tree.items.items.body.body.expression.right.left;
-while (listTypeLeaf.left.value === 10) listTypeLeaf = listTypeLeaf.left;
-bad(listTypeDepthOverflow.input, 'Statement', listTypeLeaf.start, 1, { statementError: 'TooDeep', expressionError: 'TooDeep' });
 for (const [text, error, marker, nested] of [
   ['const int =1;', 'ExpectedGlobalName', '='], ['static int =1;', 'ExpectedGlobalName', '='],
   ['const int x;', 'ExpectedGlobalInitializer', ';'], ['static int x;', 'ExpectedGlobalInitializer', ';'],
@@ -891,245 +551,6 @@ for (const kind of ['Constant', 'Static']) for (const type of types) assert.ok(g
 for (const exported of [false, true]) assert.ok(generatedGlobalNodes.some(n => ['Constant', 'Static'].includes(n.kind) && n.exported === exported), `missing global visibility ${exported}`);
 assert.ok(generatedGlobalNodes.some(n => n.kind === 'Static' && n.array), 'generated storage must cover static arrays');
 for (const kind of ['Integer', 'Bool', 'Name', 'Text']) assert.ok(generatedGlobalArenas.some(a => a.e.nodes.some(n => n.kind === kind)), `missing generated global ${kind} leaf`);
-
-for (const type of [undefined, ...types]) for (const exported of [false, true]) for (const scoped of [false, true]) {
-  const item = fileBinding({ type, typeName: 'pkg::types::Item', exported });
-  rendered(`file binding ${type ?? 'inferred'} ${exported} ${scoped}`, { functions: [scoped ? namespace('n', [item]) : item] });
-}
-rendered('declarative bindings compose with all expression and type forms', { imports: [{ path: 'missing.types', alias: 'types' }], functions: [
-  fileBinding({ name: 'items', ...listType(recordType([{ name: 'value', type: 'Int' }])), value: listValue([recordValue(integer(42))]) }),
-  fileBinding({ name: 'callback', exported: true, ...functionType([listType()], listType()), value: functionValue([
-    { name: 'values', ...listType() },
-  ], conditional(named('ready'), named('values'), listValue()), listType()) }),
-  namespace('n', [fileBinding({ name: 'saved', type: 'String', value: { kind: 'Text', text: 'saved\0\xff' } }),
-    alias('Named', { typeName: 'types::Item' }), storage('Static', 'Byte', { array: integer(3) }),
-    fn({ body: block([{ kind: 'Return', value: letValue(named('saved'), { type: 'String' }) }]) })]),
-  namespace('n', [fileBinding({ name: 'last', exported: true, ...recordType([{ name: 'text', type: 'String' }]),
-    value: recordValue({ kind: 'Text', text: 'last\x80' }) })]),
-] });
-rendered('duplicate, forward, recursive and incompatible file bindings stay syntax only', { functions: [
-  fileBinding({ name: 'x', value: named('later'), type: 'Void' }), fileBinding({ name: 'x', value: named('x') }),
-  fileBinding({ name: 'later', value: named('unknown'), type: 'Auto', exported: true }),
-] });
-for (const name of ['constructor', '__proto__', 'toString', 'Let', 'let0']) rendered(`file binding identifier ${name}`, { functions: [fileBinding({ name })] });
-for (const gap of ['\n', '\t', '\r', '/*gap*/', '//gap\n']) rendered(`file binding trivia ${JSON.stringify(gap)}`, { functions: [
-  fileBinding({ name: 'first', exported: true, type: 'Named', typeName: 'types::Item' }),
-  namespace('n', [fileBinding({ name: 'second', value: { kind: 'Text', text: 'kept\0\xff' } })]),
-] }, { gap, leading: '\n/*before\xff*/\t', trailing: '\n//after\xff' });
-for (let index = 0; index < 32; ++index) rendered(`generated file bindings ${index}`, { functions: [
-  fileBinding({ name: 'first', exported: !!random(2), type: types[index % types.length], typeName: 'pkg::Item', value: value() }),
-  namespace('n', [fileBinding({ name: 'nested', ...listType(index % 2 ? { type: 'String' } : recordType([{ name: 'value', type: 'Int' }])),
-    value: listValue([value(), recordValue(value())]) }), fn({ body: block([{ kind: 'Return', value: value() }]) })]),
-  fileBinding({ name: 'last', value: functionValue([{ name: 'x', ...listType() }], letValue(named('x')), listType()),
-    ...functionType([listType()], listType()), exported: !!random(2) }),
-] });
-for (const [text, error, marker, nested] of [
-  ['let', 'Expression', '', { expressionError: 'ExpectedName' }],
-  ['let int=1;', 'Expression', 'int', { expressionError: 'ExpectedName' }],
-  ['let x', 'Expression', '', { expressionError: 'ExpectedAssign' }],
-  ['let x;', 'Expression', ';', { expressionError: 'ExpectedAssign' }],
-  ['let x::y=1;', 'Expression', '::', { expressionError: 'ExpectedAssign' }],
-  ['let x.y=1;', 'Expression', '.', { expressionError: 'ExpectedAssign' }],
-  ['let {x}=1;', 'Expression', '{', { expressionError: 'ExpectedName' }],
-  ['let x[2]=0;', 'Expression', '[', { expressionError: 'ExpectedAssign' }],
-  ['let x:=1;', 'Expression', '=', { expressionError: 'ExpectedType' }],
-  ['let x:[int,]=[];', 'Expression', ',', { expressionError: 'ExpectedClose' }],
-  ['let x:{f:int}=0;', 'Expression', '}', { expressionError: 'ExpectedTypeSemicolon' }],
-  ['let x=;', 'Expression', ';', { expressionError: 'ExpectedExpression' }],
-  ['let x=1', 'Expression', '', { expressionError: 'ExpectedSemicolon' }],
-  ['let x=1 in x;', 'Expression', 'in', { expressionError: 'ExpectedSemicolon' }],
-  ['let x=1,y=2;', 'Expression', ',', { expressionError: 'ExpectedSemicolon' }],
-  ['let x=1; in x', 'ExpectedType', 'in'],
-  ['let x=1; y=2;', 'ExpectedName', '=2'],
-  ['const let x=1;', 'ExpectedType', 'let'], ['extern let x=1;', 'ExpectedType', 'let'],
-  ['namespace n{let x=0}', 'Expression', '}', { expressionError: 'ExpectedSemicolon' }],
-  ['namespace n{let x=0;', 'ExpectedNamespaceClose', ''],
-  ['pub let x=0; import p;', 'MisplacedHeader', 'import'],
-  ['namespace n{let x=0; import p;}', 'MisplacedHeader', 'import'],
-  ['let x=0; module n;', 'MisplacedHeader', 'module'],
-  ['let saved="old"; pub let x=@;', 'Expression', '@', { expressionError: 'Lexical', lexical: 'UnsupportedCharacter' }],
-  ['let @', 'Expression', '@', { expressionError: 'Lexical', lexical: 'UnsupportedCharacter' }],
-  ['let saved="old"; let x:[@]=[];', 'Expression', '@', { expressionError: 'Lexical', lexical: 'UnsupportedCharacter' }],
-  ['let saved="old"; let x="\\q";', 'Expression', '"\\q"', { expressionError: 'Lexical', lexical: 'UnsupportedEscape' }],
-  ['let saved="old"; let x=if true then 1;', 'Expression', '1;', { expressionError: 'ExpectedElse' }],
-]) {
-  const input = 'module m; ' + text;
-  let start = marker ? input.indexOf(marker, 10) : input.length;
-  if (marker === '1;') start++;
-  const length = marker === '::' ? 2 : marker === '"\\q"' ? 3 : marker && /^[A-Za-z]+$/.test(marker) ? marker.length : marker ? 1 : 0;
-  bad(input, error, start, length, nested);
-}
-// Large binding sets use one parse per VM run, keeping its instruction budget.
-const fullBindingArena = rendered('full declaration arena with file bindings', { functions: Array.from({ length: 1023 }, () => fileBinding({ value: integer(0) })) });
-fullBindingArena.passes = 1;
-// More assertions per helper keep this model below Stage 0's 256-function limit.
-fullBindingArena.chunkSize = 32;
-const fileBindingArenaOverflow = rendered('overflow file binding declaration arena', { functions: Array.from({ length: 1024 }, () => fileBinding({ value: integer(0) })) });
-fixtures.pop(); let finalFileBinding = fileBindingArenaOverflow.tree.items; while (finalFileBinding.next) finalFileBinding = finalFileBinding.next;
-bad(fileBindingArenaOverflow.input, 'TooManyNodes', finalFileBinding.start, 3); fixtures.at(-1).passes = 1;
-rendered('file bindings share declaration parameter arena', { functions: [fileBinding(), fn({ external: true,
-  parameters: Array.from({ length: 1021 }, () => parameter('Int')) })] });
-const bindingParameterOverflow = rendered('overflow binding and parameter arena', { functions: [fileBinding(), fn({ external: true,
-  parameters: Array.from({ length: 1022 }, () => parameter('Int')) })] });
-fixtures.pop(); let bindingLastParameter = bindingParameterOverflow.tree.items.next.items; while (bindingLastParameter.next) bindingLastParameter = bindingLastParameter.next;
-bad(bindingParameterOverflow.input, 'TooManyNodes', bindingLastParameter.start, bindingLastParameter.length);
-rendered('file binding wrapper fills the expression arena', { functions: [fileBinding({ value: { kind: 'Chain', count: 2046 } }), fn()] });
-const bindingWrapperOverflow = rendered('overflow expression binding wrapper', { functions: [fileBinding({ value: { kind: 'Chain', count: 2047 } })] });
-fixtures.pop(); bad(bindingWrapperOverflow.input, 'Expression', bindingWrapperOverflow.tree.items.expression.start, 5, { expressionError: 'TooManyNodes' });
-const afterBindingOverflow = rendered('overflow later signature after file binding', { functions: [
-  fileBinding({ value: { kind: 'Chain', count: 2046 } }), fn({ type: 'Named', typeName: 'T' }),
-] });
-fixtures.pop(); bad(afterBindingOverflow.input, 'Expression', afterBindingOverflow.tree.items.next.typeName.start, 1, { expressionError: 'TooManyNodes' });
-rendered('file bindings preserve strings at a full shared expression arena', { functions: [
-  fileBinding({ value: { kind: 'Text', text: 'retained\0\xff' } }), fileBinding({ value: { kind: 'Chain', count: 2044 } }),
-] });
-const bindingTypeOverflow = rendered('overflow file binding type after earlier expressions', { functions: [
-  storage('Constant', 'Auto', { value: { kind: 'Chain', count: 2047 } }), fileBinding({ ...listType(), value: listValue() }),
-] });
-fixtures.pop(); bad(bindingTypeOverflow.input, 'Expression', bindingTypeOverflow.tree.items.next.expression.right.start, 1, { expressionError: 'TooManyNodes' });
-rendered('file bindings do not consume function count', { functions: [
-  fileBinding({ value: functionValue([], integer(42)) }), ...Array.from({ length: 256 }, (_, i) => fn({ name: `f${i}`, external: true })),
-] });
-rendered('file bindings do not consume statement arena', { functions: [fileBinding(), fn({ body: block(Array.from({ length: 1023 }, empty)) })] });
-let deepestBinding = fileBinding({ value: integer(0) });
-for (let index = 0; index < 46; ++index) deepestBinding = namespace('n', [deepestBinding]);
-rendered('file binding maximum namespace and initializer depth', { functions: [deepestBinding] });
-const bindingInitializerDepthOverflow = rendered('overflow namespace and binding initializer depth', { functions: [namespace('n', [deepestBinding])] });
-fixtures.pop(); let deepBinding = bindingInitializerDepthOverflow.tree.items; while (deepBinding.kind === 'Namespace') deepBinding = deepBinding.items;
-bad(bindingInitializerDepthOverflow.input, 'TooDeep', deepBinding.expression.left.start, 1, { expressionError: 'TooDeep' });
-const bindingEntryDepthOverflow = rendered('overflow binding entry after namespaces', { functions: [namespace('n', [namespace('n', [deepestBinding])])] });
-fixtures.pop(); let enteredBinding = bindingEntryDepthOverflow.tree.items; while (enteredBinding.kind === 'Namespace') enteredBinding = enteredBinding.items;
-bad(bindingEntryDepthOverflow.input, 'TooDeep', enteredBinding.start, 3, { expressionError: 'TooDeep' });
-for (const type of ['List', 'Record', 'Function']) {
-  let annotation = { type: 'Int' };
-  for (let index = 0; index < 46; ++index) annotation = type === 'List' ? listType(annotation) : type === 'Record' ? recordType([{ name: 'f', ...annotation }]) : functionType([], annotation);
-  rendered(`maximum namespace, binding and ${type} type depth`, { functions: [namespace('n', [fileBinding({ ...annotation, value: integer(0) })])] });
-  const extra = type === 'List' ? listType(annotation) : type === 'Record' ? recordType([{ name: 'f', ...annotation }]) : functionType([], annotation);
-  const overflow = rendered(`overflow binding ${type} type depth`, { functions: [namespace('n', [fileBinding({ ...extra, value: integer(0) })])] });
-  fixtures.pop(); let leaf = overflow.tree.items.items.expression.right;
-  const child = node => type === 'List' ? node.left : type === 'Record' ? node.left.left : node.right;
-  while (child(leaf).kind === 'Type' && child(leaf).value !== 1) leaf = child(leaf);
-  bad(overflow.input, 'TooDeep', leaf.start, type === 'Function' ? 2 : 1, { expressionError: 'TooDeep' });
-}
-
-for (const type of types) for (const exported of [false, true]) for (const scoped of [false, true]) {
-  const item = typeDeclaration(type, { typeName: 'pkg::types::Item', exported });
-  rendered(`type declaration ${type} ${exported} ${scoped}`, { functions: [scoped ? namespace('n', [item]) : item] });
-}
-for (const target of [recordType(), listType(), functionType(),
-  recordType([{ name: 'items', ...listType(recordType([{ name: 'value', type: 'Int' }])) },
-    { name: 'callback', ...functionType([listType()], listType({ type: 'Named', typeName: 'types::Item' })) }])]) {
-  for (const exported of [false, true]) rendered(`compound type declaration ${target.type} ${exported}`, { functions: [namespace('n', [typeDeclaration(target.type, { ...target, exported })])] });
-}
-rendered('type declarations compose with provisional bindings and legacy declarations', { imports: [{ path: 'missing.types', alias: 'types' }], functions: [
-  fileBinding({ name: 'saved', type: 'String', value: { kind: 'Text', text: 'saved\0\xff' } }),
-  typeDeclaration('Record', { ...recordType([{ name: 'value', type: 'Int' }]), exported: true }),
-  fileBinding({ name: 'items', ...listType({ type: 'Named', typeName: 'Item' }), value: listValue([recordValue(integer(42))]) }),
-  namespace('n', [typeDeclaration('Function', { name: 'Mapper', ...functionType([{ type: 'Named', typeName: 'Item' }], listType({ type: 'Named', typeName: 'types::Result' })) }),
-    alias('Named', { typeName: 'Mapper' }), storage('Static', 'Byte', { array: integer(3) }), fn({ type: 'Named', typeName: 'Item' })]),
-  namespace('n', [typeDeclaration('List', { name: 'Items', ...listType({ type: 'Named', typeName: 'Item' }), exported: true })]),
-] });
-rendered('type declarations do not resolve forward, duplicate or recursive targets', { functions: [
-  typeDeclaration('Named', { name: 'First', typeName: 'Later' }), typeDeclaration('Named', { name: 'Later', typeName: 'First' }),
-  typeDeclaration('Named', { name: 'Self', typeName: 'Self' }), typeDeclaration('Void', { name: 'First' }),
-  typeDeclaration('Auto', { name: 'Later' }), typeDeclaration('Named', { typeName: 'missing::Type' }),
-] });
-for (const name of ['constructor', '__proto__', 'Type', 'type0', 'type_']) rendered(`type declaration identifier ${name}`, { functions: [typeDeclaration('Int', { name })] });
-for (const gap of ['\n', '\t', '\r', '/*gap*/', '//gap\n']) rendered(`type declaration trivia ${JSON.stringify(gap)}`, { functions: [
-  typeDeclaration('Named', { typeName: 'types::Item', exported: true }), namespace('n', [typeDeclaration('List', { ...listType() })]),
-] }, { gap, leading: '\n/*before\xff*/\t', trailing: '\n//after\xff' });
-for (let index = 0; index < 32; ++index) {
-  const element = { type: types[index % types.length], typeName: 'types::Item' };
-  const targets = [element, listType(element), recordType([{ name: 'field', ...element }]), functionType([listType(element)], recordType([{ name: 'result', ...element }]))];
-  rendered(`generated type declarations ${index}`, { functions: [
-    fileBinding({ value: { kind: 'Text', text: `saved${String.fromCharCode(random(256))}` } }),
-    ...targets.map((target, part) => namespace(`n${part % 2}`, [typeDeclaration(target.type, { ...target, name: `T${part}`, exported: !!random(2) })])),
-    fn({ type: 'Named', typeName: 'n0::T0' }),
-  ] });
-}
-for (const [text, error, marker, nested] of [
-  ['type', 'ExpectedAliasName', ''], ['type int=int;', 'ExpectedAliasName', 'int'],
-  ['type type=int;', 'ExpectedAliasName', 'type=int'], ['type T', 'ExpectedAliasAssign', ''],
-  ['type T::U=int;', 'ExpectedAliasAssign', '::'], ['type T.U=int;', 'ExpectedAliasAssign', '.'],
-  ['type T:int;', 'ExpectedAliasAssign', ':'], ['type T=;', 'Expression', ';', { expressionError: 'ExpectedType' }],
-  ['type T=int', 'ExpectedAliasSemicolon', ''], ['type T=int[3];', 'ExpectedAliasSemicolon', '['],
-  ['type T=int(1);', 'ExpectedAliasSemicolon', '('], ['type T=fn():int=>42;', 'ExpectedAliasSemicolon', '=>'],
-  ['type T={value=1;};', 'Expression', '=', { expressionError: 'ExpectedColon' }],
-  ['type T={value:int};', 'Expression', '}', { expressionError: 'ExpectedTypeSemicolon' }],
-  ['type T={value:int=1;};', 'Expression', '=1', { expressionError: 'ExpectedTypeSemicolon' }],
-  ['type T=fn(int,):int;', 'Expression', ')', { expressionError: 'ExpectedType' }],
-  ['type T=fn(x:int):int;', 'Expression', ':', { expressionError: 'ExpectedClose' }],
-  ['type T=[];', 'Expression', ']', { expressionError: 'ExpectedType' }],
-  ['type T=[int,];', 'Expression', ',', { expressionError: 'ExpectedClose' }],
-  ['type T="value";', 'Expression', '"value"', { expressionError: 'ExpectedType' }],
-  ['type T=42;', 'Expression', '42', { expressionError: 'ExpectedType' }],
-  ['type T=const int;', 'Expression', 'const', { expressionError: 'ExpectedType' }],
-  ['type T=ns::;', 'Expression', ';', { expressionError: 'ExpectedName' }],
-  ['type T=ns::type;', 'Expression', 'type;', { expressionError: 'ExpectedName' }],
-  ['const type T=int;', 'ExpectedType', 'type'], ['extern type T=int;', 'ExpectedType', 'type'],
-  ['using T=fn(int):int;', 'ExpectedType', 'fn'],
-  ['type T=int; import p;', 'MisplacedHeader', 'import'], ['type T=int; module n;', 'MisplacedHeader', 'module'],
-  ['namespace n{type T=int;', 'ExpectedNamespaceClose', ''],
-  ['int f(){type T=int;}', 'Statement', 'type', { statementError: 'Expression', expressionError: 'ExpectedExpression' }],
-  ['let type=1;', 'Expression', 'type', { expressionError: 'ExpectedName' }],
-  ['using type=int;', 'ExpectedAliasName', 'type'], ['int type(){}', 'ExpectedName', 'type'],
-  ['namespace type{}', 'ExpectedNamespaceName', 'type'],
-  ['let saved="old"; type T=@;', 'Expression', '@', { expressionError: 'Lexical', lexical: 'UnsupportedCharacter' }],
-  ['type @', 'Expression', '@', { expressionError: 'Lexical', lexical: 'UnsupportedCharacter' }],
-  ['let saved="old"; type T=[@];', 'Expression', '@', { expressionError: 'Lexical', lexical: 'UnsupportedCharacter' }],
-]) {
-  const input = 'module m; ' + text;
-  let start = marker ? input.indexOf(marker, 10) : input.length;
-  if (text === 'type T={value=1;};') start = input.indexOf('=1');
-  const length = marker === '::' || marker === '=>' || marker === '42' ? 2 : marker === '"value"' ? 7 : marker?.startsWith('type') ? 4 : marker && /^[A-Za-z]+$/.test(marker) ? marker.length : marker ? 1 : 0;
-  bad(input, error, start, length, nested);
-}
-const fullTypeDeclarationArena = rendered('full declaration arena with primitive type declarations', { functions: Array.from({ length: 1023 }, () => typeDeclaration()) });
-fullTypeDeclarationArena.passes = 1;
-const typeDeclarationArenaOverflow = rendered('overflow type declaration arena', { functions: Array.from({ length: 1024 }, () => typeDeclaration()) });
-fixtures.pop(); let finalTypeDeclaration = typeDeclarationArenaOverflow.tree.items; while (finalTypeDeclaration.next) finalTypeDeclaration = finalTypeDeclaration.next;
-bad(typeDeclarationArenaOverflow.input, 'TooManyNodes', finalTypeDeclaration.start, 4); fixtures.at(-1).passes = 1;
-rendered('type declarations do not consume function count', { functions: [typeDeclaration('Function', { ...functionType() }),
-  ...Array.from({ length: 256 }, (_, i) => fn({ name: `f${i}`, external: true })),
-] });
-rendered('type declarations do not consume statement arena', { functions: [typeDeclaration(), fn({ body: block(Array.from({ length: 1023 }, empty)) })] });
-rendered('type declaration target fills the expression arena', { functions: [typeDeclaration('Function', {
-  ...functionType(Array.from({ length: 2046 }, () => ({ type: 'Int' }))),
-})] });
-const typeTargetOverflow = rendered('overflow type declaration result allocation', { functions: [typeDeclaration('Function', {
-  ...functionType(Array.from({ length: 2047 }, () => ({ type: 'Int' }))),
-})] });
-fixtures.pop(); bad(typeTargetOverflow.input, 'Expression', typeTargetOverflow.tree.items.expression.right.start, 3, { expressionError: 'TooManyNodes' });
-rendered('named type declaration target fills the expression arena', { functions: [typeDeclaration('Named', { typeName: Array(2047).fill('T').join('::') })] });
-const namedTypeTargetOverflow = rendered('overflow named target descriptor allocation', { functions: [typeDeclaration('Named', { typeName: Array(2048).fill('T').join('::') })] });
-fixtures.pop(); bad(namedTypeTargetOverflow.input, 'Expression', namedTypeTargetOverflow.tree.items.expression.start, 1, { expressionError: 'TooManyNodes' });
-const fullTargetsAfterStrings = [fileBinding({ value: { kind: 'Text', text: 'retained\0\xff' } }), typeDeclaration('Function', {
-  ...functionType(Array.from({ length: 2044 }, () => ({ type: 'Int' }))),
-})];
-rendered('type targets share the arena after strings', { functions: fullTargetsAfterStrings });
-const laterTypeTargetOverflow = rendered('overflow type target after earlier declarations', { functions: [...fullTargetsAfterStrings, typeDeclaration()] });
-fixtures.pop(); bad(laterTypeTargetOverflow.input, 'Expression', laterTypeTargetOverflow.tree.items.next.next.expression.start, 3, { expressionError: 'TooManyNodes' });
-const laterSignatureTypeOverflow = rendered('overflow signature after type target', { functions: [typeDeclaration('Function', {
-  ...functionType(Array.from({ length: 2046 }, () => ({ type: 'Int' }))),
-}), fn({ type: 'Named', typeName: 'T' })] });
-fixtures.pop(); bad(laterSignatureTypeOverflow.input, 'Expression', laterSignatureTypeOverflow.tree.items.next.typeName.start, 1, { expressionError: 'TooManyNodes' });
-let deepestTypeDeclaration = typeDeclaration();
-for (let index = 0; index < 47; ++index) deepestTypeDeclaration = namespace('n', [deepestTypeDeclaration]);
-rendered('primitive type declaration at maximum namespace depth', { functions: [deepestTypeDeclaration] });
-const typeEntryDepthOverflow = rendered('overflow type declaration entry after namespaces', { functions: [namespace('n', [deepestTypeDeclaration])] });
-fixtures.pop(); let enteredType = typeEntryDepthOverflow.tree.items; while (enteredType.kind === 'Namespace') enteredType = enteredType.items;
-bad(typeEntryDepthOverflow.input, 'TooDeep', enteredType.start, 4, { expressionError: 'TooDeep' });
-for (const type of ['List', 'Record', 'Function']) {
-  let target = { type: 'Int' };
-  for (let index = 0; index < 46; ++index) target = type === 'List' ? listType(target) : type === 'Record' ? recordType([{ name: 'f', ...target }]) : functionType([], target);
-  rendered(`maximum namespace and ${type} declaration depth`, { functions: [namespace('n', [typeDeclaration(type, target)])] });
-  const extra = type === 'List' ? listType(target) : type === 'Record' ? recordType([{ name: 'f', ...target }]) : functionType([], target);
-  const overflow = rendered(`overflow ${type} declaration target depth`, { functions: [namespace('n', [typeDeclaration(type, extra)])] });
-  fixtures.pop(); let leaf = overflow.tree.items.items.expression;
-  const child = node => type === 'List' ? node.left : type === 'Record' ? node.left.left : node.right;
-  while (child(leaf).value !== 1) leaf = child(leaf);
-  bad(overflow.input, 'TooDeep', leaf.start, type === 'Function' ? 2 : 1, { expressionError: 'TooDeep' });
-}
 
 function flatten(roots, links) {
   const nodes = [], ids = new Map(), pending = [...roots].reverse();
@@ -1210,22 +631,6 @@ bool check_e(int index,int kind,int op,int start,int length,int line,int column,
     return expressions::text_byte(id,-1)==-1&&expressions::text_byte(id,text.length)==-1;
 }
 bool stream() {
-    if(!load("fn([int]):{f:[bool];} int"))return false;
-    expressions::begin();if(!expressions::enter())return false;
-    int target=expressions::parse_type();expressions::leave();
-    if(target==-1||expressions::node(target).kind!=expressions::kind::Type||expressions::node(target).value!=expressions::type_kind::Function||
-       expressions::node_count()!=7||expressions::node(target).next!=-1||expressions::current().kind!=lexer::Kind::Int)return false;
-    int primitive=expressions::parse_type();
-    if(primitive==-1||primitive==target||expressions::node_count()!=8||expressions::current().kind!=lexer::Kind::End)return false;
-    if(!load("first:[int]=[1]; second=2;"))return false;
-    expressions::begin();
-    if(!expressions::enter())return false;
-    int binding=expressions::parse_binding();expressions::leave();
-    if(binding==-1||expressions::node(binding).kind!=expressions::kind::Binding||expressions::node_count()!=5||
-       expressions::node(binding).next!=-1||expressions::current().kind!=lexer::Kind::Name)return false;
-    if(!expressions::enter())return false;
-    int next=expressions::parse_binding();expressions::leave();
-    if(next==-1||next==binding||expressions::node_count()!=7||expressions::current().kind!=lexer::Kind::End)return false;
     if(!load("{}{}"))return false;
     statements::begin();int first=statements::parse_next();int second=statements::parse_next();
     if(first==-1||second==-1||first==second||statements::node_count()!=2||expressions::current().kind!=lexer::Kind::End)return false;
@@ -1265,9 +670,8 @@ function runBatch(batch) {
         }
         counts[arena] += nodes.length * 2 * (fixture.passes ?? 2);
       }
-      const chunkSize = fixture.chunkSize ?? 24;
-      for (let at = 0; at < assertions.length; at += chunkSize) {
-        const name = `check_${index}_${at}`; functions.push(`bool ${name}(){${assertions.slice(at, at + chunkSize).join('\n')}return true;}`); chunks.push(`if(!${name}())return false;`);
+      for (let at = 0; at < assertions.length; at += 24) {
+        const name = `check_${index}_${at}`; functions.push(`bool ${name}(){${assertions.slice(at, at + 24).join('\n')}return true;}`); chunks.push(`if(!${name}())return false;`);
       }
       checks = `fids[0]=functions::parse();if(fids[0]==-1||!invalid(-1)||!invalid(${a.f.nodes.length}))return false;
         ${Object.entries(a).map(([key, a]) => `if(${{ f: 'functions', h: 'headers', s: 'statements', e: 'expressions' }[key]}::node_count()!=${a.nodes.length})return false;for(int id=0;id<${a.nodes.length};id++)${key}seen[id]=false;`).join('\n')}
@@ -1307,31 +711,13 @@ for (const [input, status, error] of [
   ['module m; pub const int answer=unknown(42); namespace n{pub static byte bytes[size]; static string text="a\\0\\xff";} int main(){return answer;}', 0, ''],
   ['module m; const void value=1; static ns::T items[true]; static int huge[2147483648];', 0, ''],
   ['module m; int main(){for(;;);}', 0, ''],
-  ['module m; const int result=let x=42; in x; int f(){return let in unknown;}', 0, ''],
-  ['module m; int f(){return let answer:int=42; record:pkg::Item=unknown; in answer;}', 0, ''],
-  ['module m; const auto value={answer:int=42;}; int f(){return {nested={answer=unknown;};}.nested.answer;}', 0, ''],
-  ['module m; const auto value=if true then 42 else unknown; int f(){if(a)return if b then 1 else 2;else return 3;}', 0, ''],
-  ['module m; const auto inc=fn(x:int):int=>x+1; int f(){return inc(41);}', 0, ''],
-  ['module m; const auto value=let f:fn(int):int=callback; in f; int g(){return fn(f:fn(int):int,x:int):int=>f(x);}', 0, ''],
-  ['module m; const auto value=let x:{answer:int;}={answer=42;}; in x; int f(){return fn(x:{value:int;}):{value:int;}=>x;}', 0, ''],
-  ['module m; const auto value=let x:{f:int}=0; in x;', 65, "function:1:40: error: expected ';' after type field\n"],
-  ['module m; const auto values=[1,2,]; int f(){auto items=[{answer=42;},[]]; return items[0].answer;}', 0, ''],
-  ['module m; const auto values=let xs:[int]=[20,22]; in xs; int f(){return fn(xs:[int]):[[int]]=>[xs];}', 0, ''],
-  ['module m; pub let answer:int=42; namespace n{pub let values:[int]=[20,22]; let inc:fn(int):int=fn(x:int):int=>x+1;}', 0, ''],
-  ['module m; let result=let x=42; in {answer=x;}; int main(){return unknown;}', 0, ''],
-  ['module m; let', 65, 'function:1:14: error: expected identifier\n'],
-  ['module m; let x=1', 65, "function:1:18: error: expected ';' after binding\n"],
-  ['module m; pub type Item={value:int;}; let items:[Item]=[{value=42;}]; namespace n{pub type Mapper=fn(Item):[Item];}', 0, ''],
-  ['module m; type', 65, 'function:1:15: error: expected type alias name\n'],
-  ['module m; type T=;', 65, 'function:1:18: error: expected type\n'],
-  ['module m; type T=int', 65, "function:1:21: error: expected ';' after type alias\n"],
-  [bindingInitializerDepthOverflow.input, 65, `function:1:${deepBinding.expression.left.start + 1}: error: syntax nesting exceeds 48\n`],
   [readFileSync(resolve(root, 'examples/answer.l')), 0, ''],
   [readFileSync(resolve(root, 'examples/io_demo.l')), 0, ''],
   [readFileSync(driver), 0, ''],
   ['', 65, 'function:1:1: error: source must begin with a module declaration\n'],
   ['module m; int f();', 65, 'function:1:18: error: expected function body\n'],
   ['module m; int f(int p[3]){}', 65, 'function:1:22: error: arrays are not supported as parameters\n'],
+  ['module m; int take(var value){return 42;}', 65, 'function:1:20: error: expected primitive or qualified type\n'],
   ['module m; int f(){return @;}', 65, 'function:1:26: error: unsupported character in Stage 0 source\n'],
   ['module m; @', 65, 'function:1:11: error: unsupported character in Stage 0 source\n'],
   ['module m; int @', 65, 'function:1:15: error: unsupported character in Stage 0 source\n'],

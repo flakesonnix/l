@@ -60,6 +60,25 @@ static Opcode binary_op(int op) {
 static uint32_t lower_expr(Lower *l, Expr *e) {
     uint32_t a, b, r;
     switch (e->kind) {
+    case EX_CONDITIONAL: {
+        a = lower_expr(l, e->condition);
+        uint32_t temp = slot(l, e->type);
+        uint32_t branch = emit(l, e->token, OP_BRANCH, 0, a, l->fn->code_count + 1, 0);
+        b = lower_expr(l, e->left);
+        emit(l, e->left->token, OP_STORE, temp, b, 0, 0);
+        uint32_t jump = emit(l, e->token, OP_JUMP, 0, 0, 0, 0);
+        l->fn->code[branch].c = l->fn->code_count;
+        b = lower_expr(l, e->right);
+        emit(l, e->right->token, OP_STORE, temp, b, 0, 0);
+        l->fn->code[jump].a = l->fn->code_count;
+        r = reg(l, e->type); emit(l, e->token, OP_LOAD, r, temp, 0, 0); return r;
+    }
+    case EX_LET:
+        for (Decl *d = e->bindings; d; d = d->next) {
+            a = lower_expr(l, d->value);
+            emit(l, d->name, OP_STORE, d->slot, a, 0, 0);
+        }
+        return lower_expr(l, e->right);
     case EX_INT: case EX_BOOL: case EX_STRING: return constant(l, e->token, e->type, (int32_t)e->integer);
     case EX_LENGTH:
         a = lower_expr(l, e->left); r = reg(l, TY_INT);
@@ -141,7 +160,11 @@ static uint32_t lower_expr(Lower *l, Expr *e) {
     case EX_CALL: case EX_STRUCT: {
         /* Evaluate first: nested calls must not split an outer call's argument vector. */
         uint32_t values[L_MAX_SLOTS], count = 0;
-        for (ExprList *arg = e->args; arg; arg = arg->next) values[count++] = lower_expr(l, arg->value);
+        for (ExprList *arg = e->args; arg; arg = arg->next) {
+            uint32_t value = lower_expr(l, arg->value);
+            values[e->kind == EX_STRUCT && e->named ? arg->field : count] = value;
+            ++count;
+        }
         uint32_t start = l->fn->argument_count;
         if (count > L_MAX_ARGS - start) token_fail(l->ctx, e->token, "too many LIR call arguments");
         reserve(l->ctx, (void **)&l->fn->arguments, &l->fn->argument_capacity, start + count, sizeof(uint32_t));

@@ -2,8 +2,8 @@
 // linked compiler: the bootstrap VM permits only 256 functions per program.
 module l.compiler.units;
 
-import l.compiler.lexer as lexer;
-import l.compiler.expressions as expressions;
+import l.compiler.provisional.lexer as lexer;
+import l.compiler.provisional.expressions as expressions;
 import l.compiler.diagnostics as diag;
 
 pub const int Binding = 1;

@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, linkSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
 import assert from 'node:assert/strict';
 
@@ -57,7 +57,7 @@ const library = 'module std.math; int hidden(){return 40;} pub int answer(){retu
 const files = main => ({ 'app/main.l': `module app.main; ${main}`, 'std/math.l': library });
 const ioLibrary = readFileSync(resolve('stdlib/io.l'), 'utf8');
 const ioFiles = main => ({ 'app/main.l': `module app.main; ${main}`, 'std/io.l': ioLibrary });
-async function brokenPipe(args, stream) {
+async function brokenPipe(args, stream, expected = 70, message = /VM trap: output write failure/) {
   const child = spawn(compiler, args, { stdio: ['ignore', 'pipe', 'pipe'] });
   child.stdio[stream].destroy();
   let diagnostic = '';
@@ -70,14 +70,96 @@ async function brokenPipe(args, stream) {
       child.on('close', (status, signal) => resolve({ status, signal }));
     });
     assert.equal(result.signal, null, 'broken pipes must trap instead of raising SIGPIPE');
-    assert.equal(result.status, 70, diagnostic);
-    if (stream === 1) assert.match(diagnostic, /VM trap: output write failure/);
+    assert.equal(result.status, expected, diagnostic);
+    if (stream === 1) assert.match(diagnostic, message);
     ++checks;
   } finally { clearTimeout(timer); }
 }
 
 try {
   const ga = body => ({ 'app/main.l': `module app.main;${body}` });
+  // Resolved input failures name the actual input; unresolved imports name their importer.
+  for (const transitive of [false, true]) for (const nix of [false, true]) for (const reverse of [false, true]) {
+    const entry = `module app.main;import app.${transitive ? 'bridge' : 'dep'} as d;`
+      + (nix ? 'main:()->int;main=d::answer ();' : 'int main(){return d::answer();}');
+    const dependency = `module ${transitive ? 'std' : 'app'}.dep;pub int answer(){return 42;}`;
+    const files = { 'app/main.l': entry, [transitive ? 'std/dep.l' : 'app/dep.l']: dependency };
+    if (transitive) files['app/bridge.l'] = 'module app.bridge;import std.dep as d;pub int answer(){return d::answer();}';
+    const settings = config(); if (reverse) settings.module_roots.reverse();
+    const f = fixture(files, settings), target = resolve(f.directory, 'src', transitive ? 'std/dep.l' : 'app/dep.l');
+    const importer = transitive ? resolve(f.directory, 'src/app/bridge.l') : f.input;
+    const output = resolve(f.directory, 'output.lbc'), baseline = resolve(f.directory, 'baseline.lbc');
+    source(f, 0, 'compile', ['-o', baseline]);
+    const original = readFileSync(baseline), inputs = [f.input, f.manifest, ...(transitive ? [importer] : [])];
+    const contents = inputs.map(file => readFileSync(file));
+    for (const operation of ['check', 'run', 'inspect', 'compile']) {
+      unlinkSync(target); mkdirSync(target); // Linux permits opening a directory, then rejects fread.
+      writeFileSync(output, 'unchanged');
+      const extra = operation === 'compile' ? ['-o', output] : [];
+      const failure = source(f, 74, operation, extra, { cwd: '/' });
+      assert.equal(failure.stderr, `${target}: error: cannot read input file\n`);
+      assert.equal(failure.stdout, '');
+      assert.equal(readFileSync(output, 'utf8'), 'unchanged');
+      assert.deepEqual(readFileSync(baseline), original);
+      for (const [index, file] of inputs.entries()) assert.deepEqual(readFileSync(file), contents[index]);
+      rmdirSync(target); put(target, dependency);
+      source(f, operation === 'run' ? 42 : 0, operation, extra, { cwd: '/' });
+      if (operation === 'compile') assert.deepEqual(readFileSync(output), original);
+    }
+    const listing = source(f, 0, 'inspect').stdout;
+    assert.equal(command(0, ['inspect', baseline]).stdout, listing);
+    command(0, ['check', baseline]); command(42, ['run', baseline]);
+    unlinkSync(target); writeFileSync(output, 'unchanged');
+    for (const operation of ['check', 'compile']) {
+      const failure = source(f, 65, operation, operation === 'compile' ? ['-o', output] : []);
+      assert.ok(failure.stderr.startsWith(`${importer}:1:`), 'unresolved import diagnostics must retain the importer');
+      assert.match(failure.stderr, /module not found/); assert.equal(failure.stdout, '');
+      assert.equal(readFileSync(output, 'utf8'), 'unchanged');
+    }
+    put(target, dependency); source(f);
+    source(f, 0, 'compile', ['-o', output]); assert.deepEqual(readFileSync(output), original);
+  }
+  // Inspect never executes the input and must report both buffered and prior write errors.
+  for (const length of [0, 1, 2, 3, 7, 15, 31, 63, 127, 255, 383, 511, 4, 8, 32, 128]) {
+    const f = fixture(ga('int helper(){int n=0;' + 'n=n+1;'.repeat(length) + 'return n;}int main(){return 1/0;}'));
+    const output = resolve(f.directory, 'inspect.lbc'), again = resolve(f.directory, 'again.lbc');
+    source(f); source(f, 0, 'compile', ['-o', output]); command(0, ['check', output]);
+    const original = readFileSync(output), inputs = [f.input, f.manifest].map(file => readFileSync(file));
+    const listing = source(f, 0, 'inspect').stdout;
+    assert.equal((listing.match(/add\.checked/g) || []).length, length, 'inspection must retain every modeled instruction');
+    assert.equal(command(0, ['inspect', output]).stdout, listing);
+    for (const args of [['inspect', f.input, '--manifest', f.manifest], ['inspect', output]]) {
+      const fd = openSync('/dev/full', 'w');
+      try {
+        const result = command(74, args, { stdio: ['ignore', fd, 'pipe'] });
+        assert.match(result.stderr, /cannot write inspection output/);
+        assert.doesNotMatch(result.stderr, /VM trap/, 'inspection must not execute the division by zero');
+      } finally { closeSync(fd); }
+      assert.deepEqual(readFileSync(output), original);
+      for (const [index, file] of [f.input, f.manifest].entries()) assert.deepEqual(readFileSync(file), inputs[index]);
+    }
+    source(f, 0, 'compile', ['-o', again]); assert.deepEqual(readFileSync(again), original);
+    assert.equal(source(f, 0, 'inspect', [], { cwd: '/' }).stdout, listing);
+  }
+  const inspectPipe = fixture(ga(Array.from({ length: 16 }, (_, n) => `int helper${n}(){int n=0;${'n=n+1;'.repeat(512)}return n;}`).join('')
+    + 'int main(){return 1/0;}'));
+  const inspectPipeOutput = resolve(inspectPipe.directory, 'pipe.lbc');
+  source(inspectPipe, 0, 'compile', ['-o', inspectPipeOutput]); command(0, ['check', inspectPipeOutput]);
+  const pipeListing = source(inspectPipe, 0, 'inspect', [], { maxBuffer: 4 * 1024 * 1024 }).stdout;
+  assert.ok(Buffer.byteLength(pipeListing) > 1024 * 1024, 'broken-pipe fixture must exceed a pipe buffer');
+  assert.equal(command(0, ['inspect', inspectPipeOutput], { maxBuffer: 4 * 1024 * 1024 }).stdout, pipeListing);
+  for (const args of [['inspect', inspectPipe.input, '--manifest', inspectPipe.manifest], ['inspect', inspectPipeOutput]])
+    await brokenPipe(args, 1, 74, /cannot write inspection output/);
+  for (const declaration of ['pub int answer(var value:int){return value;}',
+    'int hidden(var value:int){return value;}pub int answer(){return 42;}',
+    'pub int answer(int first,var value:int,int last){return value;}',
+    'pub int answer(var value:t::Count){return value;}']) {
+    rejected({ 'app/main.l': 'module app.main;import std.math;main:()->int;main=42;',
+      'std/math.l': 'module std.math;import std.types as t;' + declaration,
+      'std/types.l': 'module std.types;pub Count=alias int;' }, /expected Stage 0 type/);
+  }
+  rejected({ 'app/main.l': 'module app.main;import std.io;main:()->int;main=42;',
+    'std/io.l': 'module std.io;pub extern void write_byte(var value:byte);' }, /expected Stage 0 type/);
   program(ga('static int a[2];static bool flags[2];static byte bytes[256];'
     + 'void fill(){a[1]=40;flags[1]=true;for(int n=0;n<256;n++)bytes[n]=byte(n);}'
     + 'int main(){if(a[1]!=0||flags[1]||bytes[255]!=byte(0))return 1;fill();'
@@ -317,6 +399,36 @@ try {
   program(files('import std.math;int main(){return std::math::answer();}'), 42, whole);
   const single = fixture({ 'main.l': 'module main;int main(){return 42;}' }, whole);
   single.input = resolve(single.directory, 'src/main.l'); source(single, 42, 'run');
+  // Prefix strings are canonical names, not source fragments with ignored trivia.
+  for (const prefix of ['ghost# ignored', 'ghost// ignored', 'ghost/* ignored */',
+    'ghost.# ignored\nbranch', 'ghost.// ignored\nbranch', 'ghost./* ignored */branch',
+    '# before\nghost', '// before\nghost', '/* before */ghost',
+    ' ghost', '\tghost', '\nghost', 'ghost ', 'ghost\t', 'ghost\r', 'ghost\n',
+    'ghost .branch', 'ghost. branch', 'ghost\r\n.branch', 'ghost/* middle */.branch']) {
+    for (const reverse of [false, true]) {
+      const settings = config();
+      settings.module_roots.push({ package: 'application', prefix, path: 'src/app' });
+      if (reverse) settings.module_roots.reverse();
+      const f = rejected({}, /invalid module manifest: invalid module path prefix/, settings);
+      assert.match(source(f, 65, 'run').stderr, /invalid module path prefix/);
+      assert.match(source(f, 65, 'check', [], { cwd: '/' }).stderr, /invalid module path prefix/);
+      const output = resolve(f.directory, 'existing.lbc'), sentinel = Buffer.from('keep existing output');
+      writeFileSync(output, sentinel);
+      assert.match(source(f, 65, 'compile', ['-o', output]).stderr, /invalid module path prefix/);
+      assert.deepEqual(readFileSync(output), sentinel, 'invalid prefixes must not replace existing output');
+    }
+  }
+  for (const prefix of ['ghost', 'ghost.branch', '_ghost.B2', 'record.alias', 'do.record']) {
+    const settings = config(); settings.module_roots.push({ package: 'application', prefix, path: 'src/app' });
+    program(files('import std.math;int main(){return std::math::answer();}'), 42, settings);
+  }
+  for (const escaped of ['ghost\\u0023 ignored', 'ghost\\u0020.branch', 'ghost\\u002f\\u002f ignored',
+    'ghost\\u002f* ignored */', 'ghost\\u000a']) {
+    const settings = config(); settings.module_roots.push({ package: 'application', prefix: 'GHOST', path: 'src/app' });
+    rejected({}, /invalid module manifest: invalid module path prefix/, JSON.stringify(settings).replace('GHOST', escaped));
+  }
+  const escapedPrefix = JSON.stringify(config()).replace('"app"', '"\\u0061pp"');
+  program(files('import std.math;int main(){return std::math::answer();}'), 42, escapedPrefix);
   for (const order of [false, true]) {
     const imports = ['import std.math;', 'import std.math.child;'];
     if (order) imports.reverse();
@@ -342,7 +454,7 @@ try {
     ['module app.main;import std.math::{answer;', /after selective/],
     ['module app.main;import std.math int main(){return 0;}', /after import/],
     ['module app.main;int main(){return std::();}', /after name separator/],
-    ['module app..main;int main(){return 0;}', /after name separator/],
+    ['module app..main;int main(){return 0;}', /after name separator|after module declaration/],
     ['module app.main int main(){return 0;}', /after module declaration/],
   ]) rejected({ 'app/main.l': body, 'std/math.l': library }, message);
   for (const [body, message] of [
@@ -434,6 +546,53 @@ try {
     }
     project['app/main.l'] = `module app.main;import app.n7;int main(){if(app::n7::value()==${values[7]})return 42;return 1;}`;
     program(project);
+  }
+  // New/legacy reopened namespaces share cells and relative lookup across package DAGs.
+  state = 0x4e535044;
+  for (let test = 0; test < 32; ++test) {
+    const project = {}, nodes = [], imports = [];
+    for (let n = 0; n < 8; ++n) {
+      const name = `${n < 4 ? 'std' : 'app'}.n${n}`, parents = [], initial = BigInt(random(101)), delta = BigInt(random(101) - 50);
+      let header = '', body = 'Count current=(cell+input+bias)%1009;cell=current;';
+      for (let p = 0; p < n; ++p) if (p === n - 1 || random(3) === 0) {
+        const parent = nodes[p].name, form = (test + p) % 3;
+        parents.push(p);
+        if (!form) { header += `import ${parent};`; body += `current=${parent.replaceAll('.', '::')}::work::inner::run(current);`; }
+        else if (form === 1) { header += `import ${parent} as p${p};`; body += `current=p${p}::work::inner::run(current);`; }
+        else { header += `import ${parent}::{work::inner::run as f${p}};`; body += `current=f${p}(current);`; }
+      }
+      const declarations = `pub Count=alias int;bias:int=${delta};pub static Count cell=${initial};`;
+      const functions = `inner=namespace{pub Count run(Count input){${body}return current;}};`;
+      project[`${name.replaceAll('.', '/')}.l`] = `module ${name};${header}`
+        + (n % 2 ? `namespace work{${declarations}}work=namespace{${functions}};`
+          : `work=namespace{${declarations}};namespace work{${functions}}`);
+      nodes.push({ name, parents, initial, delta });
+      imports.push(`import ${name} as m${n};`);
+    }
+    const cells = nodes.map(node => node.initial);
+    function simulate(n, value) {
+      let current = (cells[n] + value + nodes[n].delta) % 1009n;
+      cells[n] = current;
+      for (const parent of nodes[n].parents) current = simulate(parent, current);
+      return current;
+    }
+    const a = simulate(7, 17n), b = simulate(6, -23n);
+    const comparisons = cells.map((cell, n) => `if(m${n}::work::cell!=${cell})return 1;`).join('');
+    imports.push('import app.n7::{work::inner::run as top};');
+    for (const reverse of [false, true]) {
+      const order = reverse ? [...imports].reverse() : imports;
+      project['app/main.l'] = `module app.main;${order.join('')}int main(){int a=top(17);int b=m6::work::inner::run(-23);`
+        + `if(a!=${a}||b!=${b})return 1;${comparisons}return 42;}`;
+      const settings = config(); if (reverse) settings.module_roots.reverse();
+      const f = program(project, 42, settings);
+      assert.equal(readFileSync(resolve(f.directory, 'program.lbc')).readUInt32LE(16), 8, 'reopened namespaces must not duplicate shared storage');
+    }
+  }
+  for (const reverse of [false, true]) {
+    const imports = ['import std.math;', 'import std.math.child;']; if (reverse) imports.reverse();
+    program({ 'app/main.l': `module app.main;${imports.join('')}int main(){return std::math::child::answer();}`,
+      'std/math.l': 'module std.math;child=namespace{pub int answer(){return 1;}};',
+      'std/math/child.l': 'module std.math.child;pub int answer(){return 42;}' });
   }
   const maximum = {};
   for (let n = 0; n < 255; ++n) maximum[`app/n${n}.l`] = `module app.n${n};${n ? `import app.n${n - 1};` : ''}pub int value(){return ${n ? `app::n${n - 1}::value()` : '42'};}`;
@@ -934,6 +1093,444 @@ try {
     assert.equal(readFileSync(resolve(f.directory, 'program.lbc')).readUInt32LE(24), 2, 'shared enum identity must not be duplicated');
   }
 
+  // Distinct new/legacy enum identities share state through bounded package DAGs.
+  state = 0x454e4557;
+  for (let test = 0; test < 32; ++test) {
+    const project = {}, nodes = [], imports = [];
+    for (let n = 0; n < 8; ++n) {
+      const name = `${n < 4 ? 'std' : 'app'}.k${n}`, initial = random(4), yes = random(4), no = random(4), parents = [];
+      const weights = Array.from({ length: 4 }, () => BigInt(random(10001) - 5000));
+      let header = '', body = `tokens::Kind old=cell;if(turn)cell=tokens::Kind::M${yes};else cell=tokens::Kind::M${no};int total=0;switch(old){`;
+      for (let m = 0; m < 4; ++m) body += `case tokens::Kind::M${m}:total=${weights[m]};break;`;
+      body += 'default:return 1/0;}';
+      for (let p = 0; p < n; ++p) if (p === n - 1 || random(3) === 0) {
+        const parent = nodes[p].name, form = (test + p) % 3;
+        parents.push(p);
+        if (!form) { header += `import ${parent};`; body += `total=total+${parent.replaceAll('.', '::')}::run(!turn);`; }
+        else if (form === 1) { header += `import ${parent} as p${p};`; body += `total=total+p${p}::run(!turn);`; }
+        else { header += `import ${parent}::{run as f${p}};`; body += `total=total+f${p}(!turn);`; }
+      }
+      const members = 'M0=-2147483648;M1;M2=42;M3=2147483647;';
+      const declaration = n % 2 ? `pub enum Kind{${members.replaceAll(';', ',')}};` : `pub Kind=enum{${members}};`;
+      project[`${name.replaceAll('.', '/')}.l`] = `module ${name};${header}tokens=namespace{${declaration}};`
+        + `pub static tokens::Kind cell=tokens::Kind::M${initial};pub int run(bool turn){${body}return total;}`;
+      nodes.push({ initial, yes, no, parents, weights, name });
+      imports.push(`import ${name} as m${n};`);
+    }
+    const cells = nodes.map(node => node.initial);
+    function simulate(n, turn) {
+      let total = nodes[n].weights[cells[n]];
+      cells[n] = turn ? nodes[n].yes : nodes[n].no;
+      for (const parent of nodes[n].parents) total += simulate(parent, !turn);
+      return total;
+    }
+    const a = simulate(7, true), b = simulate(6, false);
+    const checks = cells.map((cell, n) => `if(m${n}::cell!=m${n}::tokens::Kind::M${cell})return 1;`).join('');
+    for (const reverse of [false, true]) {
+      const order = reverse ? [...imports].reverse() : imports;
+      project['app/main.l'] = `module app.main;${order.join('')}int main(){int a=m7::run(true);int b=m6::run(false);`
+        + `if(a!=${a}||b!=${b})return 1;${checks}return 42;}`;
+      const settings = config(); if (reverse) settings.module_roots.reverse();
+      const f = program(project, 42, settings), bytes = readFileSync(resolve(f.directory, 'program.lbc'));
+      assert.equal(bytes.readUInt32LE(16), 8, 'imported enum cells must not be duplicated');
+      assert.equal(bytes.readUInt32LE(24), 8, 'identical member values must not merge distinct nominal enums');
+    }
+  }
+
+  // Typed Nix-style direct calls share legacy function identity and static storage.
+  state = 0x4e495846;
+  for (let test = 0; test < 32; ++test) {
+    const unitTails = {};
+    const conditionalStatements = {};
+    const indexedStatements = {};
+    const signatureScopes = {};
+    const project = { 'std/calls.l': 'module std.calls;pub Count=alias int;pub static int ticks=0;'
+      + 'pub tick:()->Count;tick=ticks++;' }, nodes = [];
+    for (let n = 0; n < 8; ++n) {
+      const name = `${n < 4 ? 'std' : 'app'}.f${n}`, parents = [], delta = BigInt(random(41) - 20), iterations = random(4);
+      let imports = 'import std.calls as t;', calls = '';
+      for (let p = 0; p < n; ++p) if (p === n - 1 || random(3) === 0) {
+        parents.push(p);
+        const parent = nodes[p].name, spelling = (test + p) % 3;
+        if (!spelling) { imports += `import ${parent};`; calls += `value=${parent.replaceAll('.', '::')}::work::run value;`; }
+        else if (spelling === 1) { imports += `import ${parent} as m${p};`; calls += `value=m${p}::work::run value;`; }
+        else { imports += `import ${parent}::{work::run as f${p}};`; calls += `value=f${p} value;`; }
+      }
+      project[`${name.replaceAll('.', '/')}.l`] = `module ${name};${imports}work=namespace{`
+        + `pub run:t::Count->t::Count;run=x:do{t::Count value=(x+(${delta}))%1009;`
+        + `for(int i=0;i<${iterations};i++)value=(value+t::tick ())%1009;${calls}return value;};};`;
+      unitTails[`${name.replaceAll('.', '/')}.l`] = project[`${name.replaceAll('.', '/')}.l`]
+        .replaceAll('t::tick ()', test % 2 ? '((t::next)) ().value' : 't::next ().value');
+      assert.notEqual(unitTails[`${name.replaceAll('.', '/')}.l`], project[`${name.replaceAll('.', '/')}.l`],
+        'unit-call postfix variant must change the generated tick expression');
+      conditionalStatements[`${name.replaceAll('.', '/')}.l`] = project[`${name.replaceAll('.', '/')}.l`]
+        .replaceAll('value=(value+t::tick ())%1009;', 'if (i)%2==0 then value=(value+t::tick ())%1009 else value=(t::tick ()+value)%1009;');
+      assert.notEqual(conditionalStatements[`${name.replaceAll('.', '/')}.l`], project[`${name.replaceAll('.', '/')}.l`],
+        'conditional statement variant must change the generated tick expression');
+      indexedStatements[`${name.replaceAll('.', '/')}.l`] = project[`${name.replaceAll('.', '/')}.l`]
+        .replaceAll('value=(value+t::tick ())%1009;', '{t::Count previous[1];previous[0]=t::ticks;'
+          + 't::advance previous[0];value=(value+previous[0])%1009;}');
+      assert.notEqual(indexedStatements[`${name.replaceAll('.', '/')}.l`], project[`${name.replaceAll('.', '/')}.l`],
+        'indexed-call variant must change the generated tick expression');
+      nodes.push({ name, parents, delta, iterations });
+    }
+    let ticks = 0n;
+    function simulate(n, input) {
+      let value = (input + nodes[n].delta) % 1009n;
+      for (let i = 0; i < nodes[n].iterations; ++i) value = (value + ticks++) % 1009n;
+      for (const parent of nodes[n].parents) value = simulate(parent, value);
+      return value;
+    }
+    const a = simulate(7, 17n), b = simulate(6, -23n);
+    for (const reverse of [false, true]) {
+      const imports = ['import std.calls as t;', 'import app.f7 as top;', 'import app.f6 as next;'];
+      if (reverse) imports.reverse();
+      project['app/main.l'] = `module app.main;${imports.join('')}main:()->int;main=let a=top::work::run 17;`
+        + `b=next::work::run (-23);in if a==${a}&&b==${b}&&t::ticks==${ticks} then 42 else 0;`;
+      const settings = config(); if (reverse) settings.module_roots.reverse();
+      const hashComments = Object.fromEntries(Object.entries(project).map(([file, text]) => {
+        const commented = '# before the actual module header: if then else :: ->\n'
+          + text.replaceAll('t::Count', 't::# qualified type boundary\nCount')
+            .replaceAll('t::tick ()', 't::tick # invocation boundary ; { }\n ()') + '\n# EOF without LF';
+        assert.notEqual(commented, text, 'hash-comment variant must change each module source');
+        return [file, commented];
+      }));
+      for (const [file, text] of Object.entries(project)) if (file !== 'app/main.l' && file !== 'std/calls.l') {
+        signatureScopes[file] = text.replace('work=namespace{',
+          'work=namespace{blend:t::Count->t::Count->t::Count;blend=t:other:t+other;')
+          .replaceAll('value=(value+t::tick ())%1009;', 'value=(blend value (t::tick ()))%1009;');
+        assert(signatureScopes[file].includes('blend=t:other:') && !signatureScopes[file].includes('value=(value+t::tick ())%1009;'),
+          'signature-scope variant must add and call the shadowing helper');
+      }
+      for (const [variant, types] of [[project, 0], [{ ...project, ...unitTails,
+        'std/calls.l': project['std/calls.l'] + 'pub Tick=record{value:Count;};pub next:()->Tick;next=Tick{value=ticks++;};' }, 1],
+        [{ ...project, ...conditionalStatements }, 0], [{ ...project, ...indexedStatements,
+          'std/calls.l': project['std/calls.l'] + 'pub advance:Count->void;advance=previous:do{if(previous!=ticks)1/0;ticks++;};' }, 0],
+        [hashComments, 0], [{ ...project, ...signatureScopes }, 0]]) {
+        const f = program(variant, 42, settings), bytes = readFileSync(resolve(f.directory, 'program.lbc'));
+        assert.equal(bytes.readUInt32LE(16), 1, 'Nix functions add no implicit global storage');
+        assert.equal(bytes.readUInt32LE(20), types, 'only the unit-result variant adds its shared nominal type');
+        assert.equal(bytes.readUInt32LE(24), 0);
+      }
+    }
+  }
+
+  // Range loops reuse function scopes across package DAGs and both import orders.
+  state = 0x4e49524e;
+  for (let test = 0; test < 32; ++test) {
+    const project = { 'std/ranges.l': 'module std.ranges;pub Count=alias int;pub static int ticks=0;'
+      + 'pub tick:()->Count;tick=ticks++;' }, nodes = [];
+    for (let n = 0; n < 8; ++n) {
+      const name = `${n < 4 ? 'std' : 'app'}.r${n}`, parents = [], start = random(4), length = random(6), delta = random(41) - 20;
+      let imports = 'import std.ranges as t;', calls = '';
+      for (let p = 0; p < n; ++p) if (p === n - 1 || random(3) === 0) {
+        parents.push(p);
+        const parent = nodes[p].name, spelling = (test + p) % 3;
+        if (!spelling) { imports += `import ${parent};`; calls += `value=${parent.replaceAll('.', '::')}::work::run value;`; }
+        else if (spelling === 1) { imports += `import ${parent} as m${p};`; calls += `value=m${p}::work::run value;`; }
+        else { imports += `import ${parent}::{work::run as f${p}};`; calls += `value=f${p} value;`; }
+      }
+      project[`${name.replaceAll('.', '/')}.l`] = `module ${name};${imports}work=namespace{`
+        + `pub run:t::Count->t::Count;run=x:do{t::Count value=x;for i in ${start}..${start + length}:do{`
+        + `value=(value+(${delta})+i)%1009;}value=(value+t::tick ())%1009;${calls}return value;};};`;
+      nodes.push({ name, parents, start, length, delta });
+    }
+    let ticks = 0;
+    function simulate(n, input) {
+      const node = nodes[n];
+      let sum = 0n;
+      for (let i = node.start; i < node.start + node.length; ++i) sum += BigInt(i);
+      let value = (input + BigInt(node.delta * node.length) + sum + BigInt(ticks++)) % 1009n;
+      for (const parent of node.parents) value = simulate(parent, value);
+      return value;
+    }
+    const a = simulate(7, 17n), b = simulate(6, -23n);
+    for (const reverse of [false, true]) {
+      const imports = ['import std.ranges as t;', 'import app.r7 as top;', 'import app.r6 as next;'];
+      if (reverse) imports.reverse();
+      project['app/main.l'] = `module app.main;${imports.join('')}main:()->int;main=do{var a=top::work::run 17;`
+        + `var b=next::work::run (-23);return if a==${a}&&b==${b}&&t::ticks==${ticks} then 42 else 0;};`;
+      const settings = config(); if (reverse) settings.module_roots.reverse();
+      const f = program(project, 42, settings), bytes = readFileSync(resolve(f.directory, 'program.lbc'));
+      assert.equal(bytes.readUInt32LE(16), 1, 'range loops add no implicit global storage');
+      assert.equal(bytes.readUInt32LE(20), 0, 'range loops do not add runtime nominal metadata');
+      assert.equal(bytes.readUInt32LE(24), 0);
+    }
+  }
+
+  // Imported Nix loops require real blocks, independent of source-root order.
+  for (const header of ['while false', 'while (false)', 'for i in 0..0']) {
+    for (const reverse of [false, true]) {
+      const settings = config(); if (reverse) settings.module_roots.reverse();
+      const imported = body => ({
+        'app/main.l': 'module app.main;import std.blocks as b;main:()->int;main=b::run ();',
+        'std/blocks.l': `module std.blocks;pub run:()->int;run=do{${header}:do ${body}return 42;};`,
+      });
+      for (const body of ['return 0;', ';']) {
+        const f = rejected(imported(body), /expected '\{' after 'do'/, settings);
+        assert.match(source(f, 65).stderr, /blocks\.l:/, 'report the imported loop body location');
+      }
+      program(imported('{}'), 42, settings);
+    }
+  }
+
+  // Nix while conditions share mutable cells across package DAGs and both import orders.
+  state = 0x4e495748;
+  for (let test = 0; test < 32; ++test) {
+    const groupedLoops = {};
+    const infixLoops = {};
+    const postfixLoops = {};
+    const callLoops = {};
+    const recordLoops = {};
+    const project = { 'std/loops.l': 'module std.loops;pub Count=alias int;pub static int ticks=0;'
+      + 'pub tick:()->Count;tick=ticks++;pub below:Count->Count->bool;below=value:bound:value<bound;' }, nodes = [];
+    for (let n = 0; n < 8; ++n) {
+      const name = `${n < 4 ? 'std' : 'app'}.w${n}`, parents = [], bound = random(6), delta = random(41) - 20;
+      let imports = 'import std.loops as t;', calls = '';
+      for (let p = 0; p < n; ++p) if (p === n - 1 || random(3) === 0) {
+        parents.push(p);
+        const parent = nodes[p].name, spelling = (test + p) % 3;
+        if (!spelling) { imports += `import ${parent};`; calls += `value=${parent.replaceAll('.', '::')}::work::run value;`; }
+        else if (spelling === 1) { imports += `import ${parent} as m${p};`; calls += `value=m${p}::work::run value;`; }
+        else { imports += `import ${parent}::{work::run as f${p}};`; calls += `value=f${p} value;`; }
+      }
+      project[`${name.replaceAll('.', '/')}.l`] = `module ${name};${imports}work=namespace{`
+        + `pub run:t::Count->t::Count;run=x:do{t::Count value=x;var i=0;while i<${bound}:do{`
+        + `value=(value+(${delta})+t::tick ())%1009;i++;}`
+        + `${calls}return value;};};`;
+      groupedLoops[`${name.replaceAll('.', '/')}.l`] = project[`${name.replaceAll('.', '/')}.l`]
+        .replace(`while i<${bound}:do{`, test % 2 ? `while (let current=i;in current<${bound}):do{` : `while ((i<${bound})):do{`);
+      assert.notEqual(groupedLoops[`${name.replaceAll('.', '/')}.l`], project[`${name.replaceAll('.', '/')}.l`],
+        'grouped while variant must change the generated condition');
+      infixLoops[`${name.replaceAll('.', '/')}.l`] = project[`${name.replaceAll('.', '/')}.l`]
+        .replace(`while i<${bound}:do{`, test % 2 ? `while (let current=i;in current)+1<=${bound}:do{` : `while (i)+1<=${bound}:do{`);
+      assert.notEqual(infixLoops[`${name.replaceAll('.', '/')}.l`], project[`${name.replaceAll('.', '/')}.l`],
+        'infix while variant must change the generated condition');
+      const text = 'x'.repeat(bound);
+      postfixLoops[`${name.replaceAll('.', '/')}.l`] = project[`${name.replaceAll('.', '/')}.l`]
+        .replace(`while i<${bound}:do{`, test % 2 ? `while (let text="${text}";in text).length>i:do{` : `while ("${text}").length>i:do{`);
+      assert.notEqual(postfixLoops[`${name.replaceAll('.', '/')}.l`], project[`${name.replaceAll('.', '/')}.l`],
+        'postfix while variant must change the generated condition');
+      callLoops[`${name.replaceAll('.', '/')}.l`] = project[`${name.replaceAll('.', '/')}.l`]
+        .replace(`while i<${bound}:do{`, test % 2 ? `while ((t::below)) (i) (${bound}):do{` : `while (t::below) i ${bound}:do{`);
+      assert.notEqual(callLoops[`${name.replaceAll('.', '/')}.l`], project[`${name.replaceAll('.', '/')}.l`],
+        'grouped-call while variant must change the generated condition');
+      recordLoops[`${name.replaceAll('.', '/')}.l`] = project[`${name.replaceAll('.', '/')}.l`]
+        .replace(`while i<${bound}:do{`, test % 2 ? `while ((t::Condition)){ready=(let active:bool=i<${bound};in active);}.ready:do{`
+          : `while (t::Condition){ready=i<${bound};}.ready:do{`);
+      assert.notEqual(recordLoops[`${name.replaceAll('.', '/')}.l`], project[`${name.replaceAll('.', '/')}.l`],
+        'record while variant must change the generated condition');
+      nodes.push({ name, parents, bound, delta });
+    }
+    let ticks = 0;
+    function simulate(n, input) {
+      const node = nodes[n];
+      let tickSum = 0n;
+      for (let i = 0; i < node.bound; ++i) tickSum += BigInt(ticks + i);
+      let value = (input + BigInt(node.delta * node.bound) + tickSum) % 1009n;
+      ticks += node.bound;
+      for (const parent of node.parents) value = simulate(parent, value);
+      return value;
+    }
+    const a = simulate(7, 17n), b = simulate(6, -23n);
+    for (const reverse of [false, true]) {
+      const imports = ['import std.loops as t;', 'import app.w7 as top;', 'import app.w6 as next;'];
+      if (reverse) imports.reverse();
+      project['app/main.l'] = `module app.main;${imports.join('')}main:()->int;main=do{var a=top::work::run 17;`
+        + `var b=next::work::run (-23);return if a==${a}&&b==${b}&&t::ticks==${ticks} then 42 else 0;};`;
+      const settings = config(); if (reverse) settings.module_roots.reverse();
+      for (const [variant, types] of [[project, 0], [{ ...project, ...groupedLoops }, 0], [{ ...project, ...infixLoops }, 0],
+        [{ ...project, ...postfixLoops }, 0], [{ ...project, ...callLoops }, 0],
+        [{ ...project, ...recordLoops, 'std/loops.l': project['std/loops.l'] + 'pub Condition=record{ready:bool;};' }, 1]]) {
+        const f = program(variant, 42, settings), bytes = readFileSync(resolve(f.directory, 'program.lbc'));
+        assert.equal(bytes.readUInt32LE(16), 1, 'while loops add no implicit global storage');
+        assert.equal(bytes.readUInt32LE(20), types, 'only the record variant adds its one shared nominal type');
+        assert.equal(bytes.readUInt32LE(24), 0);
+      }
+    }
+  }
+
+  // Aggregate expression snapshots copy fields before mutation, across shared package DAGs.
+  state = 0x41474752;
+  for (let test = 0; test < 32; ++test) {
+    const nodes = [];
+    const declaration = test % 2
+      ? 'pub struct Packet{int left;int right;bool active;byte octet;string text;Kind kind;};'
+      : 'pub Packet=record{left:int;right:int;active:bool;octet:byte;text:string;kind:Kind;};';
+    const project = { 'std/aggregates.l': 'module std.aggregates;pub Kind=enum{Low=-2147483648;High=2147483647;};'
+      + declaration + 'pub static int ticks=0;pub int tick(){return ticks++;}pub bool flip(){return ticks++%2==0;}' };
+    for (let n = 0; n < 8; ++n) {
+      const name = `${n < 4 ? 'std' : 'app'}.a${n}`, parents = [], delta = BigInt(random(41) - 20), octet = random(256);
+      let imports = 'import std.aggregates as t;', calls = '';
+      for (let p = 0; p < n; ++p) if (p === n - 1 || random(3) === 0) {
+        parents.push(p);
+        const parent = nodes[p].name, form = (test + p) % 3;
+        if (!form) { imports += `import ${parent};`; calls += `current=${parent.replaceAll('.', '::')}::work::run(current);`; }
+        else if (form === 1) { imports += `import ${parent} as m${p};`; calls += `current=m${p}::work::run(current);`; }
+        else { imports += `import ${parent}::{work::run as f${p}};`; calls += `current=f${p}(current);`; }
+      }
+      const body = `t::Packet current=let var value:t::Packet=input;before=value;unused=t::tick();`
+        + `left=(value.left=(value.left+(${delta}))%1009);right=(value.right=(value.right-t::tick())%1009);`
+        + `active=(value.active=!value.active);octet=(value.octet=byte((int(value.octet)+${octet})%256));`
+        + 'text=(value.text=if value.active then "*" else "a\\0\\xff");'
+        + 'kind=(value.kind=if value.kind==t::Kind::Low then t::Kind::High else t::Kind::Low);'
+        + `in if t::flip() then before else value;${calls}return let result=current;in result;`;
+      project[`${name.replaceAll('.', '/')}.l`] = `module ${name};${imports}work=namespace{pub t::Packet run(const t::Packet input){${body}}};`;
+      nodes.push({ name, parents, delta, octet });
+    }
+    let ticks = 0;
+    function simulate(n, input) {
+      const before = { ...input }, value = { ...input };
+      ++ticks;
+      value.left = (value.left + nodes[n].delta) % 1009n;
+      value.right = (value.right - BigInt(ticks++)) % 1009n;
+      value.active = !value.active;
+      value.octet = (value.octet + nodes[n].octet) % 256;
+      value.text = value.active;
+      value.kind = !value.kind;
+      let current = ticks++ % 2 === 0 ? before : value;
+      for (const parent of nodes[n].parents) current = simulate(parent, current);
+      return current;
+    }
+    const original = { left: 17n, right: -23n, active: true, octet: 42, text: true, kind: false };
+    const a = simulate(7, original), b = simulate(6, original);
+    const check = (name, value) => `${name}.left==${value.left}&&${name}.right==${value.right}&&${name}.active==${value.active}`
+      + `&&int(${name}.octet)==${value.octet}&&${name}.text==${value.text ? '"*"' : '"a\\0\\xff"'}&&${name}.kind==t::Kind::${value.kind ? 'High' : 'Low'}`;
+    for (const reverse of [false, true]) {
+      const imports = ['import std.aggregates as t;', 'import app.a7 as top;', 'import app.a6 as next;'];
+      if (reverse) imports.reverse();
+      project['app/main.l'] = `module app.main;${imports.join('')}int main(){return let original:t::Packet=t::Packet{`
+        + 'kind=t::Kind::Low;text="*";octet=byte(42);active=true;right=-23;left=17;};'
+        + `a=top::work::run(original);b=next::work::run(original);in if ${check('original', original)}&&${check('a', a)}&&${check('b', b)}&&t::ticks==${ticks} then 42 else 0;}`;
+      const settings = config(); if (reverse) settings.module_roots.reverse();
+      const f = program(project, 42, settings), bytes = readFileSync(resolve(f.directory, 'program.lbc'));
+      assert.equal(bytes.readUInt32LE(16), 1, 'aggregate expressions add no implicit global storage');
+      assert.equal(bytes.readUInt32LE(20), 1, 'imported record/struct expression identity must remain shared');
+      assert.equal(bytes.readUInt32LE(24), 1, 'copied enum fields retain shared nominal identity');
+    }
+  }
+
+  // Scalar let/conditional values retain shared enum identity and model only selected effects.
+  state = 0x5343414c;
+  for (let test = 0; test < 32; ++test) {
+    const nodes = [], pick = BigInt(random(65536)) * 65536n + BigInt(random(65536)) - 2147483648n;
+    const project = { 'std/scalars.l': `module std.scalars;pub Octet=alias byte;pub Text=alias string;`
+      + `pub Kind=enum{Low=-2147483648;High=2147483647;Pick=(${pick});};pub static int ticks=0;`
+      + 'pub bool flip(){return ticks++%2==0;}'
+      + 'pub Octet touch(Octet value){ticks++;return value;}pub Text touch(Text value){ticks++;return value;}'
+      + 'pub Kind touch(Kind value){ticks++;return value;}' };
+    for (let n = 0; n < 8; ++n) {
+      const name = `${n < 4 ? 'std' : 'app'}.s${n}`, parents = [], delta = random(256);
+      let imports = 'import std.scalars as t;';
+      const calls = { octet: '', text: '', kind: '' };
+      for (let p = 0; p < n; ++p) if (p === n - 1 || random(3) === 0) {
+        parents.push(p);
+        const parent = nodes[p].name, form = (test + p) % 3;
+        if (!form) imports += `import ${parent};`;
+        else if (form === 1) imports += `import ${parent} as m${p};`;
+        else imports += `import ${parent}::{work::octet as o${p},work::text as s${p},work::kind as k${p}};`;
+        for (const [kind, short] of [['octet', 'o'], ['text', 's'], ['kind', 'k']]) {
+          const fn = !form ? `${parent.replaceAll('.', '::')}::work::${kind}` : form === 1 ? `m${p}::work::${kind}` : `${short}${p}`;
+          calls[kind] += `current=${fn}(current);`;
+        }
+      }
+      let functions = '';
+      for (const [kind, type, transform] of [
+        ['octet', 't::Octet', `byte((int(old)+${delta})%256)`],
+        ['text', 't::Text', delta % 2 ? '"*"' : '"a\\0\\xff"'],
+        ['kind', 't::Kind', delta % 2 ? 't::Kind::Low' : 't::Kind::High'],
+      ]) functions += `pub ${type} ${kind}(const ${type} input){${type} current=let var value:${type}=input;unused=t::touch(input);`
+        + `in if t::flip() then (let old=t::touch(value);in ${transform}) else t::touch(value);${calls[kind]}return current;}`;
+      project[`${name.replaceAll('.', '/')}.l`] = `module ${name};${imports}work=namespace{${functions}};`;
+      nodes.push({ name, delta, parents });
+    }
+    let ticks = 0;
+    function simulate(n, input, kind) {
+      ++ticks;
+      const yes = ticks++ % 2 === 0;
+      let current = input;
+      if (yes) {
+        ++ticks;
+        current = kind === 'octet' ? (input + BigInt(nodes[n].delta)) % 256n
+          : kind === 'text' ? (nodes[n].delta % 2 ? '"*"' : '"a\\0\\xff"')
+            : nodes[n].delta % 2 ? -2147483648n : 2147483647n;
+      } else ++ticks;
+      for (const parent of nodes[n].parents) current = simulate(parent, current, kind);
+      return current;
+    }
+    const octet = simulate(7, 17n, 'octet'), text = simulate(7, '"*"', 'text'), kind = simulate(7, pick, 'kind');
+    const member = kind === -2147483648n ? 'Low' : kind === 2147483647n ? 'High' : 'Pick';
+    for (const reverse of [false, true]) {
+      const imports = ['import std.scalars as t;', 'import app.s7 as top;'];
+      if (reverse) imports.reverse();
+      project['app/main.l'] = `module app.main;${imports.join('')}int main(){t::Octet octet=top::work::octet(byte(17));`
+        + `t::Text text=top::work::text("*");t::Kind kind=top::work::kind(t::Kind::Pick);`
+        + `if(int(octet)!=${octet}||text!=${text}||kind!=t::Kind::${member}||t::ticks!=${ticks})return 1;return 42;}`;
+      const settings = config(); if (reverse) settings.module_roots.reverse();
+      const f = program(project, 42, settings), bytes = readFileSync(resolve(f.directory, 'program.lbc'));
+      assert.equal(bytes.readUInt32LE(16), 1, 'scalar expressions add no implicit global storage');
+      assert.equal(bytes.readUInt32LE(20), 0, 'scalar expressions add no aggregate metadata');
+      assert.equal(bytes.readUInt32LE(24), 1, 'imported scalar enum identity remains shared');
+    }
+  }
+
+  // Named record permutations keep source evaluation order and copies across package DAGs.
+  state = 0x52454344;
+  for (let test = 0; test < 32; ++test) {
+    const fields = ['x', 'y', 'ready', 'octet', 'text', 'kind'], nodes = [];
+    const project = { 'std/records.l': 'module std.records;pub Kind=enum{Cold=-2147483648;Hot=2147483647;};'
+      + 'pub Packet=record{x:int;y:int;ready:bool;octet:byte;text:string;kind:Kind;};pub static int ticks=0;'
+      + 'pub int tick(){return ticks++;}pub string text(){if(tick()%2==0)return "*";return "a\\0\\xff";}'
+      + 'pub Kind kind(){if(tick()%2==0)return Kind::Cold;return Kind::Hot;}' };
+    for (let n = 0; n < 8; ++n) {
+      const name = `${n < 4 ? 'std' : 'app'}.p${n}`, delta = BigInt(random(41) - 20), parents = [], order = [...fields];
+      for (let k = order.length; k > 1; --k) { const at = random(k); [order[k - 1], order[at]] = [order[at], order[k - 1]]; }
+      const values = { x: `(input.x+t::tick()+(${delta}))%1009`, y: `(input.y-t::tick()+(${delta}))%1009`,
+        ready: 't::tick()%2==0', octet: 'byte(t::tick()%256)', text: 't::text()', kind: 't::kind()' };
+      let imports = 'import std.records as t;', body = `t::Packet current=t::Packet{${order.map(field => `${field}=${values[field]};`).join('')}};`;
+      for (let p = 0; p < n; ++p) if (p === n - 1 || random(3) === 0) {
+        const parent = nodes[p].name, form = (test + p) % 3;
+        parents.push(p);
+        if (!form) { imports += `import ${parent};`; body += `current=${parent.replaceAll('.', '::')}::work::run(current);`; }
+        else if (form === 1) { imports += `import ${parent} as m${p};`; body += `current=m${p}::work::run(current);`; }
+        else { imports += `import ${parent}::{work::run as f${p}};`; body += `current=f${p}(current);`; }
+      }
+      nodes.push({ name, delta, order, parents });
+      project[`${name.replaceAll('.', '/')}.l`] = `module ${name};${imports}work=namespace{pub t::Packet run(const t::Packet input){${body}return current;}};`;
+    }
+    let ticks = 0;
+    function simulate(n, input) {
+      let current = { ...input };
+      for (const field of nodes[n].order) {
+        const before = ticks++;
+        if (field === 'x') current.x = (input.x + BigInt(before) + nodes[n].delta) % 1009n;
+        else if (field === 'y') current.y = (input.y - BigInt(before) + nodes[n].delta) % 1009n;
+        else if (field === 'octet') current.octet = before % 256;
+        else if (field === 'kind') current.kind = before % 2;
+        else current[field] = before % 2 === 0;
+      }
+      for (const parent of nodes[n].parents) current = simulate(parent, current);
+      return current;
+    }
+    const original = { x: 17n, y: -23n, ready: true, octet: 42, text: true, kind: 0 };
+    const a = simulate(7, original), b = simulate(6, original);
+    const check = (name, p) => `if(${name}.x!=${p.x}||${name}.y!=${p.y}||${name}.ready!=${p.ready}||int(${name}.octet)!=${p.octet}`
+      + `||${name}.text!=${p.text ? '"*"' : '"a\\0\\xff"'}||${name}.kind!=t::Kind::${p.kind ? 'Hot' : 'Cold'})return 1;`;
+    for (const reverse of [false, true]) {
+      const imports = ['import std.records as t;', 'import app.p7 as top;', 'import app.p6 as next;'];
+      if (reverse) imports.reverse();
+      project['app/main.l'] = `module app.main;${imports.join('')}int main(){const t::Packet original=t::Packet{`
+        + 'kind=t::Kind::Cold;text="*";octet=byte(42);ready=true;y=-23;x=17;};'
+        + `t::Packet a=top::work::run(original);t::Packet b=next::work::run(original);${check('original', original)}${check('a', a)}${check('b', b)}`
+        + `if(t::ticks!=${ticks})return 1;return 42;}`;
+      const settings = config(); if (reverse) settings.module_roots.reverse();
+      const f = program(project, 42, settings), bytes = readFileSync(resolve(f.directory, 'program.lbc'));
+      assert.equal(bytes.readUInt32LE(16), 1, 'only the explicit shared tick cell may allocate storage');
+      assert.equal(bytes.readUInt32LE(20), 1, 'imported record identity must not be duplicated');
+      assert.equal(bytes.readUInt32LE(24), 1, 'imported enum field identity must not be duplicated');
+    }
+  }
+
   // Nominal value structs copy through locals, argument vectors and return registers.
   const structProgram = body => program({ 'app/main.l': `module app.main;${body}` });
   const structFiles = main => ({ 'app/main.l': `module app.main;${main}`,
@@ -1232,6 +1829,47 @@ try {
     program(project, 42, settings);
   }
 
+  // Replacement aliases retain all four primitive identities across package/import DAGs.
+  state = 0x414c4e46;
+  for (let test = 0; test < 32; ++test) {
+    const project = {}, nodes = [], entryImports = [];
+    let main = 'int main(){';
+    for (let n = 0; n < 8; ++n) {
+      const name = `${n < 4 ? 'std' : 'app'}.t${n}`, kind = n % 4;
+      const type = ['int', 'bool', 'byte', 'string'][kind];
+      let imports = '', target = type;
+      for (let p = 0; p < n; ++p) if (p === n - 1 || p % 4 === kind || random(3) === 0) {
+        const parent = nodes[p].name, form = (test + p) % 3;
+        let reference;
+        if (!form) { imports += `import ${parent};`; reference = `${parent.replaceAll('.', '::')}::kinds::Value`; }
+        else if (form === 1) { imports += `import ${parent} as p${p};`; reference = `p${p}::kinds::Value`; }
+        else { imports += `import ${parent}::{kinds::Value as T${p}};`; reference = `T${p}`; }
+        if (p % 4 === kind) target = reference;
+      }
+      nodes.push({ name });
+      const number = BigInt(random(256));
+      const literal = kind === 0 ? String(number - 128n) : kind === 1 ? String(test % 2 === 0)
+        : kind === 2 ? `byte(${number})` : '"a\\0\\xff"';
+      const next = kind === 0 ? String(number - 127n) : kind === 1 ? String(test % 2 !== 0)
+        : kind === 2 ? `byte(${(number + 1n) % 256n})` : '""';
+      project[`${name.replaceAll('.', '/')}.l`] = `module ${name};${imports}`
+        + `namespace kinds{pub Value=alias Storage;${n % 2 ? 'using Storage=' : 'Storage=alias '}${target};}`
+        + `pub const kinds::Value seed=${literal};pub static kinds::Value cell=seed;`
+        + 'pub kinds::Value identity(const kinds::Value value){return value;}';
+      entryImports.push(`import ${name}::{kinds::Value as T${n},identity as f${n},seed as s${n},cell as c${n}};`);
+      main += `T${n} v${n}=f${n}(s${n});if(v${n}!=${literal})return 1;c${n}=${next};if(c${n}!=${next})return 1;`;
+    }
+    for (const reverse of [false, true]) {
+      const imports = reverse ? [...entryImports].reverse() : entryImports;
+      project['app/main.l'] = `module app.main;${imports.join('')}${main}return 42;}`;
+      const settings = config(); if (reverse) settings.module_roots.reverse();
+      const f = program(project, 42, settings), bytes = readFileSync(resolve(f.directory, 'program.lbc'));
+      assert.equal(bytes.readUInt32LE(16), 8, 'aliases must not duplicate shared primitive storage');
+      assert.equal(bytes.readUInt32LE(20), 0, 'aliases must not allocate struct identities');
+      assert.equal(bytes.readUInt32LE(24), 0, 'aliases must not allocate enum identities');
+    }
+  }
+
   // Module constants share normal namespace, import and visibility rules.
   const constantFiles = main => ({ 'app/main.l': `module app.main;${main}`,
     'std/values.l': 'module std.values;const int seed=40;pub const int answer=seed+2;pub const bool ready=answer==42;' });
@@ -1349,12 +1987,17 @@ try {
   const edges = [-2147483648n, -2147483647n, -42n, -1n, 0n, 1n, 42n, 2147483646n, 2147483647n];
   const folded = [];
   let constantModels = 0, shapeModels = 0;
+  let nameFirstConstantModels = 0;
   const lengthBody = expression => `int main(){int a[${expression}];return 42;}`;
   const labelBody = expression => `int main(){switch(0){case ${expression}:return 42;default:return 1;}}`;
   function model(expression, type, value, error) {
     ++constantModels;
-    if (error) rejected({ 'app/main.l': `module app.main;const ${type} value=${expression};int main(){return 42;}` }, error);
+    if (error) {
+      rejected({ 'app/main.l': `module app.main;const ${type} value=${expression};int main(){return 42;}` }, error);
+      rejected({ 'app/main.l': `module app.main;value:${type}=${expression};int main(){return 42;}` }, error);
+    }
     else folded.push({ expression, type, value: String(value) });
+    ++nameFirstConstantModels;
     if (type === 'int') {
       ++shapeModels;
       if (error) {
@@ -1393,6 +2036,8 @@ try {
     const declarations = batch.map((c, n) => `const ${c.type} c${n}=${c.expression};`).join('');
     const assertions = batch.map((c, n) => `if(c${n}!=${c.value})return 1;`).join('');
     constantProgram(`${declarations}int main(){${assertions}return 42;}`);
+    const nameFirst = batch.map((c, n) => `c${n}:${c.type}=v${n};const ${c.type} v${n}=${c.expression};`).join('');
+    constantProgram(`${nameFirst}int main(){${assertions}return 42;}`);
   }
   const integerShapes = folded.filter(value => value.type === 'int');
   for (let first = 0; first < integerShapes.length; first += 64) {
@@ -1428,6 +2073,54 @@ try {
     project['app/main.l'] = `module app.main;import app.c7::{value};int main(){if(value==${values[7]})return 42;return 1;}`;
     program(project);
   }
+
+  // Mixed spelling, cross-package constant DAGs: forward references and all import forms.
+  state = 0x4e434f4e;
+  for (let test = 0; test < 32; ++test) {
+    const project = {}, nodes = [];
+    for (let n = 0; n < 8; ++n) {
+      const name = `${n < 4 ? 'std' : 'app'}.v${n}`, seed = BigInt(1 + random(100));
+      let imports = '', expression = 'seed', value = seed;
+      for (let p = 0; p < n; ++p) if (p === n - 1 || random(3) === 0) {
+        const parent = nodes[p].name, form = (test + p) % 3;
+        if (!form) { imports += `import ${parent};`; expression += `+${parent.replaceAll('.', '::')}::value`; }
+        else if (form === 1) { imports += `import ${parent} as m${p};`; expression += `+m${p}::value`; }
+        else { imports += `import ${parent}::{value as v${p}};`; expression += `+v${p}`; }
+        value += nodes[p].value;
+      }
+      nodes.push({ name, value });
+      const declaration = n % 2 ? `pub value:int=${expression};const int seed=${seed};`
+        : `pub const int value=${expression};seed:int=${seed};`;
+      project[`${name.replaceAll('.', '/')}.l`] = `module ${name};${imports}${declaration}pub ready:bool=value==${value};`;
+    }
+    let bytes;
+    for (const reverse of [false, true]) {
+      const imports = ['import app.v7 as top;', 'import app.v6::{value as next};'];
+      if (reverse) imports.reverse();
+      project['app/main.l'] = `module app.main;${imports.join('')}answer:int=top::value;`
+        + `int main(){return if top::ready&&answer==${nodes[7].value}&&next==${nodes[6].value} then 42 else 1;}`;
+      const settings = config(); if (reverse) settings.module_roots.reverse();
+      const f = program(project, 42, settings), output = readFileSync(resolve(f.directory, 'program.lbc'));
+      assert.equal(output.readUInt32LE(16), 0, 'constants must not allocate VM storage');
+      if (bytes) assert.deepEqual(output, bytes, 'constant module/import order must not change bytecode');
+      bytes = output;
+    }
+  }
+  const namedConstants = main => ({ 'app/main.l': `module app.main;${main}`,
+    'std/values.l': 'module std.values;hidden:int=40;pub answer:int=hidden+2;pub ready:bool=answer==42;' });
+  for (const [body, message] of [
+    ['import std.values;int main(){return std::values::hidden;}', /inaccessible symbol/],
+    ['import std.values::{hidden};int main(){return 0;}', /requires pub/],
+    ['import std.values as v;v:int=42;int main(){return 0;}', /alias conflicts/],
+    ['import std.values::{answer};import std.values::{ready as answer};int main(){return 0;}', /ambiguous selective/],
+    ['import std.values as v;int main(){v::answer++;return 0;}', /cannot modify module constant/],
+    ['import std.values;int main(){return answer;}', /unknown local variable or constant/],
+  ]) rejected(namedConstants(body), message);
+  rejected({ ...namedConstants('import std.values;int main(){return 42;}'),
+    'std/values.l': 'module std.values;pub answer:int=2147483647+1;' }, /invalid constant expression: integer overflow/);
+  rejected({ 'app/main.l': 'module app.main;import app.bridge;int main(){return app::bridge::answer;}',
+    'app/bridge.l': 'module app.bridge;import std.values::{answer};',
+    'std/values.l': 'module std.values;pub answer:int=42;' }, /not a scalar constant/);
 
   // Lengths and labels use module-constant rules, never runtime locals or mutable storage.
   constantProgram('int main(){int a[(1+2)*2/3];a[1]=42;return a[1];}');
@@ -1881,7 +2574,7 @@ try {
   command(64, ['check', noManifest.input, '--manifest', noManifest.manifest, '--manifest', noManifest.manifest]);
   command(64, ['compile', noManifest.input, '-o']);
   command(64, ['compile', noManifest.input, '-o', 'a', '-o', 'b']);
-  console.log(`modules: ${checks} checks passed (32 function DAGs, 32 string DAGs, 32 byte DAGs, 32 enum DAGs, 32 struct DAGs, 32 alias DAGs, 32 constant DAGs, 32 static DAGs, 32 static-buffer DAGs in two import orders, ${constantModels} constant-expression models, ${stringConstantModels} string constant models, ${byteConstantModels} byte constant models, ${shapeModels} integer shape models)`);
+  console.log(`modules: ${checks} checks passed (32 function DAGs, 32 typed Nix-function DAGs in two import orders, 32 range-loop DAGs in two import orders, 32 Nix while DAGs in two import orders, 32 reopened replacement namespace DAGs in two import orders, 32 string DAGs, 32 byte DAGs, 32 enum DAGs, 32 mixed-spelling nominal enum DAGs in two import orders, 32 aggregate let/conditional DAGs in two import orders, 32 scalar let/conditional DAGs in two import orders, 32 named record order/copy DAGs in two import orders, 32 struct DAGs, 32 alias DAGs, 32 four-scalar replacement alias DAGs in two import orders, 32 constant DAGs, 32 mixed-spelling constant DAGs in two import orders, 32 static DAGs, 32 static-buffer DAGs in two import orders, ${constantModels} legacy and ${nameFirstConstantModels} name-first constant-expression models, ${stringConstantModels} string constant models, ${byteConstantModels} byte constant models, ${shapeModels} integer shape models)`);
 } finally {
   rmSync(work, { recursive: true, force: true });
 }

@@ -24,13 +24,12 @@ function command(status, args, options = {}) {
 }
 const expression = (kind, start, length, fields = {}) => ({ kind, op: 'None', start, length,
   value: 0, text: '', left: null, right: null, next: null, ...fields });
-const typeValues = { Int: 1, Bool: 2, Byte: 3, String: 4, Void: 5, Auto: 6, Named: 7 };
 const statement = (kind, start, length, fields = {}) => ({ kind, start, length,
   expression: null, init: null, condition: null, step: null, body: null, other: null, next: null,
   declaredType: 'Invalid', typeName: null, nameStart: 0, nameLength: 0, immutable: false,
-  array: null, declaration: null, ...fields });
+  array: null, declaration: null, rangeStart: null, rangeEnd: null, ...fields });
 const fixtures = [];
-function good(name, input, tree) { fixtures.push({ name, input, tree }); }
+function good(name, input, tree, options = {}) { fixtures.push({ name, input, tree, ...options }); }
 function bad(input, error, start = input.length, length = start === input.length ? 0 : 1,
   expressionError = 'None', lexical = 'None') {
   fixtures.push({ name: `bad ${JSON.stringify(input.slice(0, 50))}`, input, error, start, length, expressionError, lexical });
@@ -40,83 +39,11 @@ function bad(input, error, start = input.length, length = start === input.length
 function rendered(name, tree) {
   let input = '';
   const put = text => { const start = input.length; input += text; return start; };
-  function annotation(tree) {
-    const start = input.length;
-    if (tree.type === 'List') {
-      const result = expression('Type', put('['), 1, { value: 10 }); result.left = annotation(tree.element); put(']'); return result;
-    }
-    if (tree.type === 'Record') {
-      const result = expression('Type', put('{'), 1, { value: 9 }); let last = null;
-      for (const field of tree.fields) {
-        const current = expression('TypeField', put(field.name), field.name.length); put(':'); current.left = annotation(field); put(';');
-        if (last) last.next = current; else result.left = current;
-        last = current;
-      }
-      put('}'); return result;
-    }
-    if (tree.type === 'Function') {
-      const result = expression('Type', put('fn'), 2, { value: 8 }); put('('); let last = null;
-      for (const parameter of tree.parameters) {
-        if (last) put(',');
-        const current = annotation(parameter);
-        if (last) last.next = current; else result.left = current;
-        last = current;
-      }
-      put('):'); result.right = annotation(tree.result); return result;
-    }
-    if (tree.type === 'Named') {
-      const name = expr({ kind: 'Name', name: tree.typeName });
-      return expression('Type', start, tree.typeName.split('::')[0].length, { value: typeValues.Named, left: name });
-    }
-    return expression('Type', put(tree.type.toLowerCase()), tree.type.length, { value: typeValues[tree.type] });
-  }
   function expr(tree) {
     if (tree.kind === 'Integer') return expression('Integer', put(tree.number), tree.number.length,
       { value: -Number(BigInt(tree.number)) });
     if (tree.kind === 'Bool') return expression('Bool', put(String(tree.bool)), String(tree.bool).length, { value: Number(tree.bool) });
     if (tree.kind === 'Text') { const raw = quote(tree.text); return expression('Text', put(raw), raw.length, { text: tree.text }); }
-    if (tree.kind === 'List') {
-      const result = expression('List', put('['), 1); let last = null;
-      for (const element of tree.elements) {
-        if (last) put(',');
-        const current = expr(element);
-        if (last) last.next = current; else result.left = current;
-        last = current;
-      }
-      if (tree.trailing && last) put(',');
-      put(']'); return result;
-    }
-    if (tree.kind === 'If') {
-      const result = expression('If', put('if'), 2); put(' '); result.left = expr(tree.condition);
-      put(' '); const branches = expression('Branches', put('then'), 4); put(' '); branches.left = expr(tree.yes);
-      put(' else '); branches.right = expr(tree.no); result.right = branches; return result;
-    }
-    if (tree.kind === 'Function') {
-      const result = expression('Function', put('fn'), 2); put('('); let last = null;
-      for (const parameter of tree.parameters) {
-        if (last) put(',');
-        const current = expression('Parameter', put(parameter.name), parameter.name.length); put(':'); current.left = annotation(parameter);
-        if (last) last.next = current; else result.left = current;
-        last = current;
-      }
-      put(')'); const signature = expression('Signature', put(':'), 1); signature.left = annotation(tree.result);
-      put('=>'); signature.right = expr(tree.body); result.right = signature; return result;
-    }
-    if (tree.kind === 'Let' || tree.kind === 'Record') {
-      const result = expression(tree.kind, put(tree.kind === 'Record' ? '{' : 'let'), tree.kind === 'Record' ? 1 : 3); let last = null;
-      for (const binding of tree.bindings) {
-        put(' '); const current = expression('Binding', put(binding.name), binding.name.length);
-        if (binding.type) {
-          put(':'); current.right = annotation(binding);
-        }
-        put('='); current.left = expr(binding.value); put(';');
-        if (last) last.next = current; else result.left = current;
-        last = current;
-      }
-      if (tree.kind === 'Record') put('}');
-      else { put(' in '); result.right = expr(tree.body); }
-      return result;
-    }
     if (tree.kind === 'Name') {
       let first = null, last = null;
       for (const part of tree.name.split('::')) {
@@ -229,14 +156,6 @@ const bool = value => ({ kind: 'Bool', bool: value });
 const empty = () => ({ kind: 'Empty' });
 const block = children => ({ kind: 'Block', children });
 const declaration = (type, options = {}) => ({ kind: 'Declaration', type, name: 'local', value: integer(1), ...options });
-const letValue = (value, options = {}) => ({ kind: 'Let', bindings: [{ name: 'x', value, ...options }], body: named('x') });
-const recordValue = (value, options = {}) => ({ kind: 'Record', bindings: [{ name: 'x', value, ...options }] });
-const conditional = (condition, yes, no) => ({ kind: 'If', condition, yes, no });
-const functionValue = (parameters, body, result = { type: 'Int' }) => ({ kind: 'Function', parameters, body, result });
-const functionType = (parameters = [], result = { type: 'Int' }) => ({ type: 'Function', parameters, result });
-const recordType = (fields = []) => ({ type: 'Record', fields });
-const listValue = (elements = [], trailing = false) => ({ kind: 'List', elements, trailing });
-const listType = (element = { type: 'Int' }) => ({ type: 'List', element });
 // Check resumed name prefixes with every precedence pair, independently reduced.
 const binaryLevels = { '=': 1, '||': 2, '&&': 3, '==': 4, '!=': 4, '<': 5, '>': 5, '<=': 5, '>=': 5,
   '+': 6, '-': 6, '*': 7, '/': 7, '%': 7 };
@@ -268,86 +187,6 @@ rendered('return', { kind: 'Return' });
 rendered('syntax-only context', block([{ kind: 'Break' }, { kind: 'Continue' }, { kind: 'Return', value: integer('2147483648') }]));
 rendered('strings survive multiple expressions', block(['first\0', '\xff\x80', 'last'].map(text =>
   ({ kind: 'Expression', value: { kind: 'Text', text } }))));
-rendered('let expression statements, initializers and returns', block([
-  { kind: 'Expression', value: letValue(integer(42)) },
-  declaration('Auto', { value: letValue({ kind: 'Text', text: 'retained\0\xff' }) }),
-  { kind: 'Return', value: letValue(named('unknown')) },
-]));
-rendered('let expressions in for headers', { kind: 'For', init: letValue(integer(0)),
-  condition: letValue(bool(true)), step: letValue(named('unknown')), body: empty() });
-rendered('let array lengths and switch labels', block([
-  declaration('Byte', { array: letValue(integer(3)) }),
-  { kind: 'Switch', selector: letValue(integer(1)), labels: [
-    { kind: 'Case', value: letValue(integer(1)), children: [{ kind: 'Break' }] },
-  ] },
-]));
-for (const type of Object.keys(typeValues)) rendered(`annotated return binding ${type}`, {
-  kind: 'Return', value: letValue(named('unknown'), { type, typeName: 'types::Item' }),
-});
-rendered('annotations in local initializers and for headers', block([
-  declaration('Auto', { value: letValue({ kind: 'Text', text: 'retained\0\xff' }, { type: 'String' }) }),
-  { kind: 'For', init: letValue(integer(0), { type: 'Int' }), condition: letValue(bool(true), { type: 'Bool' }),
-    step: letValue(named('unknown'), { type: 'Named', typeName: 'pkg::Step' }), body: empty() },
-]));
-rendered('records in initializers, calls and returns', block([
-  declaration('Auto', { value: recordValue({ kind: 'Text', text: 'retained\0\xff' }, { type: 'String' }) }),
-  { kind: 'Expression', value: { kind: 'Call', left: named('f'), arguments: [recordValue(integer(1)), recordValue(integer(2))] } },
-  { kind: 'Return', value: { kind: 'Field', left: recordValue(letValue(integer(42))), field: 'x' } },
-]));
-good('bare braces remain a legacy statement block', '{x=1;}', statement('Block', 0, 1, {
-  body: statement('Expression', 1, 1, { expression: expression('Assign', 2, 1, { op: 'Assign',
-    left: expression('Name', 1, 1), right: expression('Integer', 3, 1, { value: -1 }) }) }),
-}));
-good('parenthesized record expression statement', '({x=1;});', statement('Expression', 0, 1, {
-  expression: expression('Record', 1, 1, { left: expression('Binding', 2, 1, { left: expression('Integer', 4, 1, { value: -1 }) }) }),
-}));
-rendered('conditionals in initializers, loop conditions and returns', block([
-  declaration('Auto', { value: conditional(named('ready'), { kind: 'Text', text: 'yes\0\xff' }, { kind: 'Text', text: 'no\x80' }) }),
-  { kind: 'While', condition: conditional(named('ready'), bool(true), bool(false)), body: empty() },
-  { kind: 'Return', value: conditional(named('ready'), recordValue(integer(42)), letValue(integer(0))) },
-]));
-good('parenthesized conditional expression statement', '(if a then b else c);', statement('Expression', 0, 1, {
-  expression: expression('If', 1, 2, { left: expression('Name', 4, 1), right: expression('Branches', 6, 4, {
-    left: expression('Name', 11, 1), right: expression('Name', 18, 1),
-  }) }),
-}));
-good('conditional and legacy statement elses stay distinct', 'if(a)return if b then 1 else 2;else return 3;', statement('If', 0, 2, {
-  condition: expression('Name', 3, 1), body: statement('Return', 5, 6, { expression: expression('If', 12, 2, {
-    left: expression('Name', 15, 1), right: expression('Branches', 17, 4, {
-      left: expression('Integer', 22, 1, { value: -1 }), right: expression('Integer', 29, 1, { value: -2 }),
-    }),
-  }) }), other: statement('Return', 36, 6, { expression: expression('Integer', 43, 1, { value: -3 }) }),
-}));
-rendered('function expressions in declarations, statements and returns', block([
-  declaration('Auto', { value: functionValue([{ name: 'x', type: 'Named', typeName: 'types::Item' }], named('x'), { type: 'Named', typeName: 'types::Item' }) }),
-  { kind: 'Expression', value: functionValue([], { kind: 'Text', text: 'retained\0\xff' }, { type: 'String' }) },
-  { kind: 'Return', value: functionValue([{ name: 'x', type: 'Int' }], conditional(named('ready'), named('x'), integer(0))) },
-]));
-rendered('function types in record fields and higher-order signatures', block([
-  declaration('Auto', { value: recordValue(named('callback'), functionType([{ type: 'Named', typeName: 'pkg::Item' }], { type: 'Bool' })) }),
-  { kind: 'Return', value: functionValue([{ name: 'callback', ...functionType([{ type: 'Int' }]) }], named('callback'), functionType([{ type: 'Int' }])) },
-]));
-rendered('record types in bindings, value fields and function signatures', block([
-  declaration('Auto', { value: letValue(recordValue({ kind: 'Text', text: 'retained\0\xff' }), recordType([{ name: 'x', type: 'String' }])) }),
-  { kind: 'Expression', value: letValue(recordValue(named('unknown'), recordType()), recordType([{ name: 'x', ...recordType() }])) },
-  { kind: 'Return', value: functionValue([{ name: 'input', ...recordType([{ name: 'callback', ...functionType([], recordType()) }]) }],
-    named('input'), recordType([{ name: 'output', type: 'Named', typeName: 'types::Item' }])) },
-]));
-rendered('lists in statements, local initializers and returns', block([
-  { kind: 'Expression', value: listValue([integer(1), integer(2)], true) },
-  declaration('Auto', { value: listValue([{ kind: 'Text', text: 'retained\0\xff' }, listValue([recordValue(integer(42))])]) }),
-  { kind: 'Return', value: { kind: 'Index', left: listValue([letValue(integer(42)), conditional(named('ready'), listValue(), listValue([integer(0)]))]), right: integer(0) } },
-]));
-rendered('lists in legacy loop headers, switch labels and array lengths stay syntax only', block([
-  declaration('Byte', { array: listValue([integer(3)]) }),
-  { kind: 'For', init: listValue(), condition: listValue([bool(true)]), step: listValue([named('unknown')]), body: empty() },
-  { kind: 'Switch', selector: listValue([integer(1)]), labels: [{ kind: 'Case', value: listValue(), children: [{ kind: 'Break' }] }] },
-]));
-rendered('list types in local binding values, record fields and function signatures', block([
-  declaration('Auto', { value: letValue(listValue([{ kind: 'Text', text: 'retained\0\xff' }]), listType({ type: 'String' })) }),
-  { kind: 'Return', value: recordValue(functionValue([{ name: 'items', ...listType(recordType([{ name: 'value', type: 'Int' }])) }],
-    listValue([listValue([integer(42)])]), listType(listType())), functionType([listType(recordType([{ name: 'value', type: 'Int' }]))], listType(listType()))) },
-]));
 for (const type of ['Int', 'Bool', 'Byte', 'String', 'Void', 'Auto', 'Named']) {
   for (const immutable of [false, true]) for (const array of [null, integer(3)]) {
     rendered(`declaration ${type} ${immutable} ${!!array}`,
@@ -429,7 +268,7 @@ for (let index = 0; index < 96; ++index) rendered(`tree ${index}`, tree(3));
 const generatedStatements = fixtures.slice(generatedStart).flatMap(fixture =>
   flatten([fixture.tree], ['declaration', 'body', 'other', 'next']).nodes);
 const generatedExpressions = flatten(generatedStatements.flatMap(node =>
-  [node.expression, node.init, node.condition, node.step, node.typeName, node.array].filter(Boolean)), ['left', 'right', 'next']).nodes;
+  [node.expression, node.init, node.condition, node.step, node.typeName, node.array, node.rangeStart, node.rangeEnd].filter(Boolean)), ['left', 'right', 'next']).nodes;
 const generatedKinds = new Set(generatedExpressions.map(node => node.kind));
 for (const kind of ['Integer', 'Bool', 'Text', 'Name']) {
   assert.ok(generatedKinds.has(kind), `generated statement corpus must cover ${kind} leaves`);
@@ -453,19 +292,14 @@ for (const [input, error, marker] of [
   bad(input, error, start, length, error === 'Expression' ? 'ExpectedExpression' : 'None');
 }
 bad('', 'Expression', 0, 0, 'ExpectedExpression');
-bad('let x=42;', 'Expression', 9, 0, 'ExpectedIn');
-bad('type T=int;', 'Expression', 0, 4, 'ExpectedExpression');
 bad('int x;', 'ExpectedInitializer', 5);
 bad('T x;', 'ExpectedInitializer', 3);
 bad('for(int i;;);', 'ExpectedInitializer', 9);
 bad('const;', 'ExpectedType', 5);
 bad('const 1;', 'ExpectedType', 6);
-bad('const {f:int;} x=0;', 'ExpectedType', 6);
-bad('const [int] x=[];', 'ExpectedType', 6);
 bad('const int(1);', 'ExpectedName', 9);
 bad('int 1=2;', 'ExpectedName', 4);
-bad('ns::T local;', 'ExpectedInitializer', 11);
-bad('ns::T var;', 'ExpectedSemicolon', 6, 3);
+bad('ns::T var;', 'ExpectedInitializer', 9);
 bad('int x=;', 'Expression', 6, 1, 'ExpectedExpression');
 bad('int xs[];', 'Expression', 7, 1, 'ExpectedExpression');
 bad('int xs[2', 'ExpectedClose', 8, 0);
@@ -501,86 +335,6 @@ good('qualified type with trivia', spacedType, statement('Declaration', 0, 2, {
 }));
 bad('return @;', 'Expression', 7, 1, 'Lexical', 'UnsupportedCharacter');
 bad('{"old";"\\q";}', 'Expression', 7, 3, 'Lexical', 'UnsupportedEscape');
-for (const [input, marker, error, length] of [
-  ['return let x 1; in x;', '1', 'ExpectedAssign', 1],
-  ['let x=1 in x;', 'in', 'ExpectedSemicolon', 2],
-  ['{"retained";return let x=; in x;}', '; in', 'ExpectedExpression', 1],
-  ['{"retained";return let x:=1; in x;}', '=1', 'ExpectedType', 1],
-  ['return let x:ns::=1; in x;', '=1', 'ExpectedName', 1],
-  ['{"retained";return {x=1};}', '};}', 'ExpectedSemicolon', 1],
-  ['return {x:=1;};', '=1', 'ExpectedType', 1],
-  ['return if a 1 else 2;', '1', 'ExpectedThen', 1],
-  ['{"retained";return if a then "yes";}', ';}', 'ExpectedElse', 1],
-  ['return fn(x):int=>x;', ')', 'ExpectedColon', 1],
-  ['{"retained";return fn(x:int):int=>;}', ';}', 'ExpectedExpression', 1],
-  ['{"retained";return fn(f:fn(int,):int):int=>0;}', '):', 'ExpectedType', 1],
-  ['{"retained";return let x:{f:int}=0; in x;}', '}', 'ExpectedTypeSemicolon', 1],
-  ['return fn(x:{f:;}):int=>0;', ';}', 'ExpectedType', 1],
-  ['{"retained";return [1,,2];}', ',2', 'ExpectedExpression', 1],
-  ['return [1 2];', '2', 'ExpectedClose', 1],
-  ['{"retained";return let x:[]=[]; in x;}', ']', 'ExpectedType', 1],
-  ['return fn(x:[int,]):int=>0;', ',', 'ExpectedClose', 1],
-]) bad(input, 'Expression', input.indexOf(marker), length, error);
-const lexicalListType = '{"retained";return let x:[@]=[]; in x;}';
-bad(lexicalListType, 'Expression', lexicalListType.indexOf('@'), 1, 'Lexical', 'UnsupportedCharacter');
-const lexicalList = '{"retained";return [1,@];}';
-bad(lexicalList, 'Expression', lexicalList.indexOf('@'), 1, 'Lexical', 'UnsupportedCharacter');
-const lexicalRecordType = '{"retained";return fn(x:{f:@;}):int=>0;}';
-bad(lexicalRecordType, 'Expression', lexicalRecordType.indexOf('@'), 1, 'Lexical', 'UnsupportedCharacter');
-let returnLet = expression('Integer', 7 + 46 * 7, 1);
-for (let index = 45; index >= 0; --index) returnLet = expression('Let', 7 + index * 7, 3, { right: returnLet });
-good('maximum shared statement and let depth', 'return ' + 'let in '.repeat(46) + '0;',
-  statement('Return', 0, 6, { expression: returnLet }));
-bad('return ' + 'let in '.repeat(47) + '0;', 'TooDeep', 7 + 47 * 7, 1, 'TooDeep');
-let returnRecord = expression('Integer', 7 + 46 * 3, 1);
-for (let index = 45; index >= 0; --index) returnRecord = expression('Record', 7 + index * 3, 1, {
-  left: expression('Binding', 8 + index * 3, 1, { left: returnRecord }),
-});
-good('maximum shared statement and record depth', 'return ' + '{x='.repeat(46) + '0' + ';}'.repeat(46) + ';',
-  statement('Return', 0, 6, { expression: returnRecord }));
-bad('return ' + '{x='.repeat(47) + '0' + ';}'.repeat(47) + ';', 'TooDeep', 7 + 47 * 3, 1, 'TooDeep');
-let returnList = expression('Integer', 7 + 46, 1);
-for (let index = 45; index >= 0; --index) returnList = expression('List', 7 + index, 1, { left: returnList });
-good('maximum shared statement and list element depth', 'return ' + '['.repeat(46) + '0' + ']'.repeat(46) + ';',
-  statement('Return', 0, 6, { expression: returnList }));
-bad('return ' + '['.repeat(47) + '0' + ']'.repeat(47) + ';', 'TooDeep', 7 + 47, 1, 'TooDeep');
-let conditionalDepthInput = 'return ' + 'if a then '.repeat(46) + '0';
-let conditionalDepth = expression('Integer', conditionalDepthInput.length - 1, 1);
-for (let index = 45; index >= 0; --index) {
-  conditionalDepthInput += ' else ';
-  const no = expression('Integer', conditionalDepthInput.length, 1); conditionalDepthInput += '0';
-  conditionalDepth = expression('If', 7 + index * 10, 2, { left: expression('Name', 10 + index * 10, 1),
-    right: expression('Branches', 12 + index * 10, 4, { left: conditionalDepth, right: no }) });
-}
-good('maximum shared statement and conditional depth', conditionalDepthInput + ';', statement('Return', 0, 6, { expression: conditionalDepth }));
-bad('return ' + 'if a then '.repeat(47) + '0' + ' else 0'.repeat(47) + ';', 'TooDeep', 7 + 46 * 10 + 3, 1, 'TooDeep');
-let functionDepth = expression('Integer', 7 + 46 * 10, 1);
-for (let index = 45; index >= 0; --index) functionDepth = expression('Function', 7 + index * 10, 2, { right: expression('Signature', 11 + index * 10, 1, {
-  left: expression('Type', 12 + index * 10, 3, { value: typeValues.Int }), right: functionDepth,
-}) });
-good('maximum shared statement and function depth', 'return ' + 'fn():int=>'.repeat(46) + '0;', statement('Return', 0, 6, { expression: functionDepth }));
-bad('return ' + 'fn():int=>'.repeat(47) + '0;', 'TooDeep', 7 + 47 * 10, 1, 'TooDeep');
-let deepFunctionType = { type: 'Int' };
-for (let index = 0; index < 46; ++index) deepFunctionType = functionType([], deepFunctionType);
-rendered('maximum shared statement and function-type depth', { kind: 'Return', value: functionValue([], integer(0), deepFunctionType) });
-rendered('function-type depth overflow after statement', { kind: 'Return', value: functionValue([], integer(0), functionType([], deepFunctionType)) });
-const typeDepthOverflow = fixtures.pop();
-let failingType = typeDepthOverflow.tree.expression.right.left; while (failingType.right.value === 8) failingType = failingType.right;
-bad(typeDepthOverflow.input, 'TooDeep', failingType.start, 2, 'TooDeep');
-let deepRecordType = { type: 'Int' };
-for (let index = 0; index < 46; ++index) deepRecordType = recordType([{ name: 'f', ...deepRecordType }]);
-rendered('maximum shared statement and record-type depth', { kind: 'Return', value: functionValue([], integer(0), deepRecordType) });
-rendered('record-type depth overflow after statement', { kind: 'Return', value: functionValue([], integer(0), recordType([{ name: 'f', ...deepRecordType }])) });
-const recordTypeDepthOverflow = fixtures.pop(); let failingRecordType = recordTypeDepthOverflow.tree.expression.right.left;
-while (failingRecordType.left.left.value === 9) failingRecordType = failingRecordType.left.left;
-bad(recordTypeDepthOverflow.input, 'TooDeep', failingRecordType.start, 1, 'TooDeep');
-let deepListType = { type: 'Int' };
-for (let index = 0; index < 46; ++index) deepListType = listType(deepListType);
-rendered('maximum shared statement and list-type depth', { kind: 'Return', value: functionValue([], integer(0), deepListType) });
-rendered('list-type depth overflow after statement', { kind: 'Return', value: functionValue([], integer(0), listType(deepListType)) });
-const listTypeDepthOverflow = fixtures.pop(); let failingListType = listTypeDepthOverflow.tree.expression.right.left;
-while (failingListType.left.value === 10) failingListType = failingListType.left;
-bad(listTypeDepthOverflow.input, 'TooDeep', failingListType.start, 1, 'TooDeep');
 let deep = statement('Empty', 47, 1);
 for (let index = 46; index >= 0; --index) deep = statement('Block', index, 1, { body: deep });
 good('maximum statement depth', '{'.repeat(47) + ';' + '}'.repeat(47), deep);
@@ -608,30 +362,6 @@ let large = expression('Name', 0, 1);
 for (let index = 0; index < 2047; ++index) large = expression('Postfix', index * 2 + 1, 2, { op: 'Increment', left: large });
 good('full shared expression arena', 'x' + '++'.repeat(2047) + ';', statement('Expression', 0, 1, { expression: large }));
 bad('x' + '++'.repeat(2048) + ';', 'Expression', 4095, 2, 'TooManyNodes');
-const fullRecordTypeBody = [
-  { kind: 'Expression', value: { kind: 'Text', text: 'retained\0\xff' } },
-  { kind: 'Return', value: letValue(integer(0), recordType(Array.from({ length: 1021 }, () => ({ name: 'f', type: 'Int' })))) },
-];
-rendered('record types fill the shared expression arena after strings', block(fullRecordTypeBody));
-rendered('record types exhaust the arena in a later statement', block([...fullRecordTypeBody, { kind: 'Return', value: named('missing') }]));
-const recordTypeArenaOverflow = fixtures.pop(), failedReturn = recordTypeArenaOverflow.tree.body.next.next;
-bad(recordTypeArenaOverflow.input, 'Expression', failedReturn.expression.start, failedReturn.expression.length, 'TooManyNodes');
-const fullListBody = [
-  { kind: 'Expression', value: { kind: 'Text', text: 'retained\0\xff' } },
-  { kind: 'Return', value: listValue(Array.from({ length: 2046 }, () => integer(0))) },
-];
-rendered('lists fill the shared expression arena after strings', block(fullListBody));
-rendered('list root allocation overflow in a later statement', block([...fullListBody, { kind: 'Return', value: listValue() }]));
-const listRootOverflow = fixtures.pop(), failedList = listRootOverflow.tree.body.next.next.expression;
-bad(listRootOverflow.input, 'Expression', failedList.start, 1, 'TooManyNodes');
-const fullListTypeBody = [
-  { kind: 'Expression', value: { kind: 'Text', text: 'retained\0\xff' } },
-  { kind: 'Return', value: letValue(integer(0), functionType(Array.from({ length: 1020 }, () => listType()), listType())) },
-];
-rendered('list types fill the shared expression arena after strings', block(fullListTypeBody));
-rendered('list-type arena overflow in a later statement', block([...fullListTypeBody, { kind: 'Return', value: listValue() }]));
-const listTypeArenaOverflow = fixtures.pop(), laterList = listTypeArenaOverflow.tree.body.next.next.expression;
-bad(listTypeArenaOverflow.input, 'Expression', laterList.start, 1, 'TooManyNodes');
 let declarations = statement('Block', 0, 1), previous = null;
 for (let index = 0; index < 1023; ++index) {
   const start = 1 + index * 8;
@@ -640,7 +370,10 @@ for (let index = 0; index < 1023; ++index) {
   if (previous) previous.next = node; else declarations.body = node;
   previous = node;
 }
-good('maximum declaration arena', '{' + 'int x=0;'.repeat(1023) + '}', declarations);
+// Replay is covered by smaller fixtures; two replay passes over the
+// maximum declaration arena exceed the VM's 10-million-instruction
+// budget, so this fixture parses once per VM invocation.
+good('maximum declaration arena', '{' + 'int x=0;'.repeat(1023) + '}', declarations, { passes: 1 });
 bad('{' + 'int x=0;'.repeat(1024) + '}', 'TooManyNodes', 8185, 3);
 bad('{' + 'ns::T x=0;'.repeat(683) + '}', 'Expression', 6829, 1, 'TooManyNodes');
 let mixedDeclaration = statement('Declaration', 46, 1, { declaredType: 'Named', nameStart: 48, nameLength: 1,
@@ -650,6 +383,18 @@ good('maximum declaration depth', '{'.repeat(46) + 'T x=1;' + '}'.repeat(46), mi
 bad('{'.repeat(47) + 'T x=1;' + '}'.repeat(47), 'TooDeep', 51, 1, 'TooDeep');
 bad('{'.repeat(47) + 'int(1);' + '}'.repeat(47), 'TooDeep', 47, 3, 'TooDeep');
 bad('{'.repeat(47) + 'ns::f();' + '}'.repeat(47), 'TooDeep', 47, 2, 'TooDeep');
+// Legacy statement mode has no Nix bodies: ranges and ': do' loops stay
+// C-style only, so the existing errors below must not change. Standalone
+// legacy mode also maps the var keyword token to a name (bootstrap
+// compatibility), so `var x = 1;` is a Named declaration there; replacement
+// grammar hosts (bindings C bodies) reject var statements instead.
+good('legacy var keyword is a type name', 'var x = 1;', statement('Declaration', 0, 3, {
+  declaredType: 'Named', typeName: expression('Name', 0, 3), nameStart: 4, nameLength: 1,
+  expression: expression('Integer', 8, 1, { value: -1 }),
+}));
+bad('for i in 0..3: do {}', 'ExpectedOpen', 4, 1);
+bad('while ready: do {}', 'ExpectedOpen', 6, 5);
+bad('while(ready): do {}', 'Expression', 12, 1, 'ExpectedExpression');
 
 function flatten(roots, links) {
   const nodes = [], ids = new Map(), pending = [...roots].reverse();
@@ -676,11 +421,13 @@ bool invalid(int id) {
         node.line == 0 && node.column == 0 && node.expression == -1 && node.init == -1 && node.condition == -1 &&
         node.step == -1 && node.body == -1 && node.other == -1 && node.next == -1 &&
         node.declared_type == statements::type_kind::Invalid && node.type_name == -1 && node.name_start == 0 &&
-        node.name_length == 0 && !node.immutable && node.array == -1 && node.declaration == -1;
+        node.name_length == 0 && !node.immutable && node.array == -1 && node.declaration == -1 &&
+        node.range_start == -1 && node.range_end == -1;
 }
 bool check_s(int index, int kind, int start, int length, int line, int column,
              int expression, int init, int condition, int step, int body, int other, int next,
-             int declared_type, int type_name, int name_start, int name_length, bool immutable, int array, int declaration) {
+             int declared_type, int type_name, int name_start, int name_length, bool immutable, int array, int declaration,
+             int range_start, int range_end) {
     int id = sids[index];
     if (id < 0 || id >= statements::node_count() || sseen[id]) return false;
     sseen[id] = true;
@@ -697,6 +444,8 @@ bool check_s(int index, int kind, int start, int length, int line, int column,
     if (type_name == -1) { if (node.type_name != -1) return false; } else eids[type_name] = node.type_name;
     if (array == -1) { if (node.array != -1) return false; } else eids[array] = node.array;
     if (declaration == -1) { if (node.declaration != -1) return false; } else sids[declaration] = node.declaration;
+    if (range_start == -1) { if (node.range_start != -1) return false; } else eids[range_start] = node.range_start;
+    if (range_end == -1) { if (node.range_end != -1) return false; } else eids[range_end] = node.range_end;
     return true;
 }
 bool check_e(int index, int kind, int op, int start, int length, int line, int column,
@@ -752,7 +501,7 @@ function runBatch(batch) {
             error.line != ${at.line} || error.column != ${at.column}) return false;`;
     } else {
       const s = flatten([fixture.tree], ['declaration', 'body', 'other', 'next']);
-      const e = flatten(s.nodes.flatMap(node => [node.expression, node.init, node.condition, node.step, node.typeName, node.array].filter(Boolean)), ['left', 'right', 'next']);
+      const e = flatten(s.nodes.flatMap(node => [node.expression, node.init, node.condition, node.step, node.typeName, node.array, node.rangeStart, node.rangeEnd].filter(Boolean)), ['left', 'right', 'next']);
       const chunks = [];
       const assertions = [
         ...s.nodes.map((node, id) => {
@@ -760,7 +509,7 @@ function runBatch(batch) {
           return `if (!check_s(${id},statements::kind::${node.kind},${node.start},${node.length},${at.line},${at.column},
             ${[node.expression, node.init, node.condition, node.step].map(value => e.ids.get(value) ?? -1).join(',')},
             ${[node.body, node.other, node.next].map(value => s.ids.get(value) ?? -1).join(',')},
-            statements::type_kind::${node.declaredType},${e.ids.get(node.typeName) ?? -1},${node.nameStart},${node.nameLength},${node.immutable},${e.ids.get(node.array) ?? -1},${s.ids.get(node.declaration) ?? -1})) return false;`;
+            statements::type_kind::${node.declaredType},${e.ids.get(node.typeName) ?? -1},${node.nameStart},${node.nameLength},${node.immutable},${e.ids.get(node.array) ?? -1},${s.ids.get(node.declaration) ?? -1},${e.ids.get(node.rangeStart) ?? -1},${e.ids.get(node.rangeEnd) ?? -1})) return false;`;
         }),
         ...e.nodes.map((node, id) => {
           const at = position(fixture.input, node.start);
@@ -783,10 +532,10 @@ function runBatch(batch) {
         statements::Diagnostic error = statements::diagnostic();
         if (error.kind != statements::Error::None || error.expression != expressions::Error::None || error.lexical != lexer::Error::None ||
             error.start != 0 || error.length != 0 || error.line != 1 || error.column != 1) return false;`;
-      statementChecks += s.nodes.length * 4; expressionChecks += e.nodes.length * 4;
+      statementChecks += s.nodes.length * 2 * (fixture.passes ?? 2); expressionChecks += e.nodes.length * 2 * (fixture.passes ?? 2);
     }
     functions.push(`bool case_${index}(){if (!load(${quote(fixture.input)})) return false;
-      for (int pass = 0; pass < 2; pass++){${checks}}return !lexer::append(byte(32));}`);
+      for (int pass = 0; pass < ${fixture.passes ?? 2}; pass++){${checks}}return !lexer::append(byte(32));}`);
     cases.push(`if (!case_${index}()) return ${index + 1};`);
   }
   const source = resolve(work, 'main.l'), output = resolve(work, 'model.lbc');
@@ -819,28 +568,6 @@ for (const [input, status, error] of [
   ['{ ns::Pair p = ns::Pair{1,2}; const byte bytes[3]; for(int i=0;i<3;i++) p.x=i; }', 0, ''],
   ['{ int(1); byte(2); ns::call(); ns::Type value=seed; }', 0, ''],
   ['break;', 0, ''], ['if(1)return unknown;', 0, ''],
-  ['{ auto result=let x=42; in x; return let in result; }', 0, ''],
-  ['return let answer:int=42; in answer;', 0, ''],
-  ['{ auto value={answer:int=42;}; return value.answer; }', 0, ''],
-  ['({answer=42;});', 0, ''],
-  ['if(a)return if b then 1 else 2;else return 3;', 0, ''],
-  ['(if a then b else c);', 0, ''],
-  ['if a then b else c;', 65, 'statement:1:4: error: expected opening delimiter\n'],
-  ['return if a then b;', 65, "statement:1:19: error: expected 'else' after conditional branch\n"],
-  ['{ auto inc=fn(x:int):int=>x+1; return inc(41); }', 0, ''],
-  ['fn():int=>42;', 0, ''],
-  ['return fn(f:fn(int):int,x:int):int=>f(x);', 0, ''],
-  ['return let x:{answer:int;}={answer=42;}; in x.answer;', 0, ''],
-  ['return fn(x:{value:int;}):{value:int;}=>x;', 0, ''],
-  ['let x:{f:int}=0; in x;', 65, "statement:1:13: error: expected ';' after type field\n"],
-  ['[1,2,];', 0, ''], ['{ auto values=[1,2]; return values[0]; }', 0, ''],
-  ['return let values:[int]=[20,22]; in values[0]+values[1];', 0, ''],
-  ['fn(xs:[int]):[int]=>xs;', 0, ''],
-  ['let x:[]=[]; in x;', 65, 'statement:1:8: error: expected type\n'],
-  ['return [1 2];', 65, 'statement:1:11: error: expected closing delimiter\n'],
-  ['return {x=1};', 65, "statement:1:12: error: expected ';' after binding\n"],
-  ['let x:=1; in x;', 65, 'statement:1:7: error: expected type\n'],
-  ['let x=1 in x;', 65, "statement:1:9: error: expected ';' after binding\n"],
   ['', 65, 'statement:1:1: error: expected expression\n'],
   ['{', 65, 'statement:1:2: error: expected closing delimiter\n'],
   ['if true;', 65, 'statement:1:4: error: expected opening delimiter\n'],
@@ -852,6 +579,9 @@ for (const [input, status, error] of [
   ['@;', 65, 'statement:1:1: error: unsupported character in Stage 0 source\n'],
   ['{'.repeat(48) + ';' + '}'.repeat(48), 65, 'statement:1:49: error: syntax nesting exceeds 48\n'],
   ['{' + ';'.repeat(1024) + '}', 65, 'statement:1:1025: error: statement exceeds 1024 AST nodes\n'],
+  ['for i in 0..3: do {}', 65, 'statement:1:5: error: expected opening delimiter\n'],
+  ['while ready: do {}', 65, 'statement:1:7: error: expected opening delimiter\n'],
+  ['while(ready): do {}', 65, 'statement:1:13: error: expected expression\n'],
   ['int x;', 65, 'statement:1:6: error: local scalar declarations require an initializer\n'],
   ['const;', 65, 'statement:1:6: error: expected local declaration type\n'],
   ['int 1=2;', 65, 'statement:1:5: error: expected variable name\n'],

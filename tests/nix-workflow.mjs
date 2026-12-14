@@ -32,17 +32,6 @@ function attrsetAt(text, start) {
   ok(close !== -1, 'flake.nix must balance braces');
   return text.slice(open, close + 1);
 }
-function enclosingAttrset(text, index) {
-  let depth = 0;
-  for (let i = index; i >= 0; --i) {
-    if (text[i] === '}') ++depth;
-    else if (text[i] === '{') {
-      if (depth === 0) return attrsetAt(text, i);
-      --depth;
-    }
-  }
-  return null;
-}
 function lastIndex(text, pattern) {
   const re = new RegExp(pattern.source, pattern.flags.includes('g') ? pattern.flags : `${pattern.flags}g`);
   let found = -1, m;
@@ -58,18 +47,22 @@ const checksAt = lastIndex(flake, /\bchecks\s*=/g);
 const checksOutput = flake.slice(checksAt, flake.indexOf(';', checksAt) + 1);
 
 match(packages, /\blpkg\s*=/, 'packages must expose .#lpkg');
+match(packages, /\bdefault\s*=\s*env\.compiler\s*;/, 'default package must remain the Stage 0 compiler');
+match(packages, /\bl-stage0\s*=\s*env\.compiler\s*;/, '.#l-stage0 must expose the same compiler');
+const defaultAppAt = apps.search(/\bdefault\s*=/);
+ok(defaultAppAt !== -1, 'apps must retain the default Stage 0 app');
+match(attrsetAt(apps, defaultAppAt), /\bprogram\s*=\s*"[^"]*\/bin\/l"/, 'default app must run the installed bin/l');
 const appAt = apps.search(/\blpkg\s*=/);
 ok(appAt !== -1, 'apps must expose .#apps.lpkg');
-const app = enclosingAttrset(apps, appAt + 'lpkg'.length);
-ok(app, 'apps.lpkg must be an attribute set');
+const app = attrsetAt(apps, appAt);
 match(app, /\btype\s*=\s*"app"/, 'apps.lpkg must declare type = "app"');
 match(app, /\bprogram\s*=\s*"[^"]*\/bin\/lpkg"/, 'apps.lpkg program must call the installed bin/lpkg');
 noMatch(app, /\.\/|\bbootstrap\b|\bbuild\//, 'apps.lpkg must not call the source tree at runtime');
 match(envChecks, /\blpkg\s*=/, 'checks must expose checks.lpkg');
 match(checksOutput, /\benv\.checks\b/, 'top-level checks must pass through the per-system checks');
 
-// `nix flake check` must keep its format and workflow checks enabled.
-for (const name of ['format', 'workflow']) {
+// `nix flake check` must keep the original compiler checks enabled.
+for (const name of ['test', 'coverage', 'sanitize', 'format', 'workflow']) {
   match(envChecks, new RegExp(`\\n\\s*${name}\\s*=`), `checks.${name} must remain enabled`);
 }
 match(workflow, /\bnix flake check\b/, 'CI must run nix flake check');

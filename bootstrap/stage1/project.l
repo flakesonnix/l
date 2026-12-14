@@ -2,8 +2,8 @@
 // against explicit roots and supplies immutable source snapshots over stdio.
 module l.compiler.project;
 
-import l.compiler.lexer as lexer;
-import l.compiler.headers as headers;
+import l.compiler.provisional.lexer as lexer;
+import l.compiler.provisional.headers as headers;
 import std.io as io;
 
 const int max_modules = 256;

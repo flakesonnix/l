@@ -59,7 +59,7 @@ enum {
     TK_MODULE, TK_EQ, TK_NE, TK_LE, TK_GE, TK_AND, TK_OR, TK_INC, TK_DEC,
     TK_BREAK, TK_CONTINUE, TK_SWITCH, TK_CASE, TK_DEFAULT,
     TK_IMPORT, TK_AS, TK_PUB, TK_NAMESPACE, TK_SCOPE, TK_STATIC, TK_USING, TK_STRUCT, TK_ENUM, TK_BYTE,
-    TK_STRING, TK_EXTERN, TK_TEXT
+    TK_STRING, TK_EXTERN, TK_TEXT, TK_LET, TK_IN, TK_VAR, TK_THEN, TK_ARROW, TK_RANGE
 };
 
 typedef struct Expr Expr;
@@ -77,9 +77,14 @@ typedef struct TypeAlias TypeAlias;
 typedef struct Struct Struct;
 typedef struct Field Field;
 typedef struct Enum Enum;
-struct ExprList { Expr *value; ExprList *next; };
+struct ExprList {
+    Expr *value;
+    ExprList *next;
+    Token name; /* Named initializer label; empty for call/positional arguments. */
+    uint32_t field; /* Resolved declaration index, without reordering evaluation. */
+};
 struct SwitchCase { Token token; int32_t value; bool is_default; Expr *expr; Stmt *body; SwitchCase *next; };
-typedef enum { EX_INT, EX_BOOL, EX_NAME, EX_UNARY, EX_BINARY, EX_ASSIGN, EX_CALL, EX_POSTFIX, EX_INDEX, EX_GLOBAL, EX_STRUCT, EX_FIELD, EX_CONVERT, EX_STRING, EX_LENGTH, EX_STRING_INDEX } ExprKind;
+typedef enum { EX_INT, EX_BOOL, EX_NAME, EX_UNARY, EX_BINARY, EX_ASSIGN, EX_CALL, EX_POSTFIX, EX_INDEX, EX_GLOBAL, EX_STRUCT, EX_FIELD, EX_CONVERT, EX_STRING, EX_LENGTH, EX_STRING_INDEX, EX_LET, EX_CONDITIONAL } ExprKind;
 struct Expr {
     ExprKind kind;
     Token token;
@@ -91,6 +96,9 @@ struct Expr {
     Expr *left, *right;
     ExprList *args;
     Global *global;
+    Decl *bindings; /* EX_LET owns sequential declarations; right is its body. */
+    Expr *condition; /* EX_CONDITIONAL: left/right are the selected alternatives. */
+    bool named; /* EX_STRUCT initializer spelling; not serialized. */
 };
 struct Decl { Token name, type_name; Type type; bool immutable; uint32_t slot; uint32_t array; Expr *value, *length; Decl *next; };
 typedef enum { IN_NONE, IN_READ_BYTE, IN_WRITE_BYTE, IN_WRITE_STRING, IN_WRITE_ERROR } Intrinsic;
@@ -117,12 +125,13 @@ struct Function {
     Function *next;
     Intrinsic intrinsic;
     bool is_extern;
+    bool separate_signature; /* Parameter names belong to the later definition; not serialized. */
 };
 struct Global {
     Token name, scope, type_name;
     Module *module;
     Type type;
-    bool exported, is_static;
+    bool exported, is_static, name_first; /* Migration spelling; not serialized. */
     Expr *value, *length;
     uint32_t array;
     int32_t integer;
@@ -142,7 +151,7 @@ struct Field { Token name, type_name; Type type; Field *next; };
 struct Struct {
     Token name, scope;
     Module *module;
-    bool exported;
+    bool exported, is_record; /* Declaration spelling; not serialized. */
     uint32_t symbol, field_count;
     Field *fields;
     Struct *next;

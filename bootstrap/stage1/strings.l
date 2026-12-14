@@ -2,8 +2,8 @@
 // module, so only the pool and its handles survive into the next module.
 module l.compiler.strings;
 
-import l.compiler.lexer as lexer;
-import l.compiler.expressions as expressions;
+import l.compiler.provisional.lexer as lexer;
+import l.compiler.provisional.expressions as expressions;
 import l.compiler.diagnostics as diag;
 
 const int max_entries = 1024;

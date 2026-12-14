@@ -1,66 +1,166 @@
-# Stage 1
+# Stage 1: L-written tools
 
-Stage 0 builds these L programs as bytecode 1.9. Five drivers check syntax
-without running the input. The [compiler](#executable-slice) checks types
-and emits bytecode for a smaller subset. Stage 1 is not self-hosted.
+Stage 0 compiles these tools to **1.9 bytecode** and runs them. The six syntax
+drivers turn input into tokens and syntax nodes, not executable programs.
+The [experimental compiler](#executable-slice) takes a different input grammar
+and emits bytecode. Neither path is self-hosted.
+
+The legacy file parser handles headers, functions, aliases, constants, static
+storage and namespaces. The replacement binding parser adds name-first forms,
+enums, C-style structs and static/extern declarations. These parsers do not
+perform semantic checking or code generation.
 
 ## Source syntax status
 
-The drivers themselves use Stage 0's C-like syntax. Stage 1 input also accepts
-provisional [let/in](#letin-expressions), [record](#record-expressions),
-[list](#list-expressions) and [conditional](#conditional-expressions)
-expressions, typed [function expressions](#function-expressions) with nested
-[function](#function-types), [record](#record-types) and [list](#list-types)
-annotations, and provisional [file bindings](#provisional-file-bindings) and
-[type declarations](#provisional-type-declarations) in module/namespace files.
-See the [supported subset](../../README.md#supported-stage-1-subset) for
-what can run.
+Unless a section says replacement syntax, it describes **legacy bootstrap syntax**.
+The implementation sources still use that spelling. The
+[experimental compiler's input](#executable-slice) is documented separately.
+The L replacement driver
+keeps C-style functions/control flow and adds selected Nix-inspired bindings and
+expressions, including syntax-only `do` bodies with `var` locals and Nix loops.
+The replacement driver rejects experimental `fn`/`let`/`type` declarations
+and `=>` definitions; name-first records, aliases,
+namespaces and enums are in. C-style structs remain the second aggregate spelling.
+This is a source migration in progress, not two permanent user grammars.
 
-Stage 1 reserves `let`, `in`, `then`, `fn`, `type`, `do` and `var`; Stage 0
-treats them as identifiers. The grammar is not final. The parser's AST is
-internal and is not serialized.
+The C compiler and the replacement binding driver accept typed Nix-style
+expression-bodied functions and application:
+`add : int -> int -> int; add = a: b: a + b;`, called as `add 20 22`.
+These are complete direct calls, not curried functions or closures. Keep
+three categories separate for the imperative forms below:
+
+- **Stage 0-supported:** the C compiler executes `do { ... }` bodies,
+  name-first `var` locals, half-open `for i in a..b: do { ... }` ranges and
+  `while cond: do { ... }` loops.
+- **Stage 1-recognized:** the binding driver records those forms
+  syntactically, under the contracts below.
+- **Not implemented by the replacement driver:** name resolution, type checking,
+  evaluation, lowering and code generation for them. The range bounds are
+  intended to be evaluated once, left to right, and iterated half-open;
+  that is future lowering/semantics, not parser behavior.
+
+The executable stack through **#37 is already merged** at `e2ca42a3`, but that work
+is in the **C frontend**, not these L modules:
+
+| Operation | Stage 0 C compiler | L-written syntax drivers |
+| --- | --- | --- |
+| Parse supported replacement forms | Yes | Yes, with the contracts below |
+| Resolve imports, names, types and visibility | Yes | No |
+| Evaluate constants, allocate input storage and generate code | Yes | No |
+| Run the supplied program | Yes | No; successful syntax checks return 0 |
+
+Stage 0 supports scalar and nominal aggregate `let`/conditional values, int/bool
+name-first constants, transparent primitive aliases, reopened namespaces, checked
+nominal enums and named-field value records. Record values run in written field
+order. Value expressions accept int/bool/byte/string/enums and records/structs, not void or
+whole-array results, and remain runtime-only. Aggregates use existing by-value
+slots and branch temporaries, not references to lexical cells. This extends the
+merged #37 snapshot. The L parser contracts below were later extended by
+PR #62 (separate-signature expression bodies) and #63 (`do`
+bodies, `var` locals, range loops and Nix-style `while`).
+Aggregate globals, aggregate arrays and nested aggregate fields are still
+unsupported. The [executable contract](../../README.md#first-executable-replacement-subset)
+has the details; this file documents how the parsers record syntax.
+
+The C parser treats `alias` and `record` as contextual words. The L replacement
+parser has its own keyword handling, described below. Do not infer identical
+lexical rules just because the spellings look the same.
+
+Static typing, eager left-to-right evaluation and the
+[module rules](../../spec/module-system-v0.1.1.md) stay intact. Nix-like syntax
+does not imply lazy or dynamic semantics. These ASTs are provisional in-memory
+contracts, not serialized formats or compatibility promises. Bytecode stays
+**1.9**. Adding enum/struct declarations to the legacy file parser remains
+deferred behind replacement work; Stage 0 already supports them.
 
 ## Build and run
 
-The first five drivers read stdin through EOF. They are silent on success
-(0), report input errors on stderr (65), and trap on stream errors (70).
-
-| Source in `bootstrap/stage1/` | Artifact in `build/` | Input |
-| --- | --- | --- |
-| `main.l` | `stage1-lexer.lbc` | Any lexically valid token stream; no grammar check. |
-| `expression_main.l` | `stage1-expression.lbc` | Exactly one expression, without a trailing semicolon. |
-| `statement_main.l` | `stage1-statement.lbc` | Exactly one statement or block, including local declarations. |
-| `header_main.l` | `stage1-header.lbc` | A module declaration and imports only, without a body. |
-| `function_main.l` | `stage1-function.lbc` | A file with headers, functions, externs, aliases, constants, static storage, namespaces and provisional `let`/`type` declarations; no structs or enums. |
-| `compiler_main.l` | `stage1-compiler-driver.lbc` | One module with `pub let main = fn(): int => …;` and optional functions, scalar values and types; writes 1.9 bytecode to stdout. |
-| `compile_project.mjs` + `project_main.l` | `stage1-project-driver.lbc` | An entry module and reachable imports from an explicit package manifest; writes 1.9 bytecode to stdout. |
+For the syntax drivers, run from the repository root:
 
 ```sh
+make
 make stage1
-printf 'let n: int = 42; in n' | ./build/l run build/stage1-expression.lbc
+./build/l run build/stage1-lexer.lbc < examples/answer.l
+./build/l run build/stage1-lexer.lbc < bootstrap/stage1/lexer.l
+printf 'a = f(1, 2) + -3' | ./build/l run build/stage1-expression.lbc
+printf '{ int sum=0; for(int i=0;i<3;i++) sum=sum+i; return sum; }' | ./build/l run build/stage1-statement.lbc
+printf 'module app.main; import std.io; import app.types::{Pair as P,};' | ./build/l run build/stage1-header.lbc
 ./build/l run build/stage1-function.lbc < examples/answer.l
-./build/l run build/stage1-compiler-driver.lbc < examples/new_syntax_answer.l > build/new-answer.lbc
-./build/l run build/new-answer.lbc  # exits 42
+printf 'module app.main; pub using Count=int; namespace math{pub Count answer(){return 42;}}' | ./build/l run build/stage1-function.lbc
+printf 'module app.data; pub const int answer=42; namespace buffers{static byte data[8];}' | ./build/l run build/stage1-function.lbc
+printf 'module app.main; int main(){return let value:int=42; in value;}' | ./build/l run build/stage1-binding.lbc
+node tests/stage1.mjs ./build/l
+node tests/stage1-expressions.mjs ./build/l
+node tests/stage1-statements.mjs ./build/l
+node tests/stage1-headers.mjs ./build/l
+node tests/stage1-functions.mjs ./build/l
+node tests/stage1-bindings.mjs ./build/l
 ```
 
-To run a driver from source:
+Alternatively run the driver directly from source:
 
 ```sh
 ./build/l run bootstrap/stage1/main.l \
   --manifest bootstrap/stage1/package.json < examples/answer.l
 ```
 
-The manifest describes the driver, not the input program. Syntax drivers
-do not follow input imports or check names or types: `1 + true` parses as
-an expression, and `break;` parses even outside a loop.
+The lexer driver reads raw stdin bytes. On success it says nothing and returns 0.
+Lexical errors and input overflow print a diagnostic to stderr and return 65;
+reported stream errors trap with 70. `module missing; return` intentionally passes:
+the tokens are fine, even though this is not a valid program. This driver does not
+resolve modules or check grammar, types or an entry point.
 
-The Nix package installs the driver sources and stdlib under `share/l/`.
-`make test` builds its own fixtures; it does not require `make stage1`.
+The separate expression driver accepts exactly one expression, without a trailing
+semicolon. It also produces no output on success (0), reports syntax/input-limit
+errors on stderr (65), and retains stream-trap behavior (70). Run it from source
+with `bootstrap/stage1/expression_main.l` and the same manifest. It does **not**
+evaluate expressions, resolve names or check types: `1 + true`, `unknown(42)` and
+the boundary magnitude `2147483648` are syntactically accepted. The later semantic
+checker must enforce the integer boundary's use under unary minus, as Stage 0 does.
+
+The statement driver (`bootstrap/stage1/statement_main.l`, with the same manifest)
+checks exactly one statement or block. It uses the same 0/65/70 success, diagnostic
+and stream-trap conventions. Blocks, expression/empty statements, `if`/`else`,
+`while`, `for`, `return`, `break`, `continue`, and `switch` labels are supported.
+Local scalar/array declarations are supported, including declaration initializers
+in `for` headers. Statement sequences must be wrapped in a block; full source files
+with modules/functions are not accepted.
+
+Keep the syntax/semantics boundary in mind: `break;` outside a loop, non-bool
+conditions, unknown names and duplicate switch labels can all parse. Input loops
+and calls are **never executed** by the driver.
+
+The header driver (`bootstrap/stage1/header_main.l`, with the same manifest)
+checks a module declaration followed by zero or more imports and EOF. It uses the
+same 0/65/70 conventions. Dotted paths, module aliases, selective imports, qualified
+selected names, selective aliases and optional trailing selection commas follow
+the existing Stage 0 grammar and the normative module specification. Empty
+selection lists and wildcard imports are rejected. Top-level bodies are rejected
+as trailing input: this driver does **not** check complete source files.
+
+The function-file driver (`bootstrap/stage1/function_main.l`, with the same
+manifest) accepts a module/import header followed by function definitions,
+`extern` declarations, aliases, module constants, static scalar/array declarations
+or namespaces containing those declarations, then EOF.
+Empty files after the header and empty namespaces are accepted.
+`pub`, primitive/qualified result
+and parameter types, and optional `const` parameters use existing Stage 0 syntax.
+Arrays/default initializers/trailing commas are not supported in parameter lists;
+non-extern functions require block bodies. Structs and enums
+are not supported by this slice, including inside namespaces. The driver uses the same
+0/65/70 conventions and never invokes the input's `main`, follows its imports,
+executes its bodies, or requires a semantic entry point. The example above checks
+`answer.l`'s syntax and returns 0, not its program result.
+
+The manifest explicitly registers the `l.compiler` and `std` roots and the compiler
+package's direct standard-library dependency. Nothing is implicitly searched.
+The Nix package installs this directory under `share/l/bootstrap/stage1/`, together
+with the stdlib at the relative location required by its manifest.
 
 ## Current scanner contract
 
-`lexer.l` is an internal, single-scanner module, not a new standard-library API.
-Its declarations use the existing module, enum, struct and static-array syntax.
+`lexer.l` owns one scanner. It is a compiler internal, not a standard-library API.
+Its implementation uses the existing module, enum, struct and static-array syntax.
 
 - `reset()` discards the logical input and opens a fresh load phase.
 - `append(byte)` accepts bytes until the 65535-byte capacity is reached. It returns
@@ -88,26 +188,34 @@ Integer magnitudes are stored as **minus the written decimal value**, allowing
 Signs are separate tokens. The later semantic checker must decide where that boundary
 magnitude is legal; the lexer does not accept it as an ordinary positive int value.
 
-Identifiers, integers, comments and string escapes follow Stage 0's rules.
-Stage 1 also recognizes `=>` as `Kind::Arrow` and reserves the
-[keywords listed above](#source-syntax-status). Only exact, lowercase
-spellings are reserved; `let0`, `_let` and `Let` are names.
-Comments are non-nesting and may contain high bytes, but not NUL.
-Raw string contents must be printable ASCII; escapes preserve all 256 byte values.
-Error kinds are internal diagnostics, not a serialized token or compiler-artifact
+ASCII identifiers, decimal literals, comments and literal-backed string escapes
+match Stage 0's lexical subset. The scanner additionally recognizes replacement
+keywords `let`, `in`, `var`, `then`, `record`, `alias` and the adjacent `->` token
+for signatures. `=>` remains lexable for diagnostics/models, but is not part of
+replacement syntax. Legacy parser cursors temporarily expose those six keywords as names
+to keep existing bootstrap inputs usable; the replacement parser reserves them
+in both headers and bodies. This compatibility is migration scaffolding, not a
+permanent second source grammar. Comments are non-nesting and may
+contain high bytes, but not NUL. A `#` line comment is trivia like
+`//`: it runs to the next LF (in CRLF, the CR is consumed as comment
+content before that LF) or to EOF, and a NUL inside it is invalid,
+as in the other comment forms. `#` inside a string literal is string
+content, not the start of a comment: trivia is skipped only between
+tokens. This matches Stage 0's spelling; Stage 1 now skips the same
+trivia and emits no token for it. Raw string contents must be
+printable ASCII; escapes preserve all 256 byte values. Error kinds
+are internal diagnostics, not a serialized token or compiler-artifact
 format.
 
 ## Current expression parser contract
 
 `expressions.l` is another internal module, with no serialized AST format or new
-standard-library API. It supports provisional `let/in`, record, list, conditional
-and typed function expressions alongside existing expression syntax during migration:
-literals, qualified names, grouping, prefix `+`/`-`/`!`, all binary operators,
-right-associative assignment, calls, positional struct literals, field/index
-access, postfix updates and `int(...)`/`byte(...)` conversions. Calls reject a
-trailing comma; struct literals permit one, matching Stage 0. Syntax acceptance
-does not imply semantic validity (for example, assigning to a literal is not
-type/lvalue checked here).
+standard-library API. It supports the existing expression syntax: literals,
+qualified names, grouping, prefix `+`/`-`/`!`, all binary operators, right-associative
+assignment, calls, positional struct literals, field/index access, postfix updates
+and `int(...)`/`byte(...)` conversions. Calls reject a trailing comma; struct
+literals permit one, matching Stage 0. Syntax acceptance does not imply semantic
+validity (for example, assigning to a literal is not type/lvalue checked here).
 
 Load bytes through the existing lexer API, then call `expressions::parse()`:
 
@@ -126,22 +234,23 @@ Load bytes through the existing lexer API, then call `expressions::parse()`:
 Each `Node` contains an integer `kind` and `op` tag (from the module's `kind`/`op`
 namespaces), an associated token's start/length/line/column, `value`, `text_length`,
 and `left`/`right`/`next` links. Operator nodes refer to the operator token; calls,
-struct/list literals and indexes refer to their opening delimiter; fields refer
-to the field identifier. These spans are **not whole-expression spans**. Grouping is
+struct literals and indexes refer to their opening delimiter; fields refer to the
+field identifier. These spans are **not whole-expression spans**. Grouping is
 discarded, while unary minus is retained rather than evaluated or folded.
 
 - `Integer.value` retains the lexer's nonpositive decimal magnitude; `Bool.value`
-  is 0/1. `Type.value` is its `type_kind` tag; other nodes use zero.
+  is 0/1. Legacy expression kinds otherwise use zero. Replacement-only `Type` and
+  `Binding` nodes use the tags described below.
 - Qualified names use a `right` chain of individual `Name` segments.
 - Calls/struct literals use `left` for the callee/type expression and `right` for
-  the first argument. Argument roots use `next` to link siblings. Binding,
-  list-element, parameter, type-field and type-parameter lists below also use
-  `next`. Index nodes use `right` for the index expression.
+  the first argument. Argument roots use `next` to link siblings. Other `next`
+  links are absent. Index nodes use `right` for the index expression.
 - String bytes are copied before advancing the lexer. `text_byte(node, index)`
   returns a retained decoded byte, or -1 outside that text node. Rewinding or
   advancing the lexer does not replace those copies; parsing again does.
 
-The larger statement parser uses internal streaming operations:
+The statement parser needs to parse more than one expression without throwing
+the earlier nodes away. It uses these internal streaming operations:
 `begin()` resets the expression arena/cursor, `current()` exposes the current
 token, `consume(kind)` advances a matching token, and `parse_next()` parses an
 expression without requiring EOF. They retain multiple roots in one arena.
@@ -149,390 +258,6 @@ Balanced `enter()`/`leave()` calls share the syntax-depth budget. Streaming call
 must check diagnostics and call `discard()` on failure; unlike standalone
 `parse()`, intermediate streaming operations are not whole-input transactions.
 `statements::parse()` owns that transaction and hides both arenas on failure.
-Internal `parse_binding()` parses one `name [:type] = expression;` from the current
-name token, returning an expression `Binding` node without requiring EOF or
-resetting arenas. Let/record parsers and provisional file declarations share it;
-its caller owns the enclosing depth level and rollback.
-Internal `parse_type()` parses one primitive/named/compound `Type` descriptor from
-the current token, without requiring EOF, resetting arenas or adding an enclosing
-depth level. Type constructors retain their own shared-depth guards; callers own
-the surrounding declaration level and rollback.
-
-### Let/in expressions
-
-This provisional syntax-only slice accepts:
-
-```text
-let-expression := "let" binding* "in" expression
-binding        := identifier (":" type)? "=" expression ";"
-type           := primitive | identifier ("::" identifier)* | function-type | record-type | list-type
-```
-
-Bindings are single unqualified names, each with an initializer and mandatory
-semicolon. Empty binding lists, nested `let` values/bodies and normal expression
-operands are accepted. Optional annotations record `int`, `bool`, `byte`, `string`,
-`void`, `auto`, an unqualified/`::`-qualified name, or a function/record/list type
-below.
-`void`/`auto` and unresolved names are syntax-only forms, not claims of semantic
-validity.
-Fixed-length array type annotations, dotted/qualified binding names,
-destructuring, `inherit` and function-declaration sugar are not part of this
-slice. It does not finalize the rest of the replacement grammar or promise a
-permanent parallel grammar.
-
-The body after `in` is a full expression, including assignment and binary
-operators, up to the surrounding delimiter. Thus `1 + let in 2 + 3` has a `Let`
-right operand whose body is `2 + 3`. Parenthesize the entire `let` expression to
-apply a following operator or postfix access to its result instead of its body.
-Statement/file parsers use this same streaming expression parser for initializers,
-array lengths, returns, conditions and other expression positions. Legacy
-declaration/statement syntax is unchanged; provisional file bindings below also
-reuse this binding parser, without introducing a new local-statement form.
-
-- `kind::Let` refers to the `let` token. Its `left` is the first binding, or -1;
-  its `right` is the body expression.
-- `kind::Binding` refers to its name token, which retains the source span without
-  allocating an extra `Name` node. Its `left` is its initializer; `right` is its
-  optional `Type` node, or -1. `next` links the next binding in source order.
-- `kind::Type` refers to the primitive keyword, first named-type token,
-  function-type `fn`, record-type `{` or list-type `[`. Its `value` is an
-  expressions-module `type_kind` tag (`Int`, `Bool`, `Byte`, `String`, `Void`,
-  `Auto`, `Named`, `Function`, `Record` or `List`). Named types use `left` for their
-  existing `Name` chain; primitives leave it absent. Function, record and list
-  type child links are below;
-  only function types use `right`, for their result. `Type.next` links function-type
-  parameter siblings only. Other metadata is zero apart from the token span/location.
-  This does not resolve a type or check that the initializer has that type.
-- `Let`/`Binding` use `op::None` and zero value/text metadata. All three kinds use
-  the existing expression arena. A `Let` root can still use `next` as an
-  argument-list link independently of its own bindings. Retained strings follow
-  the existing ownership rules.
-
-No binding is evaluated, allocated as input-program storage, resolved or checked
-for types, duplicate names, recursion, visibility or use-before-definition. Syntax
-acceptance of `let x=x; x=unknown; in x` is not semantic acceptance or Nix-style
-laziness. The intended language remains statically typed and eager; Stage 0 cannot
-compile these expressions yet.
-
-Each `Let` and `Binding` consumes one arena node in addition to its child nodes.
-Bindings are parsed iteratively; initializer/body expressions share the existing
-48-level syntax budget with surrounding statements/namespaces. A bare expression
-fits 47 nested `let in` bodies plus one literal; 1023 flat integer bindings plus a
-literal body exactly fill the 2048-node arena. Exhaustion and malformed bindings
-retain the first diagnostic and roll back under the same whole-parse transaction
-as other expressions, including retained string storage.
-Primitive/named annotations consume one `Type` node and, for named types, one
-`Name` per path segment. They add no recursive parse level. Thus 682 flat
-primitive-annotated integer bindings plus a literal body exactly fill the same
-arena. Type-name chains are iterative and consume this arena, not a separate one.
-
-### Record expressions
-
-The provisional expression parser also accepts:
-
-```text
-record-expression := "{" binding* "}"
-```
-
-Fields use the same single-name, optional `: Type`, `= value;` syntax as let
-bindings. The final field's semicolon is required; commas are not separators.
-Empty records, nested records and `let` values, retained strings and postfix
-`.field` syntax are accepted. For example, `let value={answer:int=42;}; in
-value.answer` is syntax-checked without evaluating the input.
-
-`kind::Record` refers to its opening `{` token. Its `left` is the first field's
-`Binding` node, or -1; `right` is absent. Fields preserve source order through
-`Binding.next` and reuse the annotation/initializer links above. The record uses
-`op::None` and zero value/text metadata. Its own `next` can link argument siblings
-independently of its fields. Field access uses the existing `kind::Field` node.
-All nodes share the expression arena; there is no separate record storage pool.
-
-Bare braces in a **statement** position still introduce a legacy block, not a
-record expression. Use `({answer=42;});` for a record expression statement.
-Initializers, returns, arguments and other expression positions accept the braces
-directly. Legacy positional `Type{1,2}` struct syntax remains distinct during
-migration; this does not promise a permanent parallel grammar.
-
-No record type is inferred, no runtime type is created, and no field value is
-evaluated or input record allocated. Duplicate fields, unknown names, semantically
-invalid annotations and missing fields are not checked. This adds no record
-runtime, Nix laziness, `rec`/`inherit` directives, quoted/dynamic/dotted field
-definitions, spread/update syntax, destructuring or structural type semantics.
-Stage 0 cannot compile these records.
-
-Each record consumes one node plus its bindings, annotations and values. Fields
-are parsed iteratively, while nested values share the 48-level syntax budget with
-lets, statements and namespaces. A standalone expression fits 47 nested field
-values around a literal. A record with 1023 integer fields, or 682
-primitive-annotated integer fields, uses 2047 nodes; one postfix field access fills
-the 2048-node arena. Malformed/exhausted records use the existing first-error and
-whole-parse rollback rules, including retained string storage.
-
-### List expressions
-
-This provisional form uses existing bracket/comma tokens, with no new keywords:
-
-```text
-list-expression := "[" (expression ("," expression)* ","?)? "]"
-```
-
-Empty lists and one trailing comma after a nonempty element sequence are accepted.
-Commas are required between elements; whitespace alone is not a separator.
-Elements are full expressions, including lets, records, functions, conditionals
-and nested lists. For example, `let values=[20,22,]; in values[0]+values[1]` is
-syntax-checked without constructing or reading an input list.
-
-`kind::List` (24) refers to its opening `[` token. Its `left` is the first element,
-or -1, and `right` is absent. Element roots use `next` to preserve source order;
-the list root's own `next` remains available for argument/outer-element siblings.
-The root uses `op::None` and zero value/text metadata. No element wrapper nodes
-are allocated. Each element retains its own children and copied string bytes.
-
-Postfix operations use the existing parser: `[1,2][0]` is an `Index` with the list
-as `left` and the index expression as `right`. Calls, fields and postfix updates
-are likewise recorded without checking semantic validity. A bare `[1,2];` is an
-expression statement; legacy declaration/array syntax is unchanged.
-
-Each list uses one arena node plus its elements, all in the shared 2048-node pool.
-Elements are iterated; nested elements share the 48-level syntax budget with
-expressions, annotations, statements and namespaces. Thus 2047 literal elements
-fill the arena; 47 nested nonempty lists around a literal fit the depth budget.
-An empty list needs no element parse, so 48 nested empty-list brackets fit too.
-Malformed lists and exhausted limits retain the first diagnostic and follow the
-same whole-parse rollback rules, including strings.
-
-No input list is allocated or evaluated, and indexing is never executed. Element
-types, homogeneity, bounds and index types are not checked. Written list type
-annotations are recorded separately below, not inferred from elements. This adds
-no comprehensions, spread/range syntax, concatenation or legacy array
-initializers. The spelling is provisional, not Nix's whitespace-list grammar;
-the intended language stays statically typed and eager. Stage 0 and bytecode 1.9
-remain unchanged.
-
-### Conditional expressions
-
-```text
-conditional-expression := "if" expression "then" expression "else" expression
-```
-
-Both branches and both separators are mandatory. Conditions and branches accept
-normal expressions, including lets, records, calls and nested conditionals. The
-nearest incomplete conditional consumes an `else`; the alternative is a full
-expression, so `1 + if ready then 2 else 3 + 4` has `3 + 4` as its alternative.
-Parenthesize the entire conditional to apply a following operator or postfix
-access to its result instead of its alternative.
-
-- `kind::If` refers to the `if` token. Its `left` is the condition; its `right` is
-  a `kind::Branches` node.
-- `kind::Branches` refers to the `then` token. Its `left` is the consequent and
-  `right` is the alternative. Its `next` is absent.
-- Both nodes use `op::None` and zero value/text metadata. An `If` root can use
-  `next` for argument siblings without overwriting either branch. These are
-  expression-arena IDs, not statement `If` nodes or serialized AST data.
-
-In statement position, a leading `if` still selects the legacy
-`if (condition) statement` grammar, whose `else` remains optional. Use
-`(if ready then 1 else 0);` for a conditional expression statement; returns,
-initializers, arguments and other expression positions accept it directly.
-Legacy statement and expression `else` tokens keep their separate nesting.
-`then` is reserved only in Stage 1 input; Stage 0 still accepts it as an identifier
-and cannot compile the new conditional form.
-
-Both branches are parsed even for a literal condition. No branch is chosen,
-evaluated, folded, name-resolved or type-checked; non-bool conditions and
-mismatched branch types can be syntax-valid. Input calls are never executed.
-The intended language remains statically typed and eager; this adds no runtime
-conditional feature or Nix-style laziness.
-
-Each conditional uses two arena nodes in addition to its three subexpressions.
-All subexpressions share the existing 48-level syntax budget, including with
-surrounding statements/namespaces. A standalone expression fits 47 nested
-conditionals in any of the three positions, with leaf expressions at level 48.
-Arena exhaustion, missing separators and lexical errors retain the first
-diagnostic and use the same whole-parse rollback rules as other expressions.
-
-### Function expressions
-
-This is a provisional typed, expression-bodied function form, not a finalized
-replacement grammar:
-
-```text
-function-expression := "fn" "(" (parameter ("," parameter)*)? ")" ":" type "=>" expression
-parameter           := identifier ":" type
-```
-
-Parameters have single unqualified names and mandatory type annotations. The
-result type is mandatory too, including for zero parameters.
-Types use the same syntax as binding annotations; syntactic `void`/`auto`, unknown
-types and duplicate names are recorded without semantic validation. Defaults,
-trailing commas, array type syntax, generic parameters and destructuring
-are not supported.
-
-The body is one full expression, including lets, records, conditionals and nested
-functions. It is not a legacy statement block: `{answer=42;}` is a record body,
-and `return 42;` is not a function-expression body. Parenthesize the entire
-function to call its value, as in `(fn(x:int):int=>x+1)(41)`; without that grouping,
-following operators/calls belong to its body. Such calls are syntax-checked only.
-
-- Expression `kind::Function` refers to `fn`. Its `left` is the first parameter,
-  or -1, and `right` is a `kind::Signature` node.
-- Expression `kind::Parameter` refers to its name token. Its `left` is its `Type`
-  descriptor, `right` is absent, and `next` links parameters in source order.
-- `kind::Signature` refers to the result-type `:` token. Its `left` is the result
-  `Type`, `right` is the body and `next` is absent.
-- All three use `op::None` and zero value/text metadata. A function root's `next`
-  remains available for argument siblings independently of its parameters. Names
-  retain raw source spans, and strings follow existing ownership rules.
-
-These are expression-arena nodes, not function-file declaration/parameter IDs.
-Function expressions do not consume the file parser's 256-function declaration
-budget. Both legacy `const auto callback=fn():int=>42;` and provisional file-level
-`let callback=fn():int=>42;` are syntax-valid, not Stage 0 programs. Legacy statement
-and declaration syntax is unchanged.
-
-No input function value, closure or capture environment is allocated. Names,
-captures, arity, annotations and return/body compatibility are not checked; bodies
-and calls are never evaluated. This adds no first-class function runtime, closure
-conversion, self-hosting or new bytecode. Stage 0 still accepts `fn` as an identifier
-and cannot compile this expression form.
-
-Parameters are iterative and use the existing expression arena. Each function
-uses a root, signature and result `Type`, plus its body and two nodes per primitive
-parameter (`Parameter` and `Type`); named types add one `Name` per path segment.
-Thus 1022 primitive parameters plus a literal body fill the 2048-node arena.
-Primitive/named annotations add no syntax depth; 47 nested zero-parameter function
-bodies with primitive results plus a literal fit the 48-level budget. Shared
-limits, first errors and whole-parse rollback, including strings, follow the
-existing expression contract.
-
-### Function types
-
-Function types use the existing `fn` token in an annotation context, without an
-arrow or body:
-
-```text
-function-type := "fn" "(" (type ("," type)*)? ")" ":" type
-```
-
-Parameter types are anonymous, comma-separated and may themselves be function,
-record or list types. A result type is mandatory. Empty parameter lists and nested
-result types are accepted: `fn(int):fn(bool):string` has a function result. Names,
-defaults, trailing commas, array types, generic arguments and parenthesized type
-grouping are not part of this slice.
-
-All expression-side annotations share this parser: let bindings, record value/type
-fields, and function-expression parameters/results. For example,
-`fn(f:fn(int):int,x:int):int=>f(x)` records a higher-order signature and body.
-Legacy declaration, alias and parameter type syntax is not expanded.
-
-A function type is one `kind::Type` node with `type_kind::Function` (8) in `value`,
-referring to its `fn` token. `left` is the first parameter `Type`, or -1; `right`
-is the result `Type`. Parameter types use `next` to link siblings independently
-of their own nested result types and qualified-name chains. A result type's
-`next` is absent. No extra `Parameter` or `Signature` nodes are allocated for a
-type: those describe function expressions, not anonymous type arguments.
-
-Each function-type constructor enters the same 48-level syntax budget as its
-surrounding expressions/statements/namespaces and leaves it on success or failure.
-Primitive and named types remain iterative/nonrecursive at this level; function
-type parameters are iterated, while nested parameter/result constructors share
-the bound. Thus 47 nested function types fit inside a standalone let expression;
-the 48th fails normally rather than reaching the VM's call-depth trap. Parameter
-and result types consume the same 2048-node arena. A let binding with a function
-type taking 2042 primitive parameters, a primitive result, literal initializer and
-name body exactly fills it.
-
-These are unresolved syntax descriptors. No function-type equivalence, arity,
-variance, captures or assignment/return compatibility is checked; no runtime type,
-closure or first-class function value is created. First diagnostics, retained
-strings and whole-parse rollback follow the existing contract. Stage 0 and
-bytecode remain unchanged.
-
-### Record types
-
-Record types use braces in an annotation context, with mandatory field types and
-semicolons rather than value initializers:
-
-```text
-record-type := "{" type-field* "}"
-type-field  := identifier ":" type ";"
-```
-
-Empty record types, single unqualified field names and nested primitive, named,
-function, record or list types are accepted. For example,
-`let value:{answer:int;}={answer=42;}; in value.answer` records a written shape,
-and `fn(x:{value:int;}):{value:int;}=>x` records record-typed parameters/results.
-These are syntax descriptors, not inferred or checked structural types.
-
-The same annotation parser is used in let bindings, record value/type fields and
-function-expression parameters/results, including inside function types. Legacy
-declaration/alias/parameter type syntax stays unchanged. In an expression context
-`{answer=42;}` remains a record value; `{answer:int;}` is not a value expression.
-In a statement context bare braces still introduce a legacy block.
-
-- A record type is one `kind::Type` with `type_kind::Record` (9) in `value`,
-  referring to its opening `{`. Its `left` is the first `kind::TypeField`, or -1;
-  `right` is absent. Its own `next` can link function-type parameter siblings.
-- A `TypeField` refers to its field-name token. `left` is its mandatory `Type`,
-  `right` is absent, and `next` links fields in source order. It uses `op::None`
-  and zero value/text metadata. Names retain raw source spans, without extra
-  `Name` nodes. These are not record value `Binding` or function `Parameter` nodes.
-
-Fields are iterative; each record-type constructor enters/leaves the existing
-48-level budget shared with function types, expressions, statements and namespaces.
-Thus 47 nested record types around a primitive field type fit inside a standalone
-let expression; the 48th is rejected. Each constructor uses one arena node, plus
-one `TypeField` and its type nodes per field. A let binding with 1021 primitive
-type fields, a unary literal initializer and a name body fills the 2048-node arena.
-No separate type arena or serialized format is introduced.
-
-Field presence, ordering equivalence, duplicate names, type compatibility and
-width/row polymorphism are not checked or defined by this slice. Initializers,
-optional/default fields, quoted/dynamic/dotted/qualified names, comma separators,
-row tails, spreads and destructuring are not supported. Required semicolons apply
-to the last field too. Missing field semicolons report `expected ';' after type
-field`; first errors, retained strings and whole-parse rollback follow the existing
-contract. No input records are allocated or evaluated, and Stage 0/bytecode stay
-unchanged.
-
-### List types
-
-List type annotations reuse brackets in a type context, with exactly one mandatory
-element type rather than an expression sequence:
-
-```text
-list-type := "[" type "]"
-```
-
-Element types can be primitive, qualified named, function, record or nested list
-types. For example, `let values:[int]=[20,22]; in values[0]+values[1]` records a
-written element type. `fn(xs:[{value:int;}]):[[int]]=>[[1]]` composes record and
-nested-list descriptors with a function signature. All expression-side annotations
-use the same parser, including record type fields and function type
-parameters/results. Legacy declaration, alias and parameter type grammar stays
-unchanged.
-
-A list type is one `kind::Type` node with `type_kind::List` (10) in `value`,
-referring to its opening `[`. `left` is its mandatory element `Type`, `right` is
-absent, and its own `next` may link function-type parameter siblings. The element
-descriptor's `next` is absent. Other metadata follows the existing type contract;
-these are not `kind::List` value nodes or a new serialized/runtime type format.
-
-Every list-type constructor enters/leaves the same 48-level syntax budget as
-function/record types and surrounding expressions, statements and namespaces.
-Primitive/named types retain their previous depth behavior. Thus 47 nested list
-types around a primitive fit inside a standalone let expression; the 48th fails
-normally. Each constructor uses one shared arena node plus its element's type
-nodes. A let binding with a function type taking 1021 `[int]` parameters, a
-primitive result, literal initializer and name body fills the 2048-node arena.
-
-Empty `[]`, multiple element types, trailing commas, length expressions,
-parenthesized type grouping and type qualifiers are not supported. An empty list
-value is still `[]`; an empty list type is not accepted. No element compatibility,
-homogeneity, `void`/`auto` legality, type equivalence or initializer compatibility
-is checked. No input list is allocated or executed. First diagnostics, copied
-strings and whole-parse rollback follow the existing contract. Stage 0 arrays and
-bytecode 1.9 remain unchanged.
 
 ## Current statement and local-declaration contract
 
@@ -543,7 +268,8 @@ checked-access/replay conventions. Invalid statement IDs produce zero token
 metadata and -1 for all child/expression links. Failed parses expose no partial
 statement or expression nodes. IDs expire at the next parse/source replacement.
 
-Statement and expression IDs are **different arenas**:
+Statement and expression IDs belong to **different arenas**. An integer ID is not
+enough to tell you which one to index; follow the field's contract:
 
 - `expression` refers to an expression-statement value, return operand, switch
   selector or case label in `expressions.l`.
@@ -555,6 +281,10 @@ Statement and expression IDs are **different arenas**:
   switch's first label, or a label's first child. `other` is an if's else branch.
 - `next` links block/label-body siblings or switch labels. Empty case chaining
   and fallthrough structure are preserved, without executing dispatch.
+- Replacement/`do`-body parsing additionally produces `RangeFor` nodes (see
+  the binding-file contract below): `declaration` is its counter
+  `Declaration`, `range_start`/`range_end` are expression-arena bound IDs, and
+  `body` is its block. Legacy statement parsing does not produce them.
 
 Nodes have an integer `kind` tag and the associated opening/keyword token's
 start/length/line/column; expression statements refer to their first token.
@@ -591,10 +321,14 @@ A `Declaration` node keeps the original fields and additionally records:
 - `expression`: the scalar initializer, or -1 for an array.
 - `array`: the length expression, or -1 for a scalar.
 
-Its associated token is the leading `const` or type token. Non-declaration nodes
+For legacy/C declarations its associated token is the leading `const` or
+type token; a `var` declaration uses the `var` token, and a `RangeFor`
+counter `Declaration` uses the counter name token. Non-declaration nodes
 have zero name metadata, false `immutable`, and absent `type_name`/`array` links.
-The `declaration` link is only used by a `For` node. Type references and array
-lengths also consume expression-arena nodes and participate in whole-parse rollback.
+The `declaration` link is used by `For` nodes (including `var` initializers
+in replacement/`do`-body parsing) and by `RangeFor` counter declarations.
+Type references and array lengths also consume expression-arena nodes and
+participate in whole-parse rollback.
 
 Types, inference, visibility, duplicate bindings, constant array lengths, element
 restrictions and readonly writes are **not checked**. For example,
@@ -646,15 +380,17 @@ All path/list parsing is iterative, without recursive syntax-depth growth. Node
 exhaustion is a seed resource diagnostic, not a language restriction. No header
 AST format or new standard-library API is introduced.
 
-There is no package/file lookup, canonical-path checking, dependency graph, alias
-uniqueness, selective-binding resolution, visibility checking or cycle detection.
-Duplicate/conflicting imports remain syntax-valid here. Header-only parsing does
-not check import placement inside or after an unparsed top-level body. These
-semantic and whole-file responsibilities still belong to Stage 0; this slice does
-not claim a complete implementation of the module system.
+Parsing an import does not open a file. There is no package lookup, canonical-path
+check, dependency graph, alias-uniqueness check, binding resolution, visibility
+check or cycle detection here. Conflicting imports can be syntax-valid. The
+header-only parser also cannot check placement inside a body it never parsed.
+Those whole-file and semantic jobs still belong to Stage 0.
 
 `headers::discard()` exposes the existing header/expression rollback operation to
 the enclosing file parser; it retains the header diagnostic.
+`parse_replacement_prefix()` is the migration parser's internal variant: it enables
+replacement keyword handling before scanning the header, retaining the same
+module/import grammar and source-order rules.
 
 ## Current function-file contract
 
@@ -662,17 +398,13 @@ the enclosing file parser; it retains the header diagnostic.
 their diagnostics, parses the header and all supported declarations,
 and requires EOF. It returns a `Module` root in the **function arena**, or -1 on failure. A
 header-only file is syntax-valid. The parser rejects misplaced module/import
-declarations after functions or inside namespaces. Non-extern functions need
-block bodies. Parameters may be `const` but cannot have array types or default
-initializers. Parameter lists do not allow trailing commas. The parser performs
-no entry-point, duplicate/overload, binding, visibility, type, return-flow,
-lvalue or extern-implementation checks.
+declarations after functions or inside namespaces. It performs no entry-point, duplicate/overload,
+binding, visibility, type, return-flow, lvalue, or extern-implementation checks.
 For example, unknown named types, `void`/`auto` parameters, duplicate signatures,
 and `break` outside a loop remain syntax-valid.
 
 The separate function arena permits **1024 nodes** (including the root,
-namespaces, parameters, aliases, globals and provisional `let`/`type` declarations),
-with **256 functions** per file.
+namespaces, parameters, aliases and globals), with **256 functions** per file.
 Other declaration kinds do not count as functions. Header, statement and expression
 arenas retain their existing limits; their budgets cover the entire file, **not
 each function separately**. Named declaration types also use expression
@@ -682,7 +414,7 @@ budget as nested statements/expressions. Thus 48 nested empty namespaces fit, or
 47 around an empty function block; the next level reports a normal diagnostic.
 
 Each function `Node` records its integer `kind` (`Module`, `Function`, `Parameter`,
-`Namespace`, `Alias`, `Constant`, `Static`, `Binding`, `TypeAlias`),
+`Namespace`, `Alias`, `Constant`, `Static`),
 associated token's start/length/line/column, `declared_type`, `type_name`,
 `name_start`/`name_length`, `exported`, `external`, `immutable`, and the links below:
 
@@ -709,17 +441,6 @@ associated token's start/length/line/column, `declared_type`, `type_name`,
   `external` is false. `expression` is a scalar initializer's **expression-arena**
   ID, or -1 for an array. `array` is a static array length's **expression-arena**
   ID, or -1 for a scalar. `header`, `items` and `body` are absent.
-- A provisional file `Binding` records its name span and `exported` flag. Its
-  `expression` is an **expression-arena `Binding` node**, not the initializer
-  directly: that node's `left` is the initializer and `right` is its optional
-  `Type`. `declared_type` is `Invalid`, `type_name` and other links are absent;
-  `external`/`immutable` are false. The expression binding's `next` is absent.
-  The associated file token is the leading `let` or `pub`.
-- A provisional `TypeAlias` records its name span and `exported` flag. Its
-  `expression` is the target's **expression-arena `Type` descriptor**, not an
-  initializer. `declared_type` is `Invalid`, `type_name` and other links are absent,
-  and `external`/`immutable` are false. The associated file token is the leading
-  `type` or `pub`. Legacy `using` aliases retain the separate `Alias` contract.
 - Other node kinds have absent `expression`/`array` links. All previous fields
   retain their meaning; these two appended links are internal AST data, not a
   new serialized format.
@@ -736,102 +457,6 @@ signatures, bodies and retained strings. `diagnostic()` records the first file,
 header, statement or expression failure with nested error kinds, lexer error and
 source location. Replay resets every failure and arena. Diagnostics still reflect
 streaming detection rather than Stage 0's full-file lexical prepass.
-
-### Provisional file bindings
-
-The replacement slice adds one optionally annotated binding per declaration at
-module or namespace scope:
-
-```text
-file-binding := "pub"? "let" identifier (":" type)? "=" expression ";"
-```
-
-For example, `module app.main; pub let answer:int=42;` or
-`namespace math{pub let inc:fn(int):int=fn(x:int):int=>x+1;}`. The existing explicit
-module/import header is still required and imports must precede declarations.
-Bindings can coexist with legacy functions, aliases, constants and statics during
-migration, including nested/reopened namespaces. `pub` is recorded per binding,
-never inherited from a namespace. There is no `extern`/`const`/`static` modifier on
-this form, no qualified/dotted/destructured binding name, and no array declarator.
-
-Each declaration has its own `let` and mandatory initializer/semicolon, with no
-`in` body. An initializer can itself be a complete `let … in` expression. All
-provisional primitive/named/function/record/list annotations are supported here;
-legacy signature/alias/declaration type grammar stays unchanged. This does not add
-a local declaration form: in a statement/expression position, `let x=42;` still
-requires an `in` body. Use the function-file driver, not the header-only driver.
-
-A file `kind::Binding` (8) uses one declaration-arena node and refers to one
-expression `Binding` node plus its initializer/type children. The two arenas have
-distinct ID spaces. There is no duplicate name-chain node or new AST field/format.
-`immutable=false` leaves the legacy `const` flag unused; it does not establish
-mutability semantics for provisional bindings. Separate file `next` links preserve
-declaration order without linking expression bindings from different declarations.
-
-File bindings share all existing file budgets. They do not count as function
-declarations or use statement nodes, even when their initializer is a function
-expression. Thus 1023 unannotated literal bindings fill the 1024-node declaration
-arena and use 2046 expression nodes. Each active binding owns one shared syntax
-level around its annotation/initializer. A literal initializer uses another level,
-so 46 surrounding namespaces fit; at 47, the initializer exceeds the 48-level
-budget. The entry/type/initializer limits and all arena failures report normal
-diagnostics and hide all four arenas, including earlier declarations and strings.
-
-This is syntax-only, not a finalized replacement module grammar. No names are
-resolved, duplicate/forward/recursive bindings checked, annotations type-checked,
-values evaluated or input storage allocated. `pub` does not perform export lookup,
-and no function value or capture environment is created. The intended language
-remains statically typed and eager; Stage 0 and bytecode 1.9 remain unchanged.
-
-### Provisional type declarations
-
-Type declarations extend the replacement file slice at module and namespace
-scope, using the same type parser as provisional annotations:
-
-```text
-type-declaration := "pub"? "type" identifier "=" type ";"
-```
-
-Targets include primitive and qualified names, records, lists and function types,
-including arbitrary nesting within the shared limit. For example,
-`pub type Item={value:int;};`, `type Items=[Item];` and
-`type Mapper=fn(Item):[Item];` record written targets without resolving them.
-An explicit module/import header is still required. Declarations coexist with
-provisional `let` and legacy declarations, including in nested/reopened namespaces.
-`pub` is recorded per declaration and does not change namespace visibility.
-
-Names are single identifiers and the target/semicolon are mandatory. Type
-parameters, opaque types, qualified/dotted declaration names,
-`extern`/`const`/`static` modifiers and initializer expressions are not supported.
-This does not add local type declarations: `type Item=int;` is rejected inside
-legacy statement bodies. Legacy `using` targets and function/declaration types
-remain primitive/qualified forms; this slice does not expand that grammar.
-
-`kind::TypeAlias` (9) uses one declaration-arena node with an `expression` link
-to the full target `Type`. The target's primitive/named/function/record/list tag
-is an `expressions::type_kind`, not a legacy `statements::type_kind`. No extra
-declaration-name node, new AST field or serialized format is added. Targets and
-their children share the 2048-node expression arena with earlier strings, bindings,
-bodies and later signatures. A function target with 2046 primitive parameter
-types and a primitive result fills it exactly.
-
-Type declarations use neither the 256-function budget nor statement nodes.
-1023 primitive type declarations fill the 1024-node declaration arena and use
-1023 expression nodes. Each active declaration enters one shared syntax level,
-plus levels for recursive target constructors. Thus 47 surrounding namespaces
-permit a primitive target; the next namespace makes declaration entry fail.
-Inside one namespace, 46 nested target constructors fit. Failures preserve the
-first nested diagnostic and hide all four arenas, including earlier strings.
-
-`type` is reserved only in Stage 1 input, including identifier positions; `type0`
-and `Type` remain names. Stage 0 still accepts `type` as an identifier. These are
-unresolved syntax nodes: targets are not expanded or checked for cycles,
-duplicates or structural equivalence. No nominal identity, layout or runtime type
-is created by the syntax driver. See the executable slice for
-[nominal records](#nominal-records) and [transparent type aliases](#transparent-type-aliases).
-Self-referential, mutually recursive, unresolved, `void` and `auto` targets can be
-syntax-valid without being semantically valid. Stage 0 and bytecode 1.9 are
-unchanged.
 
 ### Namespace syntax and limits
 
@@ -899,70 +524,693 @@ These ASTs remain provisional and are not serialized. Parsing the driver itself
 or an I/O/infinite-loop example only checks syntax; it is not self-hosting or input
 execution. Stage 0 still compiles and runs the parser implementation.
 
-## Executable slice
+## Replacement binding-file contract
 
-`compiler.l` is the first Stage 1 module that emits code rather than only an
-in-memory AST. `compiler_main.l` reads one source file from stdin, compiles it
-through the existing file/expression parsers and writes a complete 1.9 bytecode
-program to stdout. Stage 0's `check`, `inspect` and `run` consume that output
-unchanged:
+`bindings.l` and `binding_main.l` parse **replacement-syntax** files. Stage 0 still
+compiles their bootstrap implementation. This driver records syntax; it does not
+compile its input or connect these arenas to a backend. The C frontend separately
+executes the supported replacement subset described in the README.
 
-```sh
-./build/l run build/stage1-compiler-driver.lbc < examples/new_syntax_answer.l > build/new-answer.lbc
-./build/l check build/new-answer.lbc
-./build/l run build/new-answer.lbc   # exit 42
+The replacement file grammar combines C-style functions, selected name-first
+bindings and C-style struct declarations:
+
+```text
+module app.main;
+import app.types as types;
+
+pub answer: int = 42;
+pub int add(int a, int b) { return a + b; }
+int main() {
+  int value = add(20, 22);
+  return let var saved = value; in saved;
+}
 ```
 
-The input is one module header followed by function, scalar value and type
-declarations. It must include `pub let main = fn(): int => …;`, in any declaration
-position. Functions take `int`, `bool`, `byte`, `string` or nominal record
-parameters and can return those types or `void`. An optional file-binding
-annotation such as `let add: fn(int, int): int = …;` must match the signature.
-Duplicate function and parameter names are rejected. Unqualified direct calls
-can target later declarations or recurse, and arguments evaluate left to right.
-Locals and parameters shadow file-level function names; calling a local scalar
-is an error. All function bodies are checked, including unused helpers.
+Top-level constants require a written type. C-style functions use `[pub] Type name([const]
+Type parameter, ...) { statements }`, without a trailing semicolon. Parameters/results
+use the same primitive/qualified written types as bindings and fields. Named result
+types are distinguished from name-first bindings without backtracking or retaining
+extra name nodes for ordinary binding identifiers. No parameter defaults,
+array/pointer/variadic signatures, `(void)` shorthand or prototypes without
+`extern` are added. Empty parameter lists use `()`. External declarations keep
+the same signature grammar with leading `extern` and a trailing `;`, not a body.
 
-Bodies support `int`/`bool` literals, references to parameters and lexical
-`let/in` bindings, assignment, unary `+`/`-`/`!`, integer arithmetic and
-ordering, and `==`/`!=` on matching types. `if/then/else` requires a `bool`
-condition and branches of the same type; only the selected branch executes.
-Local `int`, `bool`, `byte` and `string` annotations are optional. Local bindings are
-sequential and can shadow earlier names.
+Nix-style expression-bodied functions use adjacent signatures and definitions:
 
-Function bodies can also use `=> do { ... }` with local `var`, `return`,
-and [loops](#imperative-bodies-and-loops).
+```text
+pub add: int -> int -> int;
+add = a: b: a + b;
+main: () -> int;
+main = add 20 22;
+```
 
-`byte(n)` narrows an `int` to 0..255; `int(b)` widens a `byte` without loss.
-There are no implicit or same-type conversions. A runtime narrowing outside
-that range traps using the existing `byte.checked` opcode. Same-type byte
-equality (`==`/`!=`) is supported; widen operands explicitly for arithmetic or
-ordering. The entry point still returns `int`.
+The last written type is the result. The definition repeats the exact signature
+name and supplies one `name:` per parameter, in signature order. `()` is required
+for a zero-parameter signature. In the expression body, `f arg1 arg2` puts both
+arguments in one call, application binds above infix operators, and `f ()` calls
+with no arguments. Group nested calls, conditionals, `let` and unary operands
+when passing them as arguments. Field and index tails bind to an argument unless
+the application is grouped or was a zero-argument call. There is no comma
+separator in application. C-style bodies and initializers keep `f(...)`.
+Arity at call sites, name resolution and types are not checked by this driver.
 
-Functions as values, closures, lists and namespaces are not supported.
-Record values are limited to the nominal forms below.
-Legacy declarations are unsupported except the four
-standard stream externs in `std.io`; use `type`, not `using`, for executable
-aliases. The stdin driver rejects imports.
-Compilation errors write a `compiler:line:column:` diagnostic
-to stderr, exit 65 and write no bytecode. Successful compilation writes only
-bytecode to stdout.
+### Imperative `do` bodies and name-first `var` locals
 
-Arithmetic uses the existing checked opcodes, so overflow, division by zero and
-`INT32_MIN / -1` produce the documented VM traps. The emitted program has at most
-256 functions and no globals or enums. Parameters occupy the
-first slots of each function, followed by slots for locals and conditional
-merges. Output uses the established bytecode verifier and VM without format
-changes. The driver itself is still compiled by Stage 0, not self-hosted.
+A separate-signature definition may use an imperative body instead of an
+expression body. Its colon parameters are followed by `do` and a block, and
+the definition ends with `;`:
+
+```text
+pub count: int -> int;
+count = n: do {
+  var total: int = 0;
+  for (var i = 0; i < n; i++) {
+    total = total + i;
+  }
+  return total;
+};
+```
+
+`do` is recognized only as a definition body or after `:` in a Nix-loop
+body (`do_body`); it is not a general block expression. The block uses the
+existing statement grammar in replacement-expression mode, plus the `var`
+locals and Nix loops below. A
+`Function` node keeps `separate_signature` true and adds `imperative_body`
+true; its `body` link is then a **statement-arena** block. An expression-
+bodied Nix definition has `imperative_body` false and an expression-arena
+`body`. C-style definitions have both flags false and a statement-arena
+`body`. Stage 0 executes these bodies; this parser does not.
+
+Inside a `do` body, a statement (or `for` initializer) may use the
+name-first local form `var name = expression;` (inferred) or
+`var name: Type = expression;` (annotated). It is recorded as the existing
+`Declaration` node: `declared_type` is `Auto` when no type is written, or
+the written type's tag (with a `type_name` chain for a named type);
+`expression` holds the required initializer, `array` is -1, and
+`immutable` is false. Only the scalar form is added: no array-length form.
+In a C-style header, `for (var i = 0; condition; step)`, the `For` node's
+`declaration` link holds that node and `init` stays -1, as for other
+declaration initializers. This is distinct from `var` in a `let` binding.
+The form is not added to C-style bodies or parameter lists, and inference,
+scope and mutability are not checked here.
+
+### Range loops
+
+Inside a `do` body, `for name in start..end: do { statements }` is recorded
+as the new statement kind `RangeFor` in the statement arena. The counter is
+a single identifier; there is no written type or step expression in this
+form. The `do` block is required, even when empty. Its node fields are:
+
+- `declaration`: the statement-arena `Declaration` node for the counter,
+  recording its name span with `declared_type` `Int` and no initializer.
+  The bounds are not stored on that node.
+- `range_start` / `range_end`: expression-arena IDs of the start and end
+  expressions, split by the `..` token.
+- `body`: the **statement-arena** block after `do`.
+
+Other links are absent (-1), apart from the usual sibling `next` link. The
+associated token is `for`. Stage 1 does not lower or run the loop: bounds
+are not evaluated (once, left to right, before the counter is bound),
+half-open iteration `start <= counter < end` is not performed, and the
+counter's scope, mutation, `break` and `continue` are not implemented.
+Those remain future lowering/semantics matching Stage 0.
+
+### Nix-style `while` loops
+
+Inside a `do` body, `while condition: do { statements }` and the grouped
+spelling `while (condition): do { statements }` reuse the existing
+`While` node: `condition` holds the condition expression ID and `body`
+holds the statement-arena block after `do`. The block is required, even
+when empty. A group may also be the left operand of a longer condition,
+as in `while (n + 1) < 4: do { ... }`.
+
+For an ungrouped condition, the parser reads one full expression and then
+requires `: do { ... }`. For a grouped condition, a `:` right after the
+group selects the Nix form. Otherwise a non-`+`/`-` infix or postfix token
+extends the condition unconditionally (no scan) and then requires that
+colon. The two remaining ambiguous openings are decided by token-only
+lookahead with no speculative AST allocation, restoring the scanner state
+including a snapshot of any pending decoded text:
+
+- `{` after the group: `lexer::while_brace_continues` skips the balanced
+  brace group to its first matching `}` and gates on the following token
+  (a colon, a field/index/postfix tail, or an operator including `=`).
+  Only then does it seek a top-level `:` before a top-level `;`, EOF, an
+  invalid token, or an unmatched closing delimiter, tracking
+  `()`/`[]`/`{}` nesting and `let`/`in` bindings. With no gate or no such
+  colon the brace group is a plain C block, so it cannot borrow a later
+  loop's colon.
+- An application argument or `+`/`-` after the group:
+  `lexer::colon_before_semicolon` seeks a top-level `:` under the same
+  tracking and stop rules.
+
+With no continuation and no scanned colon, the legacy C form is unchanged:
+a parenthesized condition followed by any statement, so
+`while (condition) { ... }` stays a C-style block. C-style `while` remains
+valid in both body styles. This parser does not check that the condition
+is bool, re-evaluate it, or execute the body.
+
+### Conditional expression statements
+
+Inside a `do` body, `if cond then expr else expr;` may be used as a
+statement. It is recorded as an ordinary `Expression` statement whose
+expression is the conditional-expression tree (`Conditional` over
+`Branches`); the result is discarded, and the trailing `;` is
+required. The `else` branch is mandatory, unlike C-style `if`.
+
+Statement-start `if` is ambiguous with C-style `if (cond) stmt`, so
+in a `do` body the parser first asks the lexer token-only lookahead
+`lexer::if_expression_ahead` whether this is the expression form. The
+lookahead scans tokens only, restores the scanner state (including a
+snapshot of any pending decoded text), and builds no speculative statement
+or expression nodes; the selected form is then parsed once. Outside a
+`do` body nothing changes:
+statement-start `if` still selects C-style syntax there.
+
+Stage 0 supports and executes this form, evaluating the condition
+once, running only the selected branch, and discarding its result.
+Stage 1 does none of that: it does not check that the condition is
+bool or that the branches match, does not evaluate either branch,
+and does not implement the discard. Both branch trees are retained,
+so `if 1 then "wrong" else false;` is syntax-valid here, as with
+conditional expressions in other positions.
+
+### Indexed call statements and named arrays
+
+In a `do` body, `consume values[i];` is an `Expression` statement
+holding an ordinary Nix-mode application `Call` tree: `left` is the
+callee `consume`, and `right` is its single argument, the index
+expression `values[i]`. There is no parenthesis or comma form here;
+application syntax is the existing one.
+
+That exact single-argument shape is also how a named-type array
+declaration is written: `Name name[index];`. Plainly, the gate is wider
+than that shape: in a `do` body a non-`const` `Name name...` statement
+takes the Call path whenever the token after the second name is not
+`=`, with no index check. So `Buffer values[32];` parses as a `Call`
+at syntax level, not as a `Declaration` node, and so does a bare
+`Buffer values;`. Stage 0 parity: the later semantic phase reinterprets
+that shared shape, as a declaration when the first name resolves to a
+type or as a direct call when it resolves to a function. Stage 1
+performs no such reinterpretation: no name resolution, arity check,
+array allocation, or length/type check. An `=` immediately after the
+second name (`Name name = expr;`) is a different shape and remains a
+`Declaration` node, as before, as does a `const` named declaration (the
+immutable branch runs first). Primitive-keyword arrays such as
+`int values[32];` are likewise unchanged `Declaration` nodes. A named
+array with `=` after its bracket (`Buffer values[32] = expr;`) takes
+the Call path instead.
+
+Stage 1 implements none of the semantics of these forms: no name
+resolution (including no declaration-versus-call reinterpretation
+of the indexed shape), type/inference checks, evaluation, loop
+lowering or code generation. Expression-bodied functions and all
+legacy C-style syntax above are unchanged.
+
+C-style bodies compose the existing statement parser in replacement-expression
+mode: blocks, `if`/optional `else`, `while`, `for`, `switch`/`case`/`default`,
+`break`, `continue`, bare/value `return`, expression statements and C-style local
+declarations. Locals are mutable by default, with explicit `const` readonly intent;
+scalar initializers remain required. Local arrays retain the existing single-length,
+zero-initialized syntax and reject explicit initializers. Types, lengths, readonly
+writes, return flow and control-flow contexts are not checked. This is not full C,
+and does not introduce pointers, implicit conversions or unspecified argument order.
+
+`let/in`, Nix conditional expressions and named record literals can
+occur in return values, conditions, loop headers, calls and
+initializers. Outside a `do` body, statement-start `if` selects
+C statement syntax, so a discarded Nix conditional there must be
+parenthesized; inside a `do` body the bare conditional-expression
+statement above is also available. `return if ready then 1 else 0;`
+needs no such grouping. The superseded
+`name = (arg: Type): Result => expression;` form is rejected, not retained as a
+second function-definition grammar.
+
+Local bindings inside `let` may omit `: Type`, but require `= expression;`.
+`var` marks a mutable local; plain locals are immutable. Empty binding lists and
+nested `let/in` expressions are syntax-valid. The body after `in` is a full
+expression; grouping bounds its extent when it is used before another operator.
+Existing scalar expressions, qualification, conversions, field/index access and
+update/assignment syntax can be recorded, but positional legacy struct literals
+are rejected in this mode.
+
+The intended binding semantics are **eager and sequential**. This parser records
+source order, names, written types and mutability; it does not implement scope
+resolution, inference, type/readonly checks or evaluation. Unknown names/calls,
+duplicate/forward local bindings, invalid written `void`/`auto` types, mutation of
+plain bindings and nonconstant top-level initializers may be syntax-valid here.
+These are not semantic acceptance claims. No input initializer, function or
+import is executed, and no input program storage is allocated.
+Nested function values/definitions are not declarations in these replacement
+slices. Statics, module static arrays and external functions keep their C-style
+spellings below; name-first enums and C-style structs are separate declaration nodes.
+
+### Static storage and external functions
+
+Static storage uses `[pub] static Type name = expr;` or
+`[pub] static Type name[length];` at module/namespace scope. Scalar initializers
+are required; arrays have exactly one explicit length expression, require `]`
+and reject `= expr` initializers. The type is written first, using the same
+primitive/qualified grammar as other written types. This does not add local
+statics, `static const`, multidimensional arrays or name-first static syntax.
+
+External functions use `[pub] extern Type name([const] Type parameter, ...);`.
+The `extern` marker is required for a standalone signature; ordinary C-style
+definitions still require their block. External declarations require `;` and reject a body,
+default parameters, array/pointer/variadic signatures or external variables.
+Leading parameter `const` keeps the same readonly-intent metadata as definitions.
+
+```text
+module app.storage;
+pub static int value = 42;
+static byte buffer[32];
+pub extern int read(const byte value);
+int main() { return value; }
+```
+
+Both forms keep the legacy Stage 0 spellings verbatim. Intended static lifetime,
+zero-initialized arrays, constant scalar initialization and extern binding remain
+semantic/runtime work: **no input storage is allocated/initialized, expression
+evaluated, size/type/visibility checked or extern implementation resolved**.
+Unknown/nonconstant values, invalid lengths/types, duplicate/conflicting signatures
+and non-I/O externs can remain syntax-valid data, not semantic acceptance.
+
+Each static uses one declaration node plus a written `Type` and initializer or
+length in the shared expression arena. There is no extra static-count budget
+beyond the existing 1024-node declaration arena. External functions count toward
+the same 256-function cap as definitions; parameters share the declaration/type
+arenas but externs consume no statement nodes or body depth. Namespaces do not
+reset any count/storage. Static expressions consume their ordinary expression
+depth; external signatures add no depth beyond active namespaces.
+
+### Const parameters
+
+Parameters accept one optional leading `const`, matching the existing Stage 0
+C-style spelling: `int read(const int value) { return value; }`. The same qualifier
+can precede primitive or `::`-qualified written types. Parameters without it remain
+mutable by intended semantics; `const` records readonly intent for that parameter,
+not a new type, reference/ownership mode or an overload discriminator. This parser
+does not enforce writes, resolve types or compare signatures: assigning to a const
+parameter or repeating const/nonconst signatures can still be syntax-valid.
+
+Trailing/repeated qualifiers, parameter defaults and array/pointer/variadic forms
+are not added. Parameter metadata refers to `const` when present and otherwise to
+the written type's first token; the separate type subtree and identifier span keep
+their ordinary meanings. The provisional declaration `Node` appends `immutable`,
+true only for a `Parameter` with written `const`. All other node kinds and invalid
+sentinels expose false. This is internal AST data, not an artifact/API format.
+
+The modifier adds no node, type tag, function/record count or depth level. Parameter
+lists still share the same declaration/type arenas across functions/namespaces.
+Replay resets metadata, and failures still hide all four owned arenas.
+
+### Conditional expressions
+
+The replacement parser additionally accepts **`if condition then positive else
+negative`** as an expression. `else` is mandatory for this form, independently of
+C statement `if`/optional `else`. Nested expressions can occur in any of the three
+positions, including bare nested branches. Each `else` belongs to the conditional
+whose positive expression is being completed. For example:
+
+```text
+module app.choose;
+int choose(bool ready) {
+  return let
+    value = if ready then 42 else 0;
+  in if ready then value else 1;
+}
+```
+
+Conditions and both branches are full expressions, so `let` bindings, calls,
+conversions and operators compose without a separate statement arena. The full
+negative expression extends to its enclosing delimiter: `if p then a else b + c`
+places `b + c` in the negative branch. Use `(if p then a else b) + c` to apply the
+operator outside the conditional. Call commas, binding semicolons and closing
+delimiters bound bare conditional expressions as usual.
+
+Stage 0 requires a bool condition and matching scalar or nominal aggregate
+results, evaluates the condition once and runs only the selected branch.
+**This parser does none of that checking or execution.** Even
+`if 1 then "wrong" else false` can be syntax-valid. Both branch trees and their
+strings are retained; malformed syntax or lexical errors in either branch still
+fail parsing, even for a literal condition. `ExpectedThen`/`ExpectedElse` preserve
+the first detected token span and underlying lexical failures.
+
+### Record declarations and named literals
+
+The approved declaration is `[pub] Name = record { field: Type; ... };` at module
+scope. Field names are single identifiers; every written type and field requires
+its colon/semicolon, with no default values, array suffixes or visibility modifiers.
+Public record declarations record `pub`; fields keep the existing intended public-
+field semantics, not inherited private/export flags.
+
+Literals use `Name { field = expression; ... }`, with `::`-qualified names allowed.
+The prefix must be a name chain, not a call, field read or other computed value.
+Every field value requires its trailing semicolon, including the last. Positional
+values, commas, anonymous literals, shorthand and dotted field paths are not added.
+Values can contain calls, operators, `let`, conditionals and record temporaries;
+field reads/indexing/calls can follow a completed literal as ordinary syntax.
+
+```text
+module app.records;
+pub Pair = record { x: int; ready: bool; };
+int main() {
+  Pair pair = Pair { x = 42; ready = true; };
+  return pair.x;
+}
+```
+
+Stage 0 implements nominal identity, by-value copies and eager evaluation in
+**written field order**, independently of field layout. These are not structural
+types or recursive attribute scopes. This parser just keeps the syntax: it does
+not match fields/types, resolve the prefix, check visibility/readonly writes or
+enforce copy behavior. Empty declarations/literals,
+duplicate declarations/fields, unknown/missing fields, invalid `void`/`auto` field
+types and oversized initializer lists may be syntax-valid, not semantically valid.
+The intended existing nonempty/scalar-field restrictions remain semantic work.
+
+There are seed limits of **256 aggregate declarations** (records plus structs)
+per file and **64 fields**
+per declaration, shared with the same **1024 declaration-node** arena as functions,
+parameters and constants. Record/function counts are independent and reset on
+replay or failure. Named literal fields use only the shared expression arena;
+their count is bounded by that arena, not checked against an unresolved record's
+arity. These are parser resource limits, not new language or artifact limits.
+
+### Enum declarations
+
+The approved declaration is `[pub] Name = enum { Member; ... };` at module or
+namespace scope. Members are single identifiers, each terminated by `;`; a member
+may carry an optional `= expr` value that accepts the same full replacement
+expressions as initializers, including `let`, conditionals, calls and record
+temporaries. Empty member lists parse, trailing member values need their `;`,
+and the closing `}` requires `;`. Stage 0's C-style spelling `enum Name {
+Member, ... }` is not replacement syntax and is rejected.
+
+```text
+module app.enums;
+pub Color = enum { Off; On = 1; };
+int main() { return 0; }
+```
+
+Member values are expression nodes in written order, never evaluated; no member
+value, duplicate/overflow or range check runs yet. Enum nodes are recorded with
+their identifier span and `pub` flag; `Member` nodes keep their identifier span
+and optional `body` value link. Members are siblings in the declaration arena,
+one `Member` per member plus the parent `Enum` node. A seed limit of **256 enum
+declarations** per file applies, shared across namespaces, resetting on replay
+or failure like the record/function counts.
+
+### Struct declarations
+
+The second aggregate spelling is `[pub] struct Name { Type field; ... };`,
+keyword-first like Stage 0 structs and separate from name-first records.
+The name is a single identifier, required before `{`. Each field is
+`Type name;` with the written type first — the same primitive/qualified type
+grammar as record fields — and requires its `;`. Empty field lists parse;
+there are no initializers, array suffixes, visibility modifiers or inline
+aggregate declarations. The closing `}` requires `;`.
+
+```text
+module app.structs;
+pub struct Point { int x; bool ready; };
+int main() { return 0; }
+```
+
+Struct nodes share the record budget: the same **256 aggregate declarations**
+per file (records plus structs combined), the same **64-field** limit, and the
+same **1024 declaration-node** arena. A struct records its own identifier span,
+`pub` flag and first `Field`; each `Field` keeps its identifier span and written
+`Type`, parsed before the field name (unlike name-first record fields). Named
+aggregate literals keep the existing `Name { field = expr; }` syntax; positional
+Stage 0 literals remain rejected.
+Field order, types, duplicate names and struct/enum identity are unchecked
+semantic work. These are parser resource limits, not new language limits.
+
+### Transparent alias bindings
+
+The approved form is `[pub] Name = alias Type;` at module scope. A target uses the
+same primitive/`::`-qualified written-type grammar as signatures and fields.
+Aliases cannot have initializer expressions, array suffixes, call/function target
+syntax or local `let` declarations. A later ordinary binding can use the alias
+name in written parameter/result/local/field types:
+
+```text
+module app.types;
+pub Count = alias int;
+Count increment(Count value) { return value + 1; }
+```
+
+Intended semantics are the existing **transparent scalar aliases**, ultimately
+resolving to `int`, `bool`, `byte` or `string`, directly or through other aliases.
+This does not add nominal type wrappers, aliases to records/enums, implicit
+conversions, runtime type values or executable alias initialization. **Expansion,
+lookup, visibility/target validity, duplicate checking and cycle detection are not
+performed**. Unknown, repeated, self/mutually recursive, `void`/`auto` and record-
+named targets can remain syntax-valid data, not semantically accepted types.
+
+An alias uses one declaration node and its written `Type` subtree in the same
+expression arena as fields and bodies. It adds no depth level and does not consume
+the record/function counts. Long target chains are parsed iteratively, never
+followed as alias dependencies. Exhaustion still hides all four owned arenas;
+replay resets diagnostics and storage. These are provisional internal ASTs, not
+a serialized alias format or a source-compatibility guarantee for legacy syntax.
+
+### Namespace bindings
+
+The approved form is `Name = namespace { declarations };` at module or namespace
+scope. Names are single identifiers, not dotted or `::`-qualified paths. The
+trailing semicolon is required, including for empty namespaces. The body accepts
+the same constants, functions/externs, statics, records, enums, structs, aliases and namespaces
+as the module body, but not module/import headers. Namespace bindings are not expression/local values;
+keyword-first `namespace Name { ... }` remains legacy bootstrap syntax only.
+
+```text
+module app.math;
+math = namespace {
+  pub int add(int a, int b) { return a + b; }
+};
+int main() { return math::add(20, 22); }
+```
+
+Namespaces retain their intended compile-time organizational meaning. They do not
+create runtime objects, perform initialization, introduce imports or change member
+visibility. **`pub` on the namespace itself is rejected**; each contained exported
+declaration records its own `pub`, not an inherited flag. Nested and reopened
+namespaces remain **distinct syntax nodes in written order**. Logical scope merging,
+qualified-name synthesis, name lookup, duplicate checks and visibility enforcement
+remain semantic work; even conflicting repeated members can be syntax-valid here.
+
+Each namespace consumes one node in the same **1024-node declaration arena** and
+one active level of the shared **48-level syntax budget** while parsing its body.
+No arena or function/aggregate/enum count resets at entry or reopening. Thus **48 nested
+empty namespaces** fit, **47 around an empty function block or constant expression**,
+or **45 around a function block containing `return 0;`**.
+Written types add arena nodes but no expression-depth level; aliases and aggregate
+field types can occur at the deepest namespace level. Namespace exit releases its
+depth level before later siblings; any failure still hides all four arenas and
+retained strings with the first diagnostic preserved. These are seed parser limits,
+not language limits or an executable namespace implementation.
+
+### Arenas and node ownership
+
+`bindings::parse()` replays input and requires EOF. It returns a `Module` root in
+its own **1024-node declaration arena**; at most **256 functions** fit. Parameters
+and constants use declaration nodes but do not count as functions. The shared
+header and expression arenas each retain their **2048-node** limit; C-style
+function bodies share the existing **1024-node statement arena**. All budgets cover the whole file;
+the shared expression/statement depth remains **48**, including `let`
+initializers and bodies. Iterative sibling/parameter lists add no depth level;
+each active namespace body adds one.
+Any failure hides all four owned arenas and retains the first diagnostic.
+Diagnostics distinguish header, statement, expression/lexical and declaration failures.
+Repeated parses reset both data and errors. Invalid IDs return zero metadata and
+absent links; IDs expire at source replacement or any shared-parser restart.
+
+Declaration nodes expose token start/length/line/column, identifier
+`name_start`/`name_length`, `exported`, parameter-only `immutable`, function-only
+`external`, `separate_signature` and `imperative_body`, and six links:
+
+- `Module.header` is a header-arena ID; `items` is its first declaration.
+- `Constant.type` is an expression-arena `Type`; `body` is its initializer.
+- `Static.type` is its written expression-arena `Type`. A scalar has an initializer
+  in `body` and absent `array`; an array has its length in expression-arena `array`
+  and absent `body`. `items`/`header` are absent and `immutable` is false.
+- `Function.type` is its written result `Type`; `items` is the first declaration-
+  arena `Parameter`. C-style definitions have a statement-arena block in `body`;
+  externs have `external` true and absent `body`. Nix-style definitions have
+  `separate_signature` true and an expression-arena ID in `body`, unless the
+  body is imperative: then `imperative_body` is true and `body` is a
+  statement-arena block instead. Other kinds expose both flags as false.
+- `Parameter.type` is its written `Type`; `immutable` records leading `const`.
+  Parameters have no initializer. Other declaration kinds keep `immutable` false,
+  including constants whose kind already records their separate intended meaning.
+- `Alias.type` is its written target `Type`; `header`, `items` and `body` are
+  absent. Its identifier and `pub` flag use the normal declaration metadata.
+- `Namespace.items` is its first nested declaration in this same arena. Its
+  identifier span is recorded normally; `exported` is false and `header`, `type`
+  and `body` are absent. Reopenings keep separate nodes and child lists.
+- `Record.items` is its first declaration-arena `Field`. `type` and `body` are
+  absent. `Field.type` is its written expression-arena `Type`; its identifier span
+  is recorded normally, with no initializer or own export flag.
+- `Struct` matches the record shape except for its node kind: `items` is its first
+  declaration-arena `Field`, each `Field` carrying its written `Type` and
+  identifier span, and its identifier/`pub` metadata uses the normal declaration
+  fields. `type` and `body` are absent.
+- `Enum.items` is its first declaration-arena `Member`; `type` and `body` are
+  absent on the enum node. `Member` metadata refers to its identifier;
+  `body` is its optional written value expression, or absent for plain members.
+  `Member.type`, `items` and `header` are absent, and members carry no export flag.
+- `next` links declaration/parameter siblings. Other links are absent (-1).
+  `array` is absent on nonstatics and `external` false on nonfunctions. Invalid
+  sentinels expose false flags and absent links. These fields are provisional
+  in-memory AST data, not a permanent API or serialized/artifact change.
+  Declaration metadata refers to the leading `pub`, `static`, `extern`, `struct`, result type or binding name,
+  not the whole span. Parameter metadata refers to leading `const` or its written
+  type token, with a separate identifier span (in the definition for a Nix parameter).
+
+The existing expression `Node` shape is unchanged. Replacement-only internal kinds use
+the same expression arena:
+
+- Applications reuse `Call`: `left` is the callee and `right` is the first
+  argument or -1. Argument siblings are linked through `next` in written order.
+  The token span points to the first argument (or `(` in `f ()`).
+- `Type.value` is `expressions::type_kind` (`Int`, `Bool`, `Byte`, `String`, `Void`,
+  `Auto` or `Named`). A named type has its retained `Name` chain in `left`.
+- `Binding` metadata refers to its identifier. `value` is 0 for plain bindings or
+  1 for `var`; `left` is its written `Type` or -1 for inferred syntax; `right` is
+  the initializer. `next` links successive bindings in that `let`.
+- `Let` metadata refers to `let`; `left` is the first `Binding` or -1, and `right`
+  is the body. As with other expressions, a root used as a call argument can have
+  a sibling `next` link.
+- `Conditional` metadata refers to `if`; `left` is the condition and `right` is
+  an internal `Branches` node. Its `next` can link call-argument siblings.
+- `Branches` metadata refers to `else`; `left` is the positive expression and
+  `right` the negative expression. Its `next` is absent. Both new conditional kinds
+  have zero `value`/`text_length` and no operation tag. The container is syntax
+  structure, not input allocation, a new runtime record, or a serialized format.
+- Expression-arena `Record` metadata refers to `{`; `left` is the written type's
+  `Name` chain and `right` the first `FieldInit`. `FieldInit` metadata refers to its
+  identifier; `left` is its value, `right` is absent, and `next` links fields in
+  written order. Both kinds have zero values/text lengths and no operation tag.
+  Literal roots can link call-argument siblings through `next` as usual.
+
+Retained string bytes, first-error spans and invalid-node conventions are unchanged.
+`expressions::replacement()` and `parse_type()` are provisional internal migration
+operations. Legacy `begin()`/`parse()` reset to legacy mode. No AST is serialized,
+no standard-library API is added, and IR/bytecode stays **1.9**.
+
+`tests/stage1-bindings.mjs` emits independent declaration/header/expression trees
+and checks every field/link, unique reachable IDs, source spans, retained bytes,
+replay, recovery and all-four-arena rollback through source and serialized
+execution. Generated corpora assert every new node/type kind and both mutability
+forms. Exact boundaries cover declarations, parameters, functions, shared type/body
+expression storage, `let` bindings and nested expression depth. The largest
+declaration/parameter/let-arena fixtures use one parse per VM invocation; smaller fixtures retain replay. A
+separate probe checks that replacement parsing does not leak into legacy parsing.
+Conditional models additionally cover every nesting position, bare-expression
+extent, operator/call/conversion/let composition, retained strings in both
+branches, malformed/missing delimiters and keyword isolation. Generated mixed
+trees assert nested conditionals and branch-container ownership. Exact limits
+cover branch-pair allocation, arena budgets shared with earlier declarations, and
+conditional-only or mixed let/conditional depth; the same 2048-node/48-level
+expression limits are unchanged.
+Record models check declaration/literal field ownership, all written types,
+visibility, field order, name spans, retained strings, invalid forms and mode
+isolation. Exact limits cover fields/records, combined record/function counts,
+the declaration arena, literal expression storage, named-field types shared with
+earlier/later function bodies, and nested literal depth. Generated mixed corpora
+assert record/field nodes, all written field types and both record visibilities.
+Alias models check every written target kind, visibility, source spans, retained
+strings, forward/cyclic syntax without expansion, malformed declarations and
+rollback. Bounds cover full alias declaration/target arenas and type storage
+shared with earlier/later bodies. Combined count fixtures retain 256 records and
+256 functions alongside aliases. Generated aliases assert all written types and
+both visibility forms; legacy keyword-name isolation remains checked.
+Namespace models check nested/reopened lists, all supported member kinds/types
+and visibilities, source order/spans, retained strings, punctuation/header/local
+errors, rejected namespace `pub`, replay and all-four-arena rollback. Exact
+bounds cover namespace-only and mixed declaration arenas, independent shared
+function/record counts across reopenings, type/body storage shared across sibling
+namespaces, and namespace-only or mixed let/conditional/record syntax depth.
+Generated mixed namespaces assert all member kinds, written types and visibility
+forms. No logical scopes or input namespace objects are constructed by these models.
+C-body models additionally check every statement/local/label field and link,
+mutable/const locals, named-result versus binding disambiguation, full resumed
+result-type storage, dangling statement `else`, optional for headers, switch
+fallthrough, bare returns and Nix expressions in each control-flow position.
+Exact limits cover full/shared statement arenas, mixed block/namespace/expression
+depth and first rejected cases. Generated bodies assert every statement kind,
+local type and both const flags. The extra block/return levels reduce the available
+expression depth inside functions; the shared budget itself has not increased.
+Const-parameter models check every written type and both qualifier states, mixed
+parameter lists, exact qualifier/type/name spans, false flags on nonparameters,
+retained strings, syntax-only mutation/signature conflicts, malformed qualifiers,
+replay and rollback. Exact bounds include full const-parameter declaration/type
+arenas, type storage shared with earlier/later bodies, unchanged function/record
+counts and deepest namespace signatures. Generated models assert all parameter
+types in both const states and preserve ordinary local-const metadata separately.
+Enum/struct models check member/field ownership, both aggregate spellings,
+all written field/member types, both visibilities, name spans, retained strings,
+malformed declarations, punctuation errors and mode isolation. Exact limits cover
+the 256-enum count, the shared 256-aggregate record+struct count across
+namespaces, the 64-field limit, the declaration arena (255 empty enums plus an
+enum with 767 members), member-value expression storage shared with earlier/later bodies and
+first rejected cases. Generated mixed corpora assert enum/member/struct/field
+nodes, every written field type, both aggregate visibilities and
+valued/plain members. The 48-level budget is unchanged: aggregate declarations
+add no depth, while member values consume one expression level like any other.
+Static/extern models check every written type and visibility, scalar/array
+ownership, const/nonconst external parameters, spans, retained strings, rejected
+modifiers/initializers/bodies and all-four-arena rollback. Exact boundaries cover
+full static/parameter/type arenas, storage shared with earlier/later bodies, mixed
+definition/extern function counts, namespace depth and independent aggregate/enum
+budgets. Generated models assert all written storage/result/parameter types,
+both qualifier/visibility states, mutually exclusive scalar/array links and
+false/absent metadata on unrelated kinds. No input storage or calls are executed.
+Nix-body models check `imperative_body` against expression- and C-style
+bodies, inferred/annotated `var` declarations as statements (the `for`
+initializer fixture is inferred-only), `RangeFor` counter/bound/body
+links, grouped and ungrouped Nix `while` conditions, colon-scan
+disambiguation against C-style loops, conditional-expression statements,
+indexed calls and hash comments, spans, replay and all-four-arena
+rollback. For a `{` opening the implementation uses
+`lexer::while_brace_continues`: it stops at the first matching `}` and
+gates on the following token before seeking `:`. No input body is executed.
+
+## Executable slice
+
+The experimental compiler from #64 uses private `l.compiler.provisional.*`
+modules in [`provisional/`](provisional/) for the lexer, expression parser and
+module headers. Its compiler drivers do not consume the #63 binding checker's
+ASTs. They parse and check the original `fn`/`let`/`type` input and emit **1.9
+bytecode** for Stage 0's existing verifier and VM. They do not accept #62/#63
+separate signatures, whitespace application or name-first `record` declarations.
+
+The stdin driver accepts one module without imports. Its entry point is
+`pub let main = fn(): int => ...;`. Calls use `f(a, b)`, evaluate arguments
+left to right, and can call later declarations or recurse. Functions as values,
+partial application, closures, runtime lists and namespaces are not supported.
+`void` is a result type only. Function signatures use exact types.
+
+```sh
+make stage1
+./build/l run build/stage1-compiler-driver.lbc < examples/new_syntax_answer.l > build/new-answer.lbc
+./build/l check build/new-answer.lbc
+./build/l run build/new-answer.lbc   # exits 42
+```
+
+Compiler diagnostics go to stderr (status 65); successful compilation writes
+only bytecode to stdout. Stream failures trap (70). The VM budget applies to
+the compiler itself as well as to its compiled programs.
 
 ### Imperative bodies and loops
 
 ```l
+module app.main;
 pub let main = fn(): int => do {
     var total: int = 0;
-    for i in 0..10: do {
-        if (i == 6) break;
-        if (i == 0) continue;
+    for i in 0..7: do {
         total = total + i;
     }
     while total < 42: do {
@@ -972,213 +1220,84 @@ pub let main = fn(): int => do {
 };
 ```
 
-`var name[: Type] = expression;` declares an initialized mutable local.
-The type is inferred if omitted. Locals can hold scalars or
-[nominal records](#nominal-records). A block can shadow outer names, but duplicate
-names in the same block are rejected. Existing `let/in` expressions still work
-as before. `do` bodies support nested blocks, `if (condition) statement` with
-optional `else`, and expression statements such as assignments and I/O calls.
-Non-`void` functions must return a value on every path; a loop alone is not
-proof of a return. A `void` body can fall through or use `return;`.
-
-`while condition: do { ... }` reevaluates a `bool` condition on every pass.
-`for name in start..end: do { ... }` evaluates both `int` bounds once, left to
-right, before introducing the fresh mutable loop variable. It visits the
-half-open interval `start <= name < end`; an empty or reversed interval runs
-zero times. The increment uses checked integer arithmetic.
-
-`break` and `continue` apply to the innermost loop. `continue` returns to the
-condition in a `while`, or to the increment in a range loop. Loop bodies have
-their own scope, and range variables are not visible after the loop. Both forms
-require braces after `do`. These constructs reuse existing slots and 1.9
-branch/jump instructions. Stage 0 and its grammar are unchanged.
+The type of an initialized `var` can be inferred. Blocks have lexical scope;
+`do` bodies support C-style `if (condition) statement` with optional `else`,
+assignment and explicit returns. Non-void bodies must return on every path.
+`while` reevaluates its bool condition. A range evaluates both int bounds once,
+left to right, before introducing the fresh mutable loop counter. It runs
+half-open, with zero iterations for empty or reversed bounds. Both loop forms
+require braces after `do`. `break` and `continue` apply to the innermost loop.
 
 ### Module-level values
 
-`[pub] let name[: Type] = constant_expression;` declares an immutable module value.
-Its type must resolve to `int`, `bool`, `byte` or `string`; an omitted annotation
-is inferred. Values, functions and types share the same module declaration
-namespace. To read a value, use its unqualified name in the declaring module,
-a qualified import (`math::factor`), or a selective import
-(`import app.math::{factor as scale};`). Imports obey the same visibility rules
-as functions. Lexical bindings shadow module names as usual.
-
-Initializers support literals, value references, explicit byte conversions,
-arithmetic, comparisons, string operations, short-circuit `&&`/`||`,
-conditionals, and pure lexical `let/in`. Function calls
-and assignments are not permitted. All initializers are type-checked, including
-unused declarations and unselected branches. Evaluation skips unselected
-branches and short-circuited operands. Forward references work; cycles in type
-inference or evaluated dependencies are errors. An explicit type can break a
-cycle in type inference, but cannot make an evaluated dependency cycle legal.
-Overflow, division by zero and out-of-range byte conversions in evaluated
-initializers are compilation errors.
-
-The compiler collects declarations and binds imports before type-checking and
-folding each module's values. Function lowering emits ordinary literal
-instructions for value references: no global slots, runtime initialization, or
-bytecode changes. A linked project has at most 1024 module values; initializer
-analysis is bounded to 96 recursive expression/dependency steps on one path.
+`[pub] let name[: Type] = constant_expression;` declares a scalar module constant.
+Types are `int`, `bool`, `byte` and `string`, optionally inferred. Forward
+references work, but type inference and evaluated dependency cycles are errors.
+Conditions must be bool and value branches must match; evaluation skips unselected
+branches and short-circuited operands. `&&` and `||` work only in constant
+expressions. Constants are inlined; there are no global cells or runtime
+initializers. Evaluated overflow, division by zero, narrowing and bounds
+failures in constants are compile errors. Equivalent runtime failures trap.
 
 ### Literal-backed strings
 
-String literals use printable ASCII and the escapes `\n`, `\r`, `\t`, `\0`,
-`\\`, `\"` and `\xNN`. The compiler interns decoded bytes across modules, so
-different spellings of the same bytes occupy one entry in the existing 1.9
-literal pool. Stage 1 caps the linked pool at 1024 distinct literals and
-65535 total decoded bytes; the compiler's VM budget can be reached sooner.
-
-Strings can be passed, returned, bound and imported like other scalars.
-Their bytes are immutable; reassigning a local string binding does not
-change previous copies. `==` and `!=` compare all bytes, including bytes after
-an embedded NUL. `.length` returns the byte length as `int`. `s[i]` evaluates
-the receiver before the index, requires an `int` index and returns `byte`.
-Out-of-bounds indexing is an error in an evaluated constant initializer and
-a trap at runtime. String concatenation, ordering and dynamic allocation are
-not supported.
+Strings use the same literal escapes and byte semantics as
+[Stage 0](../../docs/STAGE0.md#values-and-types). Equality compares bytes;
+`.length` counts bytes; indexing evaluates the string then the int index and
+returns a `byte`. There is no concatenation or dynamic allocation. The linked
+literal pool is limited to 1,024 distinct literals and 65,535 decoded bytes.
 
 ### Nominal records
 
 ```l
 pub type Point = { x: int; y: int; };
 pub let make = fn(x: int, y: int): Point => Point { y = y; x = x; };
-pub let sum = fn(p: Point): int => p.x + p.y;
 ```
 
-Each `type Name = { ... };` declares a distinct identity, even when two
-layouts match. A record must declare 1–64 uniquely named fields whose types
-resolve to `int`, `bool`, `byte` or `string`. Fields of a visible record are
-readable; there is no separate per-field visibility syntax. The compiler
-uses the existing 1.9 struct table (up to 256 record types); there is no
-new runtime representation.
-
-`Name { field = value; ... }` requires every field exactly once, with exact
-types. Initializers evaluate in written order; storage follows field declaration
-order. Record values can be held by local bindings, read via `p.field`,
-passed as parameters and returned by value. `pub` record types can be imported
-by qualification or selective import. A public function cannot expose a
-private record type in its signature. Type annotations and constructors both
-honor lexical shadowing: a local can hide a type or module alias, and an
-earlier parameter can hide a name in a later parameter's annotation.
-
-```l
-var original = Point { x = 20; y = 22; };
-var p: Point = original;
-p.x = 0;
-p = original;
-```
-
-In a `do` body, a local `var` can be updated with `p.field = value` or
-replaced with `p = other`. Field writes require the exact scalar field type,
-and whole-record assignments require the same nominal type. Both assignments
-yield the right-hand value. Records are copied by value, so writing `p.x`
-does not change `original.x`. Record `let` bindings and parameters remain
-read-only, and writes to temporary records or chained fields are not supported.
-
-Anonymous record types and legacy positional constructors remain syntax-only.
-Nested records, record equality and module record constants are not supported.
+Records have 1–64 unique scalar fields and nominal identity. Named literals
+require every field exactly once with its exact type; field expressions run in
+written order. Bindings, calls and returns copy records by value. Assignments to
+local `var` records or their fields preserve exact types; record `let` bindings,
+parameters and temporary fields are not writable. Nested records, equality
+and record constants are excluded.
 
 ### Transparent type aliases
 
-At module scope, `type Count = int;` and `pub type Position = Point;` give
-existing types another name, not a new identity. An alias can refer to `int`,
-`bool`, `byte`, `string`, a named nominal record, or another alias. In contrast,
-`type Point = { x: Count; y: Count; };` declares a new nominal record.
-`void`, `auto`, and compound alias targets such as list and function types
-are not supported.
-
-Aliases support forward references but cannot form cycles. They are private
-unless marked `pub`. Use public aliases through a qualified name
-(`geometry::Position`) or a selective import (`import app.geometry::{Position as P};`).
-A public alias cannot expose a private underlying nominal type, even through
-another alias.
-
-Use aliases in parameter and result types, local annotations, scalar module
-constants and scalar record fields. An alias resolving to a record also works
-as a constructor name: `P { x = 4; y = 5; }` constructs a `Point`. The compiler
-uses the resolved type throughout; aliases add no runtime type tags or bytecode
-metadata.
-
-In the [points demo](../../examples/new_project/points_demo.l),
-[`geometry::point`](../../examples/new_project/geometry.l) constructs and returns
-a `Position`, which the caller uses as a `Point`. The demo exits with status 42:
-
-```sh
-make stage1
-node bootstrap/stage1/compile_project.mjs --manifest examples/new_project/package.json app.points_demo > build/new-points.lbc
-./build/l run build/new-points.lbc
-```
+`type Count = int;` and `pub type Position = Point;` name existing types,
+including records. Aliases can refer forward but cannot form cycles; an alias to
+a record is also usable as its constructor name. Public declarations cannot
+expose private nominal types. Aliases add no runtime types or metadata.
 
 ### Compiling multiple modules
 
 ```sh
 make stage1
 node bootstrap/stage1/compile_project.mjs --manifest examples/new_project/package.json app.main > build/new-project.lbc
-./build/l check build/new-project.lbc
-./build/l run build/new-project.lbc   # exit 42
+./build/l run build/new-project.lbc   # exits 42
 ```
 
-The Node.js 22+ adapter maps dotted module names to files using explicit version-1
-manifest roots and direct package dependencies. It supplies immutable source
-snapshots to the L driver; it does not parse source or link function calls.
-Stage 1 validates headers, discovers reachable modules, rejects cycles with the
-cycle path, and compiles dependencies before their importers. Only the entry
-module supplies `pub let main = fn(): int => …;`.
-
-Use `import app.math;` with `app::math::sum(...)`, `import app.math as math;`
-with `math::sum(...)`, or `import app.math::{sum as total};` with `total(...)`.
-Only `pub` functions, values and types are accessible from another module.
-Transitive imports are loaded but are not visible unless imported directly.
-Functions can recurse within their own module; mutual recursion across modules would require a
-forbidden import cycle. Types, argument evaluation order and the 1.9 bytecode
-format are the same as for the stdin driver.
-
-The project driver bounds discovery to 256 reachable modules and 4096 import
-edges; the 65535-byte source limit and parser arenas apply per module. Functions
-and emitted code share the compiler's existing program arenas, and the VM's
-instruction budget still applies to compilation. Project diagnostics include
-the failing source filename and location. `tests/stage1-project.mjs` checks
-emitted bytecode and compares successful results, compilation errors and
-runtime traps against equivalent Stage 0 legacy source.
+The Node.js adapter resolves paths with an explicit JSON manifest and supplies
+source snapshots to `build/stage1-project-driver.lbc`. The L driver checks
+headers, rejects import cycles and compiles dependencies before their importers.
+Only the entry module supplies the entry point. Qualified, aliased and
+selective imports expose `pub` declarations and require direct package
+dependencies. The driver caps discovery at 256 reachable modules and 4,096
+import edges; the source limit is 65,535 bytes per module. [`lpkg`](../../docs/LPKG.md)
+generates the manifest from an L package file.
 
 ### Standard stream I/O
 
-The project compiler supports the four fixed declarations in
-[`stdlib/io.l`](../../stdlib/io.l). Register `stdlib` under the `std` prefix
-with a package dependency and import `std.io` explicitly. Aliases and
-selective imports work as for other modules. Only the exact public extern
-signatures in `std.io` receive intrinsic bodies; there is no general FFI.
-
-- `read_byte(): int` consumes one stdin byte, returning 0..255, or `-1` at EOF
-  (including repeated EOF reads). Check for `-1` before narrowing to `byte`.
-- `write_byte(byte): void` writes one raw byte to stdout.
-- `write_string(string): void` and `write_error(string): void` write all bytes
-  to stdout and stderr respectively, including NULs, with no added newline.
-
-Use `let _ = io::write_string("hello"); in 0` to sequence a `void` call.
-An unannotated discard binding whose initializer returns `void` is evaluated
-in order but introduces no variable. `void` functions return no value; they
-can end with a `void` call or a conditional with two `void` branches.
-Stream intrinsics cannot run in constant initializers. Writes flush before
-returning; I/O failures trap with status 70 and do not roll back earlier I/O.
-The existing 1.9 opcodes and VM provide these semantics.
-
-```sh
-make stage1
-node bootstrap/stage1/compile_project.mjs --manifest examples/new_project/package.json app.echo > build/new-echo.lbc
-printf 'abc\n' | ./build/l run build/new-echo.lbc
-```
-
-The [echo example](../../examples/new_project/echo.l) imports a string and
-function from another module, sends its greeting to stderr, and copies input
-bytes unchanged to stdout until EOF. It uses `while`, not recursion, so it
-has no program-imposed byte cap. The existing VM instruction budget still
-applies.
+Register [`stdlib/stage1/`](../../stdlib/stage1/) under `std` and explicitly
+import `std.io`. Only its four exact public extern signatures provide
+[stream intrinsics](../../README.md#standard-stream-io); there is no general FFI.
+An unannotated discard binding such as `let _ = io::write_string("hello"); in 0`
+evaluates the void call without introducing a variable. See the
+[echo example](../../examples/new_project/echo.l) and [CLI filters](../../examples/cli/).
 
 ## Limits and verification
 
-The **65535-byte total input limit is this Stage 1 seed's buffer profile**, not a
-new language rule or a Stage 0 source-file limit. It also bounds decoded strings:
+The **65535-byte total input limit belongs to this Stage 1 buffer**, not the
+language or Stage 0 source files. It also bounds decoded strings:
 quotes and escapes consume input capacity. The existing VM still enforces its
 10-million-instruction, 256-call-depth and 128-MiB working-memory limits; satisfying
 the input-size bound does not disable those limits.
@@ -1207,62 +1326,6 @@ source spans. Assertions check all node fields, unique/reachable arena IDs,
 argument/name links, retained decoded bytes, diagnostics, replay and recovery.
 Exact arena/depth boundaries and their first rejected cases are exercised. Input
 expressions are **parsed, never evaluated** by this test suite.
-Let models additionally check ordered binding links, nested values/bodies, body
-precedence, argument-list ownership, retained strings, delimiter diagnostics,
-empty/duplicate/unresolved bindings, and exact flat/nested resource boundaries.
-Annotation models check all seven written type kinds, mixed inferred/annotated
-bindings, qualified-name spans, malformed types, type-node/name-chain exhaustion,
-shared budgets across declarations and unchanged nesting limits. Large success
-and failure fixtures are isolated to stay within the existing VM instruction budget.
-Record models check empty/nested/annotated fields, order and independent argument
-links, retained strings, let composition, field-access precedence, delimiter and
-lexical failures, exact arena/depth limits, block/record disambiguation and shared
-budgets/rollback through statement and file parsers.
-Conditional models check all three child links, independent argument links,
-retained strings, nearest-else association, full alternative precedence, keyword
-boundaries, mixed legacy statements, separator/lexical diagnostics, all three
-nesting boundaries, branch-pair allocation failure and arena budgets shared with
-records, declarations and later signatures. No input branch is executed.
-Function-expression models check primitive/named parameter/result types, ordered
-parameters, qualified type spans, independent argument links, nested bodies,
-strings, calls, unresolved captures/duplicates and malformed signatures/bodies.
-Exact limits cover parameters, late signature allocation, nesting shared with
-statements/namespaces and arena exhaustion in later declarations. Declaration
-function counts stay independent; all tests parse input functions, never run them.
-Function-type models additionally check higher-order and curried signatures,
-anonymous parameter/result links, named types, malformed constructors, lexical
-errors, exact parameter/result recursion limits and arena-exhaustion stages.
-Statement/file models exercise shared depth, later-signature exhaustion and
-all-arena rollback after earlier strings and declarations.
-Record-type models check all primitive/named fields, empty/nested records,
-composition with function types, independent field/parameter links, raw spans,
-duplicates, malformed fields and lexical failures. Exact shared-depth and
-field/type-node exhaustion cases run through expression, statement and file
-parsers, including rollback after earlier strings and later declarations.
-List models check empty/trailing-comma forms, full element precedence, mixed and
-nested values, independent element/argument links, copied strings, trivia and
-postfix indexing. Exact arena/depth boundaries include nested empty lists,
-index-node exhaustion, shared statement/namespace limits and rollback after
-strings or in later declarations. No input list or index is evaluated.
-List-type models check all primitive/named elements, nested function/record/list
-descriptors, independent parameter/element links, trivia, malformed constructors
-and lexical failures. Exact shared-depth and arena boundaries include root and
-element-type allocation failures, later statements/signatures and rollback after
-earlier strings. Legacy list-typed declarations/aliases remain rejected.
-File-binding models check optional primitive/named/compound annotations, independent
-declaration/expression links, raw names, visibility flags, mixed legacy declarations,
-nested/reopened namespaces, strings, duplicates and unresolved references. They
-exercise streaming binding handoff, malformed declarations, all-arena rollback,
-exact declaration/expression/depth limits and independence from function/statement
-budgets. The largest fixture uses wider generated assertion chunks and one parse
-per VM run to stay within unchanged bootstrap function/instruction limits.
-Type-declaration models check all target forms, visibility/name metadata,
-compound child links, mixed legacy/provisional declarations, namespaces, strings,
-unresolved cycles, malformed targets and lexical failures. Exact declaration,
-target-arena and depth boundaries include later signatures and rollback. Lexer
-models additionally check `type` boundaries and Stage 0 identifier compatibility.
-Statement/file models check streaming handoff, shared depth and all-arena rollback
-when a binding fails after earlier declarations or retained strings.
 
 `tests/stage1-statements.mjs` generates control-flow trees before emitting syntax,
 then checks all statement fields and all referenced expression fields, unique
@@ -1316,3 +1379,40 @@ under `make test`, `make sanitize`, `make coverage` and the Nix checks. The exis
 **100% line/function/branch gate applies to Stage 0 C code only**; there is not yet
 a coverage gate for L source. No arbitrary mutant bytecode or cyclic verifier
 graphs are executed by these tests.
+
+At the snapshot below, the replacement suite had **1043 fixtures / 366266
+modeled node checks** across its declaration, header, statement and
+expression arenas, in **324 batches / 1389 commands**. The scanner had
+**1184 fixtures / 121540 token checks**. Those are assertions about parsed
+nodes and tokens, not percentages of L source executed.
+
+### Validation snapshot
+
+At merged compiler snapshot **`e2ca42a3`**, these independent parser suites pass
+through source and serialized execution. The table is a historical record:
+it predates PR #62 (Stage 1 separate-signature expression bodies) and this
+slice (`do` bodies, `var` locals, range loops and Nix-style `while`), and
+its counts do not include the new binding-suite cases for those forms:
+
+| Suite | Fixtures | Modeled checks |
+| --- | --- | --- |
+| Lexer | 1184 | 121540 token checks |
+| Expressions | 351 | 25352 expression-node checks |
+| Statements/locals | 409 | 14704 statement + 22752 expression-node checks |
+| Module/import headers | 168 | 44012 header-node checks |
+| Function files/globals | 478 | 135036 checks across all four arenas |
+| Replacement bindings | 1043 | 366266 checks across all four arenas |
+
+The legacy file suite uses 185 batches and 805 commands. At that snapshot,
+all expression, statement, header and file suites passed. The executable
+C-frontend tests are a different set: 620 replacement fixtures / 3458 CLI
+checks, plus the module and bounded semantic models described in the root
+README.
+
+For that merged snapshot, **Stage 0 C** coverage is **2722/2722 lines,
+165/165 functions and 2804/2804 branches**, all 100%, across 11 files. The
+[resulting-main run](https://github.com/flakesonnix/l/actions/runs/44551718137)
+passed, and its downloaded report matches native, local Nix and merge-gate
+reports. None of this is L-source coverage or a self-hosting result. For older
+parser results, [PR #18's CI](https://github.com/flakesonnix/l/actions/runs/42817722271)
+remains a historical snapshot, not the current totals.

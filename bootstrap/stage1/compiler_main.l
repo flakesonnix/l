@@ -1,7 +1,7 @@
 // Narrow executable-slice driver: reads new-syntax source, writes 1.9 bytecode.
 module l.compiler.compiler_main;
 
-import l.compiler.lexer as lexer;
+import l.compiler.provisional.lexer as lexer;
 import l.compiler.compiler as compiler;
 import l.compiler.strings as strings;
 import l.compiler.records as records;

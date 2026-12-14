@@ -1,5 +1,5 @@
 // Focused unit tests for the Stage 1 lexer API. Token-level checks use helper
-// programs that import l.compiler.lexer directly; the compiled lexer driver
+// programs that import each lexer directly; the shipped checker driver
 // (bootstrap/stage1/main.l) is used to verify user-facing diagnostics.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -27,25 +27,30 @@ function run(status, args, options = {}) {
 }
 
 const fixtures = [];
-function good(name, input) { fixtures.push({ name, input: bytes(input), tokens: model(input) }); }
-function bad(name, input, error, length, start = 0, prefix = []) {
+function good(name, input, landedOnly = false) {
+  fixtures.push({ name, input: bytes(input), tokens: model(input), landedOnly,
+    provisionalTokens: landedOnly ? null : model(input, { provisional: true }) });
+}
+function bad(name, input, error, length, start = 0, prefix = [], landedOnly = false) {
   const source = bytes(input);
   fixtures.push({ name, input: source, tokens: [
     ...prefix.map(([kind, at, len, fields]) => token(source, kind, at, len, fields)),
     token(source, 'Invalid', start, length, { error }),
-  ] });
+  ], landedOnly });
 }
 
 // ---- Keywords, identifiers, operators, numbers, strings, comments, positions ----
 good('all stage 0 and replacement keywords',
   'int bool void auto const true false if else while for return module break continue switch case default import as pub namespace static using struct enum byte string extern let in then fn type do var');
+good('keywords that differ between the checkers',
+  'fn fn0 type type_ do do0 record record0 alias alias0');
 good('replacement keywords and identifier boundaries',
   'let let0 let_ _let xlet LET Let inlet letin in in0 in_ _in xin IN In then then0 then_ _then Then THEN fn fn0 fn_ _fn Fn type type0 type_ _type Type do do0 do_ _do Do var var0 var_ _var VAR let/**/in;fn()=>type');
 good('keyword lookalike identifiers remain names',
   'constructor __defineGetter__ __defineSetter__ hasOwnProperty __lookupGetter__ __lookupSetter__ isPrototypeOf propertyIsEnumerable toString valueOf __proto__ toLocaleString intx xint letx xlet');
 good('identifier character boundaries', '_ a a_ a0 _0 Name09 A_0_z Z9 __ int_ _int');
 good('all single-character operators', '{}()[];:,.+-*/%!<>=');
-good('all two-character operators', '== != <= >= && || ++ -- :: => ..');
+good('all two-character operators', '== != <= >= && || ++ -- :: => .. ->');
 good('operator maximal munch', '=== !== <== >== && || +++ --- ::: ... => ==> >=> ===> = > . .. ..x');
 good('arrow and range tokens', 'fn/**/()=>0 a..b 1..2 ... => = >');
 good('small integers and leading zeros', '0 00 00017 42 1000000 007');
@@ -62,6 +67,7 @@ good('comments with high bytes', Buffer.concat([
   Buffer.from('/*'), Buffer.from([0x80, 0xff]), Buffer.from('*/name //'), Buffer.from([0x80]), Buffer.from('\nint'),
 ]));
 good('line and column positions across lines', ' \r\n\t a\n\tb\r\nc');
+good('hash comment, CRLF and string bytes in the landed lexer', '# before\r\n"# inside" # at EOF', true);
 
 // ---- Every error class (sticky Invalid token, raw span to detection) ----
 bad('integer range just above limit', '2147483649', 'IntegerRange', 10);
@@ -73,6 +79,7 @@ bad('integer suffix underscore', '1_', 'IntegerSuffix', 1);
 bad('nul byte in source', Buffer.from([0]), 'Nul', 1);
 bad('nul byte in line comment', Buffer.from([47, 47, 0]), 'Nul', 3);
 bad('nul byte in block comment', Buffer.from([47, 42, 0, 42, 47]), 'Nul', 3);
+bad('nul byte in hash comment after a name', 'name #\0', 'Nul', 2, 5, [['Name', 0, 4]], true);
 bad('unterminated block comment', '/*abc*', 'UnterminatedComment', 6);
 bad('unterminated string', '"abc', 'UnterminatedString', 4);
 bad('unterminated escape', '"\\', 'UnterminatedEscape', 2);
@@ -86,11 +93,12 @@ bad('unsupported character', '&', 'UnsupportedCharacter', 1);
 bad('error after earlier tokens on later line', ' \r\n\tint /*missing', 'UnterminatedComment', 9, 8, [['Int', 4, 3]]);
 
 let batches = 0;
-function runBatch(batch) {
+function runBatch(batch, provisional) {
   const functions = [], cases = [];
   for (const [index, fixture] of batch.entries()) {
     // Replay End/Invalid to check repetition; rewind checks retained source.
-    const tokens = [...fixture.tokens, fixture.tokens.at(-1), fixture.tokens.at(-1)];
+    const expected = (provisional && fixture.provisionalTokens) || fixture.tokens;
+    const tokens = [...expected, expected.at(-1), expected.at(-1)];
     const chunks = [];
     for (let at = 0; at < tokens.length; at += 24) {
       const name = `expect_${index}_${at}`;
@@ -109,7 +117,8 @@ function runBatch(batch) {
     tokenChecks += tokens.length;
   }
   const source = resolve(work, `tokens_${batches}.l`);
-  writeFileSync(source, `module tests.tokens_${batches};\nimport l.compiler.lexer as lexer;\n${lexerChecks}\n${functions.join('\n')}\nint main(){${cases.join('\n')}return 0;}\n`);
+  const lexerModule = provisional ? 'l.compiler.provisional.lexer' : 'l.compiler.lexer';
+  writeFileSync(source, `module tests.tokens_${batches};\nimport ${lexerModule} as lexer;\n${lexerChecks}\n${functions.join('\n')}\nint main(){${cases.join('\n')}return 0;}\n`);
   let result;
   try {
     result = run(0, ['run', source, '--manifest', manifest]);
@@ -117,13 +126,16 @@ function runBatch(batch) {
     assert.equal(result.stderr, '', `stderr for batch ${batches}`);
   } catch (error) {
     const index = result && result.status > 0 && result.status <= batch.length ? result.status - 1 : -1;
-    error.message += `\nFailing case: ${index >= 0 ? batch[index].name : '<unknown>'}` +
+    error.message += `\nLexer: ${lexerModule}\nFailing case: ${index >= 0 ? batch[index].name : '<unknown>'}` +
       `\nBatch cases: ${batch.map(f => f.name).join(', ')}`;
     throw error;
   }
   ++batches;
 }
-for (let at = 0; at < fixtures.length; at += 10) runBatch(fixtures.slice(at, at + 10));
+for (const provisional of [false, true]) {
+  const cases = provisional ? fixtures.filter(fixture => !fixture.landedOnly) : fixtures;
+  for (let at = 0; at < cases.length; at += 10) runBatch(cases.slice(at, at + 10), provisional);
+}
 
 // ---- Driver diagnostics: exact exit code, message and error position ----
 const driverManifest = resolve(root, 'bootstrap/stage1/package.json');

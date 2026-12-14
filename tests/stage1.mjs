@@ -32,6 +32,7 @@ good('empty', '');
 good('whitespace', ' \t\r\n\r\n  ');
 good('punctuation', Object.keys(singles).join(' ') + ' ' + Object.keys(pairs).join(' '));
 good('maximal munch', '=== !== <== >== && || +++ --- ::: a/**/b//tail\nZ');
+good('replacement tokens and adjacency', 'let in var => ==> =>= = > if then else letx inner var1 thenx Let In Var Then');
 for (const word of keywords.keys()) {
   good(`keyword ${word}`, [word, `${word}x`, `x${word}`, word.toUpperCase(), word.slice(0, -1)].join(' '));
 }
@@ -51,6 +52,18 @@ good('numbers', '0 00 00017 2147483647 2147483648 -2147483648 0002147483648 12.3
 good('strings', '"" "hello" "\\n\\r\\t\\0\\\\\\\"" "\\x00\\x7f\\x80\\xFF\\xAa\\xaA"');
 good('all decoded byte values', `"${Array.from({ length: 256 }, (_, value) => `\\x${value.toString(16).padStart(2, '0')}`).join('')}"`);
 good('comments', '/* outer /* not nested */name //tail\r\n/*\n\r\t*/ int');
+good('hash comment', '# comment\nname');
+good('hash comment CRLF', '# comment\r\nname');
+good('hash comment at EOF', 'name # tail');
+good('hash comment empty at EOF', '#');
+good('hash inside string', '"# not a comment"');
+good('range operator', 'a..b');
+good('range integers', '1..3');
+good('range then dot', 'a...b');
+good('spaced dots', 'a. .b');
+good('range at EOF', '..');
+bad('hash comment NUL', '#\0\nname', 'Nul', 2);
+bad('hash comment NUL after name', 'name #\0', 'Nul', 2, 5, [token(bytes('name #\0'), 'Name', 0, 4)]);
 for (const [input, error, length] of [
   ['2147483649', 'IntegerRange', 10], ['999999999999999999', 'IntegerRange', 10],
   ['21474836480', 'IntegerRange', 11], ['12name', 'IntegerSuffix', 2],
@@ -68,7 +81,7 @@ bad('multiline location', ' \r\n\t/*missing', 'UnterminatedComment', 9, 4);
 for (let value = 0; value < 256; ++value) {
   const one = Buffer.from([value]);
   if (value === 34) bad('lone quote', one, 'UnterminatedString', 1);
-  else if (/[A-Za-z_0-9 \t\r\n]/.test(one.toString('latin1')) || singles[String.fromCharCode(value)]) good(`byte ${value}`, one);
+  else if (/[A-Za-z_0-9 \t\r\n]/.test(one.toString('latin1')) || singles[String.fromCharCode(value)] || value === 35) good(`byte ${value}`, one);
   else bad(`byte ${value}`, one, value === 0 ? 'Nul' : 'UnsupportedCharacter', 1);
   const string = Buffer.from([34, value, 34]);
   if (value === 34) bad('quote ends string', string, 'UnterminatedString', 1, 2, [token(string, 'Text', 0, 2)]);
@@ -98,6 +111,7 @@ for (const path of ['bootstrap/stage1/lexer.l', 'bootstrap/stage1/main.l',
   'bootstrap/stage1/statements.l', 'bootstrap/stage1/statement_main.l',
   'bootstrap/stage1/headers.l', 'bootstrap/stage1/header_main.l',
   'bootstrap/stage1/functions.l', 'bootstrap/stage1/function_main.l',
+  'bootstrap/stage1/bindings.l', 'bootstrap/stage1/binding_main.l',
   'examples/struct_demo.l', 'examples/enum_demo.l', 'examples/static_buffers.l']) {
   good(path, readFileSync(resolve(root, path)));
 }
@@ -108,19 +122,16 @@ function runBatch(batch) {
   const cases = [];
   for (const [index, fixture] of batch.entries()) {
     const tokens = [...fixture.tokens, fixture.tokens.at(-1), fixture.tokens.at(-1)];
-    // Keep self-tokenization of large compiler sources within the VM budget.
-    // Small fixtures still exercise rewind and replay in the same execution.
-    const passes = tokens.length > 4000 ? 1 : 2;
     const chunks = [];
-    for (let at = 0; at < tokens.length; at += 36) {
+    for (let at = 0; at < tokens.length; at += 24) {
       const name = `check_${index}_${at}`;
-      functions.push(`bool ${name}() {\n${tokens.slice(at, at + 36).map(token =>
+      functions.push(`bool ${name}() {\n${tokens.slice(at, at + 24).map(token =>
         `if (!expect(lexer::Kind::${token.kind},${token.start},${token.length},${token.line},${token.column},${token.magnitude},lexer::Error::${token.error},${quote(token.text)})) return false;`).join('\n')}\nreturn true;}`);
       chunks.push(`if (!${name}()) return false;`);
     }
     functions.push(`bool case_${index}() {
       if (!load(${quote(fixture.input)})) return false;
-      for (int pass = 0; pass < ${passes}; pass++) {
+      for (int pass = 0; pass < 2; pass++) {
         lexer::rewind();
         ${chunks.join('\n')}
         if (lexer::append(byte(65))) return false;
@@ -128,7 +139,7 @@ function runBatch(batch) {
       return true;
     }`);
     cases.push(`if (!case_${index}()) return ${index + 1};`);
-    tokenChecks += tokens.length * passes * 2;
+    tokenChecks += tokens.length * 4;
   }
   const source = resolve(work, 'main.l'), output = resolve(work, 'model.lbc');
   writeFileSync(source, `module tests.main;\nimport l.compiler.lexer as lexer;\n${lexerChecks}\n${functions.join('\n')}\nint main(){${cases.join('\n')}return 0;}\n`);
@@ -155,9 +166,10 @@ for (const fixture of fixtures) {
 }
 if (batch.length) runBatch(batch);
 
-// Stage 1's new keyword tags do not reserve identifiers in the Stage 0 compiler.
+// The provisional lexer reserves these spellings; Stage 0 accepts them as names
+// here. `let`, `in`, `then`, and `var` are already Stage 0 keywords.
 const legacySource = resolve(work, 'legacy_keywords.l'), legacyOutput = resolve(work, 'legacy_keywords.lbc');
-writeFileSync(legacySource, 'module tests.legacy_keywords; int type(int in){return in;} int fn(int in){return type(in);} int then(int in){return fn(in);} int let(int in){return then(in);} int do(int var){return let(var);} int main(){return do(42);}\n');
+writeFileSync(legacySource, 'module tests.legacy_keywords; int type(int x){return x;} int fn(int x){return type(x);} int do(int x){return fn(x);} int main(){return do(42);}\n');
 command(42, ['run', legacySource, '--manifest', manifest]);
 command(0, ['compile', legacySource, '--manifest', manifest, '-o', legacyOutput]);
 command(0, ['check', legacyOutput]);

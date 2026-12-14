@@ -1,13 +1,10 @@
-// Standalone unit-style checks for the Stage 1 expression parser.
-//
-// The driver bootstrap/stage1/expression_main.l reads one expression from
-// stdin, parses it with expressions::parse() (which requires EOF), stays silent
-// on success and prints a diagnostic to stderr on failure. These tests drive
-// that contract directly instead of inspecting AST nodes.
+// The provisional parser owns fn expressions, list/record values and compound
+// annotations. The landed checker has its own exact models in stage1-*.mjs.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { lexerChecks } from './lexer-fixtures.mjs';
 
 const compiler = resolve(process.argv[2]);
 const root = resolve(import.meta.dirname, '..');
@@ -18,12 +15,13 @@ const work = mkdtempSync(resolve(root, 'build/unit-expressions.'));
 const manifest = resolve(work, 'package.json');
 writeFileSync(manifest, JSON.stringify({
   version: 1,
-  package: 'l_compiler',
+  package: 'tests',
   module_roots: [
+    { package: 'tests', prefix: 'tests', path: work },
     { package: 'l_compiler', prefix: 'l.compiler', path: resolve(root, 'bootstrap/stage1') },
     { package: 'stdlib', prefix: 'std', path: resolve(root, 'stdlib') },
   ],
-  dependencies: [{ from: 'l_compiler', to: 'stdlib' }],
+  dependencies: [{ from: 'tests', to: 'l_compiler' }, { from: 'l_compiler', to: 'stdlib' }],
 }));
 
 function invoke(args, options = {}) {
@@ -32,10 +30,11 @@ function invoke(args, options = {}) {
   return result;
 }
 
-// Compile the driver once; every case runs the same compiled artifact.
-const driver = resolve(root, 'bootstrap/stage1/expression_main.l');
+const driver = resolve(root, 'bootstrap/stage1/provisional/expression_main.l');
+const driverManifest = resolve(root, 'bootstrap/stage1/package.json');
 const output = resolve(work, 'expression_main.lbc');
-assert.equal(invoke(['compile', driver, '--manifest', manifest, '-o', output]).status, 0);
+const compiled = invoke(['compile', driver, '--manifest', driverManifest, '-o', output]);
+assert.equal(compiled.status, 0, compiled.stderr);
 assert.equal(invoke(['check', output]).status, 0);
 
 const cases = [];
@@ -109,9 +108,54 @@ for (const { name, input, succeeds } of cases) {
     assert.equal(result.stdout, '', name);
     assert.equal(result.stderr, '', name);
   } else {
-    assert.notEqual(result.status, 0, `${name}: expected a parse failure`);
+    assert.equal(result.status, 65, `${name}: expected a parse failure: ${result.stderr}`);
     assert.equal(result.stdout, '', name);
-    assert.ok(result.stderr.length > 0, `${name}: diagnostic is empty`);
-    assert.match(result.stderr, /error:/, `${name}: diagnostic lacks an error message`);
+    assert.match(result.stderr, /^expression:\d+:\d+: error: .+\n$/, `${name}: malformed diagnostic`);
   }
 }
+
+// Keep exact checks for contracts that differ from the landed models: reversed
+// Binding links, the span of Branches, and the separate provisional do arena.
+const probe = resolve(work, 'provisional_tree.l');
+writeFileSync(probe, `module tests.provisional_tree;
+import l.compiler.provisional.lexer as lexer;
+import l.compiler.provisional.expressions as parser;
+${lexerChecks}
+int main() {
+    if (!load("let x:int=1; in if x then x else 0")) return 1;
+    for (int pass = 0; pass < 2; pass++) {
+        int root = parser::parse();
+        if (root == -1 || parser::node_count() != 9) return 2;
+        parser::Node tree = parser::node(root);
+        parser::Node binding = parser::node(tree.left);
+        if (tree.kind != parser::kind::Let || binding.kind != parser::kind::Binding ||
+            binding.start != 4 || binding.length != 1 || binding.value != 0 || binding.next != -1) return 3;
+        parser::Node initializer = parser::node(binding.left);
+        parser::Node annotation = parser::node(binding.right);
+        if (initializer.kind != parser::kind::Integer || initializer.value != -1 || initializer.start != 10 ||
+            annotation.kind != parser::kind::Type || annotation.value != parser::type_kind::Int ||
+            annotation.start != 6 || annotation.length != 3) return 4;
+        parser::Node conditional = parser::node(tree.right);
+        parser::Node branches = parser::node(conditional.right);
+        if (conditional.kind != parser::kind::If || branches.kind != parser::kind::Branches ||
+            branches.start != 21 || branches.length != 4 || branches.line != 1 || branches.column != 22 ||
+            parser::node(branches.left).kind != parser::kind::Name ||
+            parser::node(branches.right).kind != parser::kind::Integer) return 5;
+    }
+    if (!load("fn():int=>do {var x=1; return x;}")) return 6;
+    parser::Node function = parser::node(parser::parse());
+    parser::Node signature = parser::node(function.right);
+    parser::Node block = parser::node(signature.right);
+    parser::Node variable = parser::node(block.left);
+    if (function.kind != parser::kind::Function || signature.kind != parser::kind::Signature ||
+        block.kind != parser::kind::Block || variable.kind != parser::kind::Variable ||
+        parser::node(variable.left).kind != parser::kind::Binding ||
+        parser::node(variable.next).kind != parser::kind::Return) return 7;
+    if (!load("let x=1; in @") || parser::parse() != -1 || parser::node_count() != 0) return 8;
+    return 0;
+}
+`);
+const tree = invoke(['run', probe, '--manifest', manifest]);
+assert.equal(tree.status, 0, `provisional AST probe failed at assertion ${tree.status}: ${tree.stderr}`);
+assert.equal(tree.stdout, '');
+assert.equal(tree.stderr, '');

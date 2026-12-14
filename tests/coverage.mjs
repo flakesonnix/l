@@ -21,11 +21,13 @@ for (let i = 0; i < sources.length; ++i) {
 invoke(cc, ['--coverage', ...objects, 'tests/entry.c', '-o', resolve(directory, 'l')]);
 invoke('sh', ['tests/run.sh', resolve(directory, 'l')]);
 invoke('node', ['tests/modules.mjs', resolve(directory, 'l')]);
+invoke('node', ['tests/replacement.mjs', resolve(directory, 'l')]);
 invoke('node', ['tests/stage1.mjs', resolve(directory, 'l')]);
 invoke('node', ['tests/stage1-expressions.mjs', resolve(directory, 'l')]);
 invoke('node', ['tests/stage1-statements.mjs', resolve(directory, 'l')]);
 invoke('node', ['tests/stage1-headers.mjs', resolve(directory, 'l')]);
 invoke('node', ['tests/stage1-functions.mjs', resolve(directory, 'l')]);
+invoke('node', ['tests/stage1-bindings.mjs', resolve(directory, 'l')]);
 invoke('node', ['tests/stage1-compiler.mjs', resolve(directory, 'l')]);
 invoke('node', ['tests/stage1-project.mjs', resolve(directory, 'l')]);
 for (const name of ['unit-lexer', 'unit-expressions', 'unit-statements', 'unit-modules', 'unit-executable']) {
@@ -36,7 +38,7 @@ invoke(resolve(directory, 'frontend-test'), []);
 for (const name of ['faults', 'verifier', 'observer', 'fuzz']) {
   if (!existsSync(resolve(root, `tests/${name}.c`))) continue;
   invoke(cc, ['-std=c11', '-Wall', '-Wextra', '-Wpedantic', '-Werror', '--coverage', ...objects,
-    `tests/${name}.c`, ...(name === 'faults' ? ['-Wl,--wrap=calloc,--wrap=fread,--wrap=ferror,--wrap=fclose,--wrap=stat'] : []),
+    `tests/${name}.c`, ...(name === 'faults' ? ['-Wl,--wrap=calloc,--wrap=fopen,--wrap=fread,--wrap=ferror,--wrap=fclose,--wrap=stat'] : []),
     '-o', resolve(directory, `${name}-test`)]);
   invoke(resolve(directory, `${name}-test`), []);
 }

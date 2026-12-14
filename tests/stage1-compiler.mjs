@@ -411,7 +411,7 @@ const replay = resolve(work, 'replay.l');
 const replayOutput = resolve(work, 'replay.lbc');
 writeFileSync(replay, `
 module tests.replay;
-import l.compiler.lexer as lexer;
+import l.compiler.provisional.lexer as lexer;
 import l.compiler.compiler as compiler;
 import l.compiler.diagnostics as diag;
 import l.compiler.strings as strings;

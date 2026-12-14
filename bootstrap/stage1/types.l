@@ -1,7 +1,7 @@
 // Resolve executable annotations to scalar or nominal VM type identities.
 module l.compiler.types;
 
-import l.compiler.expressions as expressions;
+import l.compiler.provisional.expressions as expressions;
 import l.compiler.symbols as symbols;
 import l.compiler.scalar as scalar;
 import l.compiler.records as records;

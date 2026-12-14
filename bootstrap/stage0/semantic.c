@@ -327,9 +327,42 @@ static uint32_t intern_string(Semantic *s, Token token) {
     reserve(s->ctx, (void **)&ast->strings, &ast->string_capacity, ast->string_count + 1, sizeof(*ast->strings));
     ast->strings[ast->string_count] = value; return ast->string_count++;
 }
+static bool value_expression_type(Type type) {
+    return type == TY_INT || type == TY_BOOL || type == TY_BYTE || type == TY_STRING || IS_ENUM(type) || IS_STRUCT(type);
+}
 static Type analyze_expr(Semantic *s, Expr *e) {
     enter(s->ctx, e->token);
     switch (e->kind) {
+    case EX_CONDITIONAL: {
+        if (s->constant_expression) token_fail(s->ctx, e->token, "conditional is not a compile-time constant expression");
+        require(s, e->condition->token, analyze_expr(s, e->condition), TY_BOOL);
+        /* Both alternatives are checked, even when the condition is a literal. */
+        Type yes = analyze_expr(s, e->left), no = analyze_expr(s, e->right);
+        require(s, e->right->token, no, yes);
+        if (!value_expression_type(yes))
+            token_fail(s->ctx, e->token, "conditional branches must have scalar or struct type");
+        e->type = yes; break;
+    }
+    case EX_LET: {
+        if (s->constant_expression) token_fail(s->ctx, e->token, "let is not a compile-time constant expression");
+        Binding *saved = s->bindings;
+        ++s->depth;
+        for (Decl *d = e->bindings; d; d = d->next) {
+            d->type = resolve_type(s, d->type, d->type_name, NULL);
+            /* Eager, sequential scope: the initializer sees outer/earlier bindings only. */
+            Type init = analyze_expr(s, d->value);
+            if (d->type == TY_AUTO) d->type = init;
+            if (!value_expression_type(d->type))
+                token_fail(s->ctx, d->name, "let binding type must be scalar or struct");
+            require(s, d->name, init, d->type);
+            bind(s, d);
+        }
+        e->type = analyze_expr(s, e->right);
+        if (!value_expression_type(e->type))
+            token_fail(s->ctx, e->token, "let body must have scalar or struct type");
+        --s->depth; s->bindings = saved;
+        break;
+    }
     case EX_INT:
         if (e->integer > INT32_MAX || e->integer < INT32_MIN) token_fail(s->ctx, e->token, "integer literal exceeds int range");
         e->type = TY_INT; break;
@@ -342,12 +375,30 @@ static Type analyze_expr(Semantic *s, Expr *e) {
         if (e->left->kind != EX_NAME) token_fail(s->ctx, e->token, "struct literal requires a named struct type");
         e->type = resolve_type(s, TY_NAMED, e->left->token, NULL);
         if (!IS_STRUCT(e->type)) token_fail(s->ctx, e->token, "struct literal requires a struct type");
-        Field *field = struct_type(s, e->type)->fields;
-        for (ExprList *arg = e->args; arg; arg = arg->next) {
-            if (!field) token_fail(s->ctx, e->token, "wrong number of struct initializer fields");
-            require(s, arg->value->token, analyze_expr(s, arg->value), field->type); field = field->next;
+        Struct *record = struct_type(s, e->type);
+        if (e->named || (record->is_record && !e->args)) {
+            bool initialized[L_MAX_FIELDS] = {false};
+            for (ExprList *arg = e->args; arg; arg = arg->next) {
+                Field *field = record->fields; uint32_t index = 0;
+                while (field && !token_equal(field->name, arg->name)) { field = field->next; ++index; }
+                if (!field) token_fail(s->ctx, arg->name, "unknown record initializer field");
+                if (initialized[index]) token_fail(s->ctx, arg->name, "duplicate record initializer field");
+                initialized[index] = true; arg->field = index;
+                require(s, arg->value->token, analyze_expr(s, arg->value), field->type);
+            }
+            uint32_t index = 0;
+            for (Field *field = record->fields; field; field = field->next, ++index)
+                if (!initialized[index]) fail(s->ctx, e->token.line, e->token.column,
+                    "missing record initializer field: %.*s", (int)field->name.length, field->name.text);
+        } else {
+            if (record->is_record) token_fail(s->ctx, e->token, "record literals require named ';'-terminated fields");
+            Field *field = record->fields;
+            for (ExprList *arg = e->args; arg; arg = arg->next) {
+                if (!field) token_fail(s->ctx, e->token, "wrong number of struct initializer fields");
+                require(s, arg->value->token, analyze_expr(s, arg->value), field->type); field = field->next;
+            }
+            if (field) token_fail(s->ctx, e->token, "wrong number of struct initializer fields");
         }
-        if (field) token_fail(s->ctx, e->token, "wrong number of struct initializer fields");
         break;
     }
     case EX_FIELD: {
@@ -457,6 +508,18 @@ static bool analyze_sequence(Semantic *s, Stmt *first) {
     s->reachable = reachable;
     return falls;
 }
+static bool indexed_call_statement(Semantic *s, Stmt *stmt) {
+    /* Only ambiguous named-array syntax carries this shared expression tree. */
+    if (!stmt->expr) return false;
+    ResolvedName name = resolve_name(s, stmt->decl->type_name, false);
+    for (Function *fn = s->ast->functions; fn; fn = fn->next) {
+        if (!function_named(fn, name.module, name.path)) continue;
+        stmt->kind = ST_EXPR; stmt->decl = NULL;
+        (void)analyze_expr(s, stmt->expr);
+        return true;
+    }
+    return false;
+}
 static bool analyze_stmt(Semantic *s, Stmt *stmt) {
     bool falls = true;
     enter(s->ctx, stmt->token);
@@ -468,6 +531,7 @@ static bool analyze_stmt(Semantic *s, Stmt *stmt) {
         --s->depth; s->bindings = saved; break;
     }
     case ST_DECL: {
+        if (indexed_call_statement(s, stmt)) break;
         Decl *d = stmt->decl;
         d->type = resolve_type(s, d->type, d->type_name, NULL);
         if (d->length) {
@@ -682,6 +746,8 @@ void analyze(Context *ctx, Ast *ast) {
         Function scope = {.module = constant->module, .scope = constant->scope};
         Semantic s = {.ctx = ctx, .ast = ast, .fn = &scope};
         constant->type = resolve_type(&s, constant->type, constant->type_name, NULL);
+        if (constant->name_first && constant->type != TY_INT && constant->type != TY_BOOL)
+            token_fail(ctx, constant->name, "name-first constant type must be int or bool");
         if (constant->length && constant->type != TY_INT && constant->type != TY_BOOL && constant->type != TY_BYTE)
             token_fail(ctx, constant->name, "static array element type must be int, bool or byte");
         if (constant->type != TY_INT && constant->type != TY_BOOL && constant->type != TY_BYTE && constant->type != TY_STRING && !IS_ENUM(constant->type))
@@ -701,8 +767,10 @@ void analyze(Context *ctx, Ast *ast) {
             if (fn->exported) public_type(&s, p->name, p->type);
             if (p->type == TY_VOID || p->type == TY_AUTO) token_fail(ctx, p->name, "parameter type must be int, bool, byte, string, enum or struct");
             else parameters[count++] = p->type;
-            Binding *binding = allocate(ctx, sizeof(*binding));
-            *binding = (Binding){p, 0, s.bindings}; s.bindings = binding;
+            if (!fn->separate_signature) {
+                Binding *binding = allocate(ctx, sizeof(*binding));
+                *binding = (Binding){p, 0, s.bindings}; s.bindings = binding;
+            }
         }
         for (Function *other = ast->functions; other != fn; other = other->next)
             if (other->module == fn->module && token_equal(fn->scope, other->scope) && token_equal(fn->name, other->name) && signature(other, parameters, count))
