@@ -35,7 +35,9 @@ jobs:
           node-version: '22'
       - name: Verify workflow concurrency
         if: matrix.target == 'test'
-        run: node tests/workflow.mjs
+        run: |
+          node tests/workflow.mjs
+          node tests/nix-workflow.mjs
       - name: Build and verify
         env:
           TARGET: ${{ matrix.target }}

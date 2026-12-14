@@ -13,10 +13,17 @@ import { gitDependency, gitSources, localDirectory, within } from './git.mjs';
 import { readLock, staleLock, verifyLock, writeLock } from './lock.mjs';
 import { hashSources } from './source-hash.mjs';
 
-const root = resolve(import.meta.dirname, '../..');
-const vm = join(root, 'build/l');
-const resolver = join(root, 'build/lpkg.lbc');
-const compiler = join(root, 'bootstrap/stage1/compile_project.mjs');
+const here = import.meta.dirname;
+// The installed tree keeps its tools beside the adapter in libexec; a checkout
+// keeps them in build/ and bootstrap/stage1/. The containing directory is the
+// only signal, so no environment variables or cwd inspection are needed.
+const installed = basename(dirname(here)) === 'libexec';
+const root = resolve(here, '../..');
+const vm = installed ? join(root, 'bin/l') : join(root, 'build/l');
+const resolver = installed ? join(here, 'lpkg.lbc') : join(root, 'build/lpkg.lbc');
+const driver = installed ? join(here, 'stage1-project-driver.lbc') : join(root, 'build/stage1-project-driver.lbc');
+const compiler = installed ? join(here, 'compile_project.mjs') : join(root, 'bootstrap/stage1/compile_project.mjs');
+const versionFile = join(here, 'VERSION');
 const manifestName = 'lpkg.l';
 const maxPackages = 256;
 const maxEdges = 1024;
@@ -89,7 +96,9 @@ function sandbox(prefix, action) {
 function launch(exe, args, options) {
   const result = spawnSync(exe, args, { maxBuffer: 8 * 1024 * 1024, ...options });
   if (result.error) {
-    if (exe === vm && result.error.code === 'ENOENT') fail('tools not built; run make lpkg');
+    if (exe === vm && result.error.code === 'ENOENT') {
+      fail(installed ? 'bundled toolchain missing' : 'tools not built; run make lpkg');
+    }
     throw result.error;
   }
   if (result.signal) fail(`${basename(exe)} terminated by ${result.signal}`);
@@ -232,7 +241,7 @@ function build(project, config, command, entry, workspace, manifest) {
   const manifestPath = join(workspace, 'package.json');
   const artifact = join(workspace, 'program.lbc');
   writeFileSync(manifestPath, manifest.stdout);
-  const compiled = launch(process.execPath, [compiler, '--manifest', manifestPath, entry], {
+  const compiled = launch(process.execPath, [compiler, '--manifest', manifestPath, '--vm', vm, '--driver', driver, entry], {
     stdio: ['ignore', 'pipe', 'inherit'],
   });
   if (compiled.status !== 0) return compiled.status;
@@ -254,6 +263,11 @@ function build(project, config, command, entry, workspace, manifest) {
 }
 
 function main() {
+  const argv = process.argv.slice(2);
+  if (argv.length === 1 && argv[0] === '--version') {
+    console.log(`lpkg ${readFileSync(versionFile, 'utf8').trim()}`);
+    return 0;
+  }
   let args;
   try {
     args = parseArgs({ allowPositionals: true, options: {

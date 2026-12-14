@@ -85,6 +85,7 @@ Stage 1 suite checks both source execution and serialized bytecode;
 | C frontend, faults, verifier and observer | `make test` builds and runs the C harnesses. |
 | Deterministic mutation and semantic models | `make fuzz` |
 | Workflow concurrency | `node tests/workflow.mjs` |
+| Nix packaging (static; `--nix` also builds) | `node tests/nix-workflow.mjs` |
 
 Do not run test, sanitizer, coverage or fuzz suites concurrently in the same
 checkout: they share `build/` artifacts and temporary serialization paths. Separate
@@ -111,6 +112,8 @@ make test
 exit
 
 nix build
+nix build .#lpkg
+nix run .#lpkg -- --version
 nix run . -- check examples/answer.l --manifest examples/package.json
 nix flake check --print-build-logs
 nix flake check --all-systems --no-build
@@ -136,6 +139,26 @@ Installed manifests retain their relative source roots:
 
 Nix does not create implicit module search paths. Source commands always need an
 explicit manifest; compiled bytecode does not.
+
+`nix build .#lpkg` installs both `$out/bin/l` and `$out/bin/lpkg`. The
+packaged `lpkg --version` prints `lpkg 0.1.0-alpha.1` (from
+`bootstrap/lpkg/VERSION`), and `nix run .#lpkg -- new hello` works from an
+arbitrary working directory; when invoked elsewhere, point the flake reference
+at the checkout, for example `nix run /path/to/L#lpkg -- new hello`. Its wrapper
+uses the Node.js and Git versions pinned by the flake, and the package bundles
+the compiler, resolver bytecode and Stage 1 stdlib, so the installed tool needs
+no L checkout.
+
+For a project outside the repository, register the bundled Stage 1 standard
+library by absolute path:
+
+```sh
+lpkg add "$(nix build --no-link --print-out-paths .#lpkg)/share/l/stdlib/stage1"
+```
+
+The lock workflow is unchanged: `lpkg lock`, `lpkg.lock`, `--locked` and
+`--offline` behave the same as in the development flow. `make lpkg` remains the
+way to build and test `lpkg` from a checkout.
 
 ## CLI examples
 

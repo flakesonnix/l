@@ -294,6 +294,39 @@ generics/concepts, dynamic values, GC, classes, effects, native/LLVM and self-ho
 
 ## Package manager: `lpkg`
 
+`lpkg` is available as a Nix-packaged toolchain or built from this checkout.
+
+### Installed toolchain (Nix)
+
+`nix build .#lpkg` produces a package with both `$out/bin/l` and `$out/bin/lpkg`.
+It bundles the Stage 0 compiler, the L-written resolver and driver bytecode,
+and the Stage 1 standard library. The installed tool needs no L checkout:
+Node.js and Git are pinned by the flake and provided through the Nix wrapper,
+and compiler, resolver and stdlib paths come from the package output.
+
+The packaged version is `0.1.0-alpha.1` (from `bootstrap/lpkg/VERSION`):
+
+```sh
+nix run .#lpkg -- --version          # lpkg 0.1.0-alpha.1
+```
+
+`nix run .#lpkg -- new hello` works from an arbitrary working directory: `lpkg`
+finds its tools inside the package rather than in the current directory. When
+you are outside the checkout, point the flake reference at it, for example
+`nix run /path/to/L#lpkg -- new hello`. A fresh project can register the
+bundled Stage 1 standard library by absolute path:
+
+```sh
+lpkg add "$(nix build --no-link --print-out-paths .#lpkg)/share/l/stdlib/stage1"
+```
+
+Locking is unchanged with the installed toolchain: `lpkg lock` writes the same
+version-1 `lpkg.lock`, and `fetch`, `check`, `build` and `run` keep the `--locked`
+and `--offline` behavior described below. For development from this checkout,
+keep building with `make lpkg` (Node.js 22+) as in the next section.
+
+### Development build (from checkout)
+
 Build `lpkg` from the checkout with `make lpkg` (Node.js 22+). Add `build/` to your
 `PATH` using its absolute path, then create a Stage 1 application or library:
 

@@ -73,6 +73,51 @@
               platforms = systems;
             };
           };
+          lpkg = pkgs.stdenv.mkDerivation {
+            pname = "language-l-lpkg";
+            version = lib.trim (builtins.readFile ./bootstrap/lpkg/VERSION);
+            src = source;
+            strictDeps = true;
+            nativeBuildInputs = [
+              pkgs.git
+              pkgs.nodejs_22
+              pkgs.makeWrapper
+            ];
+            buildPhase = ''
+              runHook preBuild
+              make lpkg
+              runHook postBuild
+            '';
+            # The default stage0 derivation runs the full `make test` suite;
+            # skip it here so tests are not run twice. The packaged tool is
+            # exercised by installCheckPhase instead.
+            doCheck = false;
+            installPhase = ''
+              runHook preInstall
+              install -Dm755 build/l "$out/bin/l"
+              mkdir -p "$out/libexec/lpkg"
+              cp bootstrap/lpkg/*.mjs bootstrap/lpkg/VERSION "$out/libexec/lpkg/"
+              cp build/lpkg.lbc build/stage1-project-driver.lbc "$out/libexec/lpkg/"
+              cp bootstrap/stage1/compile_project.mjs "$out/libexec/lpkg/"
+              mkdir -p "$out/share/l/stdlib"
+              cp -r stdlib/stage1 "$out/share/l/stdlib/"
+              makeWrapper ${pkgs.nodejs_22}/bin/node "$out/bin/lpkg" \
+                --add-flags "$out/libexec/lpkg/lpkg.mjs" \
+                --prefix PATH : ${lib.makeBinPath [ pkgs.git ]}
+              runHook postInstall
+            '';
+            doInstallCheck = true;
+            installCheckPhase = ''
+              runHook preInstallCheck
+              bash tests/lpkg-installed.sh "$out"
+              runHook postInstallCheck
+            '';
+            meta = {
+              description = "Language L package manager with pinned Node.js and Git";
+              mainProgram = "lpkg";
+              platforms = systems;
+            };
+          };
           check =
             name: command:
             pkgs.stdenv.mkDerivation {
@@ -101,9 +146,10 @@
             };
         in
         {
-          inherit pkgs compiler;
+          inherit pkgs compiler lpkg;
           checks = {
             test = compiler;
+            lpkg = lpkg;
             coverage = check "coverage" "make coverage";
             sanitize = check "sanitize" "make sanitize";
             format = pkgs.runCommand "language-l-nix-format" { nativeBuildInputs = [ pkgs.nixfmt ]; } ''
@@ -144,11 +190,16 @@
       packages = lib.mapAttrs (_: env: {
         default = env.compiler;
         l-stage0 = env.compiler;
+        lpkg = env.lpkg;
       }) environments;
       apps = lib.mapAttrs (_: env: {
         default = {
           type = "app";
           program = "${env.compiler}/bin/l";
+        };
+        lpkg = {
+          type = "app";
+          program = "${env.lpkg}/bin/lpkg";
         };
       }) environments;
       checks = lib.mapAttrs (_: env: env.checks) environments;
