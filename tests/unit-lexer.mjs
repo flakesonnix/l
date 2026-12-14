@@ -67,7 +67,7 @@ good('comments with high bytes', Buffer.concat([
   Buffer.from('/*'), Buffer.from([0x80, 0xff]), Buffer.from('*/name //'), Buffer.from([0x80]), Buffer.from('\nint'),
 ]));
 good('line and column positions across lines', ' \r\n\t a\n\tb\r\nc');
-good('hash comment, CRLF and string bytes in the landed lexer', '# before\r\n"# inside" # at EOF', true);
+good('hash comment, CRLF and string bytes', '# before\r\n"# inside" # at EOF');
 
 // ---- Every error class (sticky Invalid token, raw span to detection) ----
 bad('integer range just above limit', '2147483649', 'IntegerRange', 10);
@@ -79,7 +79,7 @@ bad('integer suffix underscore', '1_', 'IntegerSuffix', 1);
 bad('nul byte in source', Buffer.from([0]), 'Nul', 1);
 bad('nul byte in line comment', Buffer.from([47, 47, 0]), 'Nul', 3);
 bad('nul byte in block comment', Buffer.from([47, 42, 0, 42, 47]), 'Nul', 3);
-bad('nul byte in hash comment after a name', 'name #\0', 'Nul', 2, 5, [['Name', 0, 4]], true);
+bad('nul byte in hash comment after a name', 'name #\0', 'Nul', 2, 5, [['Name', 0, 4]]);
 bad('unterminated block comment', '/*abc*', 'UnterminatedComment', 6);
 bad('unterminated string', '"abc', 'UnterminatedString', 4);
 bad('unterminated escape', '"\\', 'UnterminatedEscape', 2);

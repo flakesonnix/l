@@ -97,6 +97,17 @@ running hooks or checking out submodules. A Git package's path dependencies
 must stay inside its repository. Authentication, registries, version
 ranges and incremental builds are not supported.
 
+### Trust model
+
+Dependency URLs and revisions come from `lpkg.l` (including transitive
+manifests) and are fetched over HTTPS only; literal private or loopback
+hostnames are rejected, but DNS is not pinned, so DNS rebinding to a
+private address remains possible. On a cache hit the pinned revision
+in `target/.lpkg-git/` is verified before use. That cache is local
+trusted state: do not build offline from a tarball or other untrusted
+copy containing it. `lpkg.lock` SHA-256 hashes of dependency sources
+are the integrity check for dependency sources.
+
 ## Locking dependencies
 
 `lpkg lock` writes or regenerates the relocatable v1 `lpkg.lock`. It records

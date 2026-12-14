@@ -71,6 +71,7 @@ const accepted = [
   ['int minimum', 'if -2147483648 < -2147483647 then 42 else 0', 42],
 ].map(([name, body, result]) => [name, program(body), result]);
 accepted.push(
+  ['hash line comment', file('# the answer\n', main('42 # trailing comment\n')), 42],
   ['zero arguments', file('let answer = fn(): int => 42;', main('answer()')), 42],
   ['typed nested calls', file(
     'let select: fn(bool, int, int): int = fn(flag: bool, yes: int, no: int): int => if flag then yes else no;',

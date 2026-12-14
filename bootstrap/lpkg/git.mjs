@@ -9,6 +9,106 @@ const maxFiles = 1024;
 const maxPayload = 4 * 1024 * 1024;
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
+function parseIPv4(host) {
+  const parts = host.split('.');
+  if (parts.length !== 4 || parts.some(part => !/^\d+$/.test(part))) return null;
+  const octets = parts.map(Number);
+  return octets.some(octet => octet > 255) ? null : octets;
+}
+
+function isNonPublicIPv4([a, b, c]) {
+  if (a === 0 || a === 10 || a === 127) return true; // unspecified, private, loopback
+  if (a === 100 && b >= 64 && b <= 127) return true; // shared/CGNAT 100.64/10
+  if (a === 169 && b === 254) return true; // link-local
+  if (a === 172 && b >= 16 && b <= 31) return true; // private 172.16/12
+  if (a === 192 && b === 168) return true; // private
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true; // protocol assignments, TEST-NET-1
+  if (a === 192 && b === 88 && c === 99) return true; // deprecated 6to4 relay
+  if (a === 198 && (b === 18 || b === 19)) return true; // benchmarking 198.18/15
+  if (a === 198 && b === 51 && c === 100) return true; // TEST-NET-2
+  if (a === 203 && b === 0 && c === 113) return true; // TEST-NET-3
+  if (a >= 224) return true; // multicast and reserved (incl. broadcast)
+  return false;
+}
+
+function parseIPv6(host) {
+  let source = host;
+  const embedded = /^(.*:)(\d{1,3}(?:\.\d{1,3}){3})$/.exec(source);
+  if (embedded) {
+    const octets = parseIPv4(embedded[2]);
+    if (!octets) return null;
+    const hi = ((octets[0] << 8) | octets[1]).toString(16);
+    const lo = ((octets[2] << 8) | octets[3]).toString(16);
+    source = `${embedded[1]}${hi}:${lo}`;
+  }
+  const halves = source.split('::');
+  if (halves.length > 2) return null;
+  const parseHalf = text => (text ? text.split(':') : []);
+  let groups;
+  if (halves.length === 2) {
+    const left = parseHalf(halves[0]);
+    const right = parseHalf(halves[1]);
+    const missing = 8 - left.length - right.length;
+    if (missing < 0) return null;
+    groups = [...left, ...Array(missing).fill('0'), ...right];
+  } else {
+    groups = parseHalf(source);
+    if (groups.length !== 8) return null;
+  }
+  if (groups.some(group => !/^[0-9a-f]{1,4}$/i.test(group))) return null;
+  return groups.reduce((value, group) => (value << 16n) | BigInt(`0x${group}`), 0n);
+}
+
+function inIPv6Prefix(address, prefix, bits) {
+  const shift = BigInt(128 - bits);
+  return address >> shift === prefix >> shift;
+}
+
+function ipv4FromLow(value) {
+  return [Number((value >> 24n) & 0xffn), Number((value >> 16n) & 0xffn),
+    Number((value >> 8n) & 0xffn), Number(value & 0xffn)];
+}
+
+function isNonPublicIPv6(address) {
+  if (address === 0n || address === 1n) return true; // unspecified, loopback
+  const low32 = address & 0xffffffffn;
+  // IPv4-mapped and deprecated IPv4-compatible forms address the embedded IPv4 host.
+  if ((address >> 32n) === 0xffffn || (address >> 32n) === 0n) return isNonPublicIPv4(ipv4FromLow(low32));
+  if (inIPv6Prefix(address, 0x0064ff9bn << 96n, 96)) return isNonPublicIPv4(ipv4FromLow(low32)); // NAT64
+  if (inIPv6Prefix(address, 0x0064ff9b0001n << 80n, 48)) return true; // local-use NAT64
+  if (inIPv6Prefix(address, 0x2002n << 112n, 16)) { // 6to4 embeds an IPv4 address
+    return isNonPublicIPv4(ipv4FromLow((address >> 80n) & 0xffffffffn));
+  }
+  if (inIPv6Prefix(address, 0x0100n << 112n, 64)) return true; // discard-only
+  if (inIPv6Prefix(address, 0x2001n << 112n, 23)) return true; // IETF special-purpose
+  if (inIPv6Prefix(address, 0x20010db8n << 96n, 32)) return true; // documentation
+  if (inIPv6Prefix(address, 0xfc00n << 112n, 7)) return true; // unique-local
+  if (inIPv6Prefix(address, 0xfe80n << 112n, 10)) return true; // link-local
+  if (inIPv6Prefix(address, 0xfec0n << 112n, 10)) return true; // deprecated site-local
+  if (inIPv6Prefix(address, 0xff00n << 112n, 8)) return true; // multicast
+  return false;
+}
+
+function assertPublicGitHost(hostname) {
+  const reject = () => { throw new Error('Git dependency URLs must use a public HTTPS host'); };
+  const bracketed = hostname.startsWith('[') && hostname.endsWith(']');
+  const host = (bracketed ? hostname.slice(1, -1) : hostname).toLowerCase().replace(/\.+$/, '');
+  if (!host) reject();
+  if (bracketed || host.includes(':')) {
+    const address = parseIPv6(host);
+    if (address === null || isNonPublicIPv6(address)) reject();
+    return;
+  }
+  const ipv4 = parseIPv4(host);
+  if (ipv4) {
+    if (isNonPublicIPv4(ipv4)) reject();
+    return;
+  }
+  // DNS names are checked syntactically; a name rebinding to a private
+  // address at resolution time remains a residual risk.
+  if (host === 'localhost' || host.endsWith('.localhost') || host === 'local' || host.endsWith('.local')) reject();
+}
+
 export function gitDependency(value) {
   if (!value || typeof value !== 'object' || Object.keys(value).length !== 2 ||
       typeof value.git !== 'string' || typeof value.rev !== 'string' ||
@@ -20,6 +120,7 @@ export function gitDependency(value) {
   if (!url.hostname || url.username || url.password) {
     throw new Error('Git dependency URLs must not contain credentials');
   }
+  assertPublicGitHost(url.hostname);
   return { git: url.href, rev: value.rev };
 }
 
@@ -59,26 +160,42 @@ function repoGit(repo, args, input) {
 function checkPin(repo, dep) {
   const actual = repoGit(repo, ['rev-parse', '--verify', 'refs/lpkg/pinned^{commit}']).toString().trim();
   if (actual !== dep.rev) throw new Error(`Git dependency does not resolve to commit ${dep.rev}`);
+  repoGit(repo, ['cat-file', '-e', `${dep.rev}^{commit}`]);
+}
+
+function cachedPinMatches(repo, dep) {
+  try {
+    const pinned = repoGit(repo, ['rev-parse', '--verify', 'refs/lpkg/pinned']).toString().trim();
+    if (pinned !== dep.rev) return false;
+    checkPin(repo, dep);
+    return true;
+  } catch { return false; }
 }
 
 function cacheRepo(project, workspace, key, dep, offline) {
   const target = localDirectory(join(project, 'target'));
   const cache = localDirectory(join(target, '.lpkg-git'));
   const repo = join(cache, key);
-  if (!lstatSync(repo, { throwIfNoEntry: false })) {
+  const existing = lstatSync(repo, { throwIfNoEntry: false });
+  if (existing) {
+    if (!existing.isDirectory()) throw new Error(`not a Git cache directory: ${repo}`);
+    if (cachedPinMatches(repo, dep)) return repo;
     if (offline) throw new Error(`Git dependency is not cached (--offline): ${dep.git} at ${dep.rev}`);
-    const staging = mkdtempSync(join(cache, '.fetch-'));
-    try {
-      git(workspace, ['init', '--bare', '--object-format=sha1', '--template=', '--quiet', staging]);
-      repoGit(staging, ['-c', 'fetch.fsckObjects=true', 'fetch', '--quiet', '--depth=1', '--no-tags',
-        '--no-auto-maintenance', '--no-recurse-submodules', '--',
-        dep.git, `${dep.rev}:refs/lpkg/pinned`]);
-      checkPin(staging, dep);
-      try { renameSync(staging, repo); } catch (error) {
-        if (error.code !== 'EEXIST' && error.code !== 'ENOTEMPTY') throw error;
-      }
-    } finally { rmSync(staging, { recursive: true, force: true }); }
+    rmSync(repo, { recursive: true, force: true });
+  } else if (offline) {
+    throw new Error(`Git dependency is not cached (--offline): ${dep.git} at ${dep.rev}`);
   }
+  const staging = mkdtempSync(join(cache, '.fetch-'));
+  try {
+    git(workspace, ['init', '--bare', '--object-format=sha1', '--template=', '--quiet', staging]);
+    repoGit(staging, ['-c', 'fetch.fsckObjects=true', 'fetch', '--quiet', '--depth=1', '--no-tags',
+      '--no-auto-maintenance', '--no-recurse-submodules', '--',
+      dep.git, `${dep.rev}:refs/lpkg/pinned`]);
+    checkPin(staging, dep);
+    try { renameSync(staging, repo); } catch (error) {
+      if (error.code !== 'EEXIST' && error.code !== 'ENOTEMPTY') throw error;
+    }
+  } finally { rmSync(staging, { recursive: true, force: true }); }
   if (!lstatSync(repo).isDirectory()) throw new Error(`not a Git cache directory: ${repo}`);
   checkPin(repo, dep);
   return repo;

@@ -120,6 +120,27 @@ process.exitCode = call.status ?? 1;
   const add = dep => ['add', '--git', dep.git, '--rev', dep.rev];
   assert.match(cli(add({ ...bridge, git: 'http://example.org/repo' }), 65).stderr, /public HTTPS/);
   assert.match(cli(add({ ...bridge, git: 'https://user@example.org/repo' }), 65).stderr, /credentials/);
+  const nonPublicHosts = [
+    'https://localhost/repo.git',
+    'https://sub.localhost/repo.git',
+    'https://host.local/repo.git',
+    'https://127.0.0.1/repo.git',
+    'https://10.0.0.1/repo.git',
+    'https://172.16.0.1/repo.git',
+    'https://192.168.0.1/repo.git',
+    'https://169.254.169.254/repo.git',
+    'https://0.0.0.0/repo.git',
+    'https://100.64.0.1/repo.git',
+    'https://[::1]/repo.git',
+    'https://[::]/repo.git',
+    'https://[::ffff:7f00:1]/repo.git',
+    'https://[fe80::1]/repo.git',
+    'https://[fd00::1]/repo.git',
+    'https://[2001:db8::1]/repo.git',
+  ];
+  for (const gitUrl of nonPublicHosts) {
+    assert.match(cli(add({ ...bridge, git: gitUrl }), 65).stderr, /public HTTPS/);
+  }
   assert.match(cli(add({ ...bridge, rev: 'main' }), 65).stderr, /full 40-digit/);
   assert.match(cli([...add(bridge), '--offline'], 65).stderr, /not cached/);
   assert.deepEqual(fetches(), []);

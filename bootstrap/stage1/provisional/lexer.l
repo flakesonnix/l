@@ -289,6 +289,14 @@ pub Token next() {
             }
             continue;
         }
+        if (value == 35) {
+            while (position < source_length && peek(0) != 10) {
+                int current = peek(0);
+                advance();
+                if (current == 0) return reject(Error::Nul);
+            }
+            continue;
+        }
         if (value == 47 && peek(1) == 42) {
             advance();
             advance();

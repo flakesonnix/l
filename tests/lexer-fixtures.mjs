@@ -21,7 +21,7 @@ const commonPairs = { '==': 'Equal', '!=': 'NotEqual', '<=': 'LessEqual', '>=': 
 const provisionalPairs = { ...commonPairs, '..': 'Range' };
 export const pairs = { ...commonPairs, '->': 'ThinArrow', '..': 'Range' };
 const landedTrivia = /^(?:[ \t\r\n]+|\/\/[^\n\0]*|#[^\n\0]*|\/\*(?:(?!\*\/|\0)[\s\S])*\*\/)/;
-const provisionalTrivia = /^(?:[ \t\r\n]+|\/\/[^\n\0]*|\/\*(?:(?!\*\/|\0)[\s\S])*\*\/)/;
+const provisionalTrivia = /^(?:[ \t\r\n]+|\/\/[^\n\0]*|#[^\n\0]*|\/\*(?:(?!\*\/|\0)[\s\S])*\*\/)/;
 
 function position(source, start) {
   const prefix = source.subarray(0, start).toString('latin1');

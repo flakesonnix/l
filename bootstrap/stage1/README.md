@@ -1191,6 +1191,9 @@ The stdin driver accepts one module without imports. Its entry point is
 `pub let main = fn(): int => ...;`. Calls use `f(a, b)`, evaluate arguments
 left to right, and can call later declarations or recurse. Functions as values,
 partial application, closures, runtime lists and namespaces are not supported.
+List literals, anonymous record literals, and `fn` values parse but are
+rejected by the compiler as unsupported. Register and argument arenas are
+program-wide (4,096 registers and 2,048 arguments total, not per function).
 `void` is a result type only. Function signatures use exact types.
 
 ```sh
@@ -1234,10 +1237,11 @@ require braces after `do`. `break` and `continue` apply to the innermost loop.
 Types are `int`, `bool`, `byte` and `string`, optionally inferred. Forward
 references work, but type inference and evaluated dependency cycles are errors.
 Conditions must be bool and value branches must match; evaluation skips unselected
-branches and short-circuited operands. `&&` and `||` work only in constant
-expressions. Constants are inlined; there are no global cells or runtime
-initializers. Evaluated overflow, division by zero, narrowing and bounds
-failures in constants are compile errors. Equivalent runtime failures trap.
+branches and short-circuited operands. Runtime `&&` and `||` are unsupported;
+they work only in constant expressions. Constants are inlined; there are no
+global cells or runtime initializers. Evaluated overflow, division by zero,
+narrowing and bounds failures in constants are compile errors. Equivalent
+runtime failures trap.
 
 ### Literal-backed strings
 

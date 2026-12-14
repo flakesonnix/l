@@ -72,6 +72,36 @@ followed by unrelated colons and lookahead over decoded string tokens. The
 experimental compiler suites separately verify emitted bytecode and compare
 results and diagnostics against equivalent Stage 0 programs.
 
+#### Landed regression notes
+
+- **Grouped/postfix `while` lookahead** (`tests/replacement.mjs`,
+  `tests/modules.mjs`, `tests/stage1-bindings.mjs`): a leading group may
+  continue through postfixes (fields, indexes, `++`/`--`, unit-`()` results),
+  grouped calls/constructors and infix/application tails before `: do`, and
+  `: do` still selects the Nix body over a C-style body. Delimiter lookahead
+  is token-only (no speculative AST), stops at the first matching close, and
+  must not let a C block borrow a following `:`; keep nested groups,
+  record/array syntax, typed `let`, string-token boundaries, condition
+  evaluation counts, record copies, lvalue checks and bounds/trap recovery.
+  The binding parser applies the analogous first-matching-`}` gate after a
+  grouped condition.
+- **Manifest-prefix trivia** (`tests/modules.mjs`, `tests/fuzz.c`): a
+  `module_roots` prefix is a decoded canonical name, not a source fragment.
+  Whitespace or `#`/`//`/`/* */` comments anywhere in it — including
+  JSON-escaped trivia, in unused roots and in either registration order —
+  reject as `invalid module path prefix` (status 65) without replacing an
+  existing `compile -o` output. Empty and valid canonical prefixes, and
+  ordinary JSON formatting, still resolve.
+- **Input-close/EOF models** (`tests/faults.c`): an interposed `fclose`
+  failure after reading returns 74, publishes no length, and leaves
+  inputs/existing outputs unchanged; a fresh retry returns the exact bytes
+  and trailing NUL. This covers entry sources, manifests, imports and
+  bytecode. Read errors and the 16 MiB limit precede EOF completion, and
+  once a successful read reports EOF the reader must not allocate a larger
+  unused buffer (EOF-budget models include 16 MiB minus one byte).
+  Allocation-failure paths keep status 65 and their original diagnostic,
+  with exactly one real close.
+
 ## CLI examples
 
 | Command | Behavior |
@@ -103,7 +133,20 @@ atomic writes or safety under concurrent filesystem changes.
 ## Artifact compatibility
 
 See [Bytecode and the VM](BYTECODE.md#artifact-compatibility) for the current
-format and migration notes.
+format and migration notes. Per-slice notes, condensed from the landed
+history there:
+
+| Slice | IR/bytecode | Note |
+| --- | --- | --- |
+| Literal-backed strings baseline | 1.7 | Exact-version loading only; `string` reserved. |
+| Byte-oriented standard I/O | 1.8 | Four stream opcodes added to 1.7; recompile older artifacts. |
+| Static arrays; models, observers, Nix and CI | 1.9 | Global length metadata and indexed global access; no later format bump. |
+| Landed replacement slices | 1.9 | Name-first constants/aliases/namespaces/enums/records, scalar and aggregate `let`/conditionals, typed Nix functions, `var` locals, range and Nix `while` loops (including grouped/postfix condition continuations), hash comments, conditional-expression statements and indexed-call statements reuse existing AST/bytecode; no new runtime representation or serialized AST. |
+| Syntax-only Stage 1 frontend; experimental compiler | 1.9 | Provisional syntax-driver ASTs are in-memory only; the experimental compiler emits the same 1.9 format. |
+
+The table is history, not a list of formats the loader still accepts: only
+the exact current version (1.9) loads, even for programs that do not use the
+newest feature. Recompile older artifacts from source.
 
 ## Nix workflow
 
