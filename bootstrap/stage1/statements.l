@@ -349,7 +349,7 @@ int statement() {
                 body = do_body();
             } else if ((expressions::has_infix_or_postfix() &&
                         !at(lexer::Kind::Plus) && !at(lexer::Kind::Minus)) ||
-                       (at(lexer::Kind::LeftBrace) && lexer::colon_before_semicolon())) {
+                       (at(lexer::Kind::LeftBrace) && lexer::while_brace_continues())) {
                 test = expressions::parse_continuation(test);
                 expect(lexer::Kind::Colon, Error::ExpectedColon);
                 body = do_body();
