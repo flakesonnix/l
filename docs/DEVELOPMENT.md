@@ -18,10 +18,12 @@ functions keep their original grammar; new bodies use Nix-style calls to either
 kind. Inside `do`, `var name[: Type] = expr;` and `for (var ...)` are name-first
 spellings of the existing mutable local declaration. `for i in a..b: do { ... }`
 is a half-open int range desugared into the same counting-loop AST, and
-`while cond: do { ... }` is the Nix spelling of the existing condition loop. The semantic checker,
-backend and L-written parser sources are unchanged. The goal is Nix-based
-surface syntax with loops/mutation, not lazy evaluation, currying or a second
-compiler.
+`while cond: do { ... }` is the Nix spelling of the existing condition loop. The
+semantic checker and backend are unchanged by that slice. The L-written
+binding parser now records the same forms syntax-only, with no name
+resolution, type checking, lowering or code generation. The goal is
+Nix-based surface syntax with loops/mutation, not lazy evaluation,
+currying or a second compiler.
 
 The important bits have not changed: static types, eager left-to-right evaluation,
 explicit manifests, [module rules](../spec/module-system-v0.1.1.md), and bytecode
@@ -73,13 +75,14 @@ fuzz diagnostics and generated inputs go to `build/fuzz.log`. Arbitrary bytecode
 mutants and possibly cyclic verifier graphs are checked, never executed. Programs
 that do run have independently known results, traps or resource-limit expectations.
 
-The three main places to look when adding a regression test are:
+The main places to look when adding a regression test are:
 
 | Suite | What it gives you |
 | --- | --- |
 | `tests/replacement.mjs` | Real CLI checks, source/bytecode agreement, exact types, scopes, diagnostics, visibility, deterministic output and rejection without clobbering an existing file. |
 | `tests/modules.mjs` | Cross-package DAGs, import/root reordering, shared nominal/storage identity and independent BigInt models. |
 | `tests/fuzz.c` | Full-width value/effect models, lexical cells, selected branches, copies, traps, cleanup and successful retries. |
+| `tests/stage1-bindings.mjs` | Syntax-only L parser trees for `do` bodies, `var` locals, `RangeFor` and Nix `while`: fields, links, spans, replay and rollback, without executing input. |
 
 Keep the oracle separate from the compiler. Constants use host-side arithmetic;
 scalar expressions track bytes, string content IDs and enum payloads; record

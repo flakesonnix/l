@@ -302,11 +302,12 @@ a Nix-style helper with a bounded `for` loop and returns 42:
 ./build/l run build/functions.lbc                # Exit code 42
 ```
 
-The L-written Stage 1 drivers do **not** parse these new signatures, colon
-parameters, application, `do` bodies, name-first local declarations, range loops
-or Nix-style `while` yet. Their older C-style contracts below
-are unchanged. This extension builds on the aggregate-expression slice, not on a
-new backend or a self-hosted compiler.
+The L-written Stage 1 binding driver now records these signatures, colon
+parameters, application, `do` bodies, name-first `var` locals, range loops
+and Nix-style `while` syntactically. It still does not resolve names, check
+types, evaluate or generate code for them, and the older L-written drivers
+keep their C-style contracts. This extension builds on the
+aggregate-expression slice, not on a new backend or a self-hosted compiler.
 Their older L-written tokenizers still use C comments; this Stage 0 extension
 does not add `#` comments to those standalone drivers.
 
