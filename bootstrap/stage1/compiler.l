@@ -48,6 +48,7 @@ namespace opcode {
     pub const int Return = 19;
     pub const int RecordMake = 26;
     pub const int FieldLoad = 27;
+    pub const int FieldStore = 28;
     pub const int ToByte = 29;
     pub const int ToInt = 30;
     pub const int StringLength = 31;
@@ -111,6 +112,7 @@ static int binding_starts[expressions::max_nodes];
 static int binding_lengths[expressions::max_nodes];
 static int binding_slots[expressions::max_nodes];
 static int binding_types[expressions::max_nodes];
+static bool binding_is_var[expressions::max_nodes];
 static int binding_heads[name_buckets];
 static int binding_buckets[expressions::max_nodes];
 static int binding_links[expressions::max_nodes];
@@ -198,13 +200,20 @@ int resolve_call(int id) {
     return symbols::index_at(symbol);
 }
 
-int assignment_slot(int id, expressions::Node name) {
+int assignment_binding(int id, expressions::Node name, bool field) {
     int index = find_local(name);
     if (index != -1) {
-        if (name.right == -1 && !records::is_record(binding_types[index])) return index;
-        reject(Error::Unsupported, name);
-        return -1;
+        if (name.right != -1) { reject(Error::Unsupported, name); return -1; }
+        bool record = records::is_record(binding_types[index]);
+        if (field && !record) { reject(Error::Unsupported, name); return -1; }
+        // Keep scalar assignment rules unchanged; records require an explicit var.
+        if (record && !binding_is_var[index]) {
+            reject(Error::ReadonlyRecord, name);
+            return -1;
+        }
+        return index;
     }
+    if (field) { reject(Error::Unsupported, name); return -1; }
     int symbol = symbols::resolve(id);
     if (!ok()) return -1;
     if (symbols::kind_at(symbol) == symbols::Value) reject(Error::Immutable, name);
@@ -227,7 +236,7 @@ int lower_name(int id, expressions::Node node) {
     return constant(values::value_at(value), values::type_at(value), node);
 }
 
-void bind_local(expressions::Node at, int variable, int type) {
+void bind_local(expressions::Node at, int variable, int type, bool is_var) {
     if (binding_count == expressions::max_nodes) { reject(Error::Limit, at); return; }
     int bucket = symbols::bucket_at(at.start, at.length);
     binding_buckets[binding_count] = bucket;
@@ -237,6 +246,7 @@ void bind_local(expressions::Node at, int variable, int type) {
     binding_lengths[binding_count] = at.length;
     binding_slots[binding_count] = variable;
     binding_types[binding_count] = type;
+    binding_is_var[binding_count] = is_var;
     binding_count++;
 }
 
@@ -412,14 +422,29 @@ int compile_expression(int id, int depth) {
         return result;
     }
     if (node.kind == expressions::kind::Assign) {
-        expressions::Node name = expressions::node(node.left);
+        expressions::Node target = expressions::node(node.left);
+        bool is_field = target.kind == expressions::kind::Field;
+        int receiver = node.left;
+        expressions::Node name = target;
+        if (is_field) {
+            receiver = target.left;
+            name = expressions::node(receiver);
+        }
         if (name.kind != expressions::kind::Name) { reject(Error::Unsupported, node); return -1; }
-        int index = assignment_slot(node.left, name);
+        int index = assignment_binding(receiver, name, is_field);
         if (!ok()) return -1;
+        int type = binding_types[index];
+        int field = -1;
+        if (is_field) {
+            field = records::find_field(type, target);
+            if (!ok()) return -1;
+            type = records::field_type(type, field);
+        }
         int value = compile_expression(node.right, depth + 1);
         if (!ok()) return -1;
-        if (value_type(value) != binding_types[index]) { reject(Error::Type, node); return -1; }
-        instruction(opcode::Store, binding_slots[index], value, 0, 0, node);
+        if (value_type(value) != type) { reject(Error::Type, node); return -1; }
+        if (is_field) instruction(opcode::FieldStore, binding_slots[index], value, field, 0, node);
+        else instruction(opcode::Store, binding_slots[index], value, 0, 0, node);
         return value;
     }
     if (node.kind == expressions::kind::Let) {
@@ -445,7 +470,7 @@ int compile_expression(int id, int depth) {
             int variable = slot(declared, binding);
             if (!ok()) return -1;
             instruction(opcode::Store, variable, value, 0, 0, binding);
-            bind_local(binding, variable, declared);
+            bind_local(binding, variable, declared, false);
             if (!ok()) return -1;
             initial = binding.next;
         }
@@ -569,7 +594,7 @@ bool compile_range(expressions::Node node, int depth) {
     int index = slot(type_tag::Int, bounds);
     if (!ok()) return false;
     instruction(opcode::Store, index, lower, 0, 0, bounds);
-    bind_local(bounds, index, type_tag::Int);
+    bind_local(bounds, index, type_tag::Int, false);
 
     int start = pc();
     int current = register(type_tag::Int, bounds);
@@ -626,12 +651,11 @@ bool compile_statement(int id, int depth) {
         }
         if (!ok()) return false;
         if (type == type_tag::Void) { reject(Error::Type, binding); return false; }
-        if (records::is_record(type)) { reject(Error::Unsupported, binding); return false; }
         if (find_local(binding) >= scope_start) { reject(Error::Duplicate, binding); return false; }
         int variable = slot(type, binding);
         if (!ok()) return false;
         instruction(opcode::Store, variable, value, 0, 0, binding);
-        bind_local(binding, variable, type);
+        bind_local(binding, variable, type, true);
         return true;
     }
     if (node.kind == expressions::kind::Statement) {
@@ -782,7 +806,7 @@ void resolve_signature(int id, bool standard_io) {
         parameter_types[end++] = type;
         // Earlier parameters are in scope for later annotations, but do not
         // allocate slots until body lowering.
-        bind_local(parameter, no_register, type);
+        bind_local(parameter, no_register, type, false);
         if (!ok()) return;
         parameter_id = parameter.next;
     }
@@ -841,7 +865,7 @@ void compile_body(int function) {
         int type = parameter_types[index];
         int variable = slot(type, name);
         if (!ok()) return;
-        bind_local(name, variable, type);
+        bind_local(name, variable, type, false);
         if (!ok()) return;
         parameter = name.next;
     }

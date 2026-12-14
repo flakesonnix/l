@@ -42,9 +42,11 @@ const variants = [
 const file = (...declarations) => `module app.main;\n${declarations.join('\n')}\n`;
 const main = body => `pub let main = fn(): int => ${body};`;
 const program = body => file(main(body));
+const pointType = 'type P = {x:int;};';
 const helpers = Array.from({ length: 256 }, (_, i) => `let helper${i} = fn(): int => 42;`);
 const entryError = 'expected pub let main with no parameters and int result';
 const unsupported = 'unsupported form in the executable slice';
+const readonlyRecord = 'cannot assign to a read-only record binding; use var';
 const allBytes = Buffer.from(Array.from({ length: 256 }, (_, i) => i));
 const allEscapes = Array.from(allBytes, octet => `\\x${octet.toString(16).padStart(2, '0')}`).join('');
 const accepted = [
@@ -146,6 +148,35 @@ accepted.push(
     'type Point = { x: int; y: int; };',
     'let shift = fn(p: Point): Point => Point { x = p.x + 1; y = p.y; };',
   ), 42],
+  ['mutable record assignment results and copy isolation', file(
+    pointType,
+    main(`do {
+      var source = P { x = 20; };
+      var target: P = P { x = 0; };
+      var saved = (target = source);
+      var value = (target.x = saved.x + 2);
+      if (source.x != 20) return 1;
+      if (saved.x != 20) return 2;
+      if (target.x != 22) return 3;
+      return source.x + value;
+    }`),
+  ), 42],
+  ['mutable record scope and scalar field types', file(
+    'type P = {ready:bool; code:byte;};',
+    main(`do {
+      var p = P { ready = false; code = byte(0); };
+      {
+        var p = P { ready = false; code = byte(0); };
+        p.ready = true;
+        if (!p.ready) return 2;
+      }
+      if (p.ready) return 1;
+      for i in 41..43: do {
+        p.code = byte(i);
+      }
+      return int(p.code);
+    }`),
+  ), 42],
   ['function table full', file(...helpers.slice(0, 255), main('helper254()')), 42],
   ['wide signature', file(main('42'),
     `let wide = fn(${Array.from({ length: 1019 }, (_, i) => `a${i}: int`).join(',')}): int => a1018;`,
@@ -189,8 +220,27 @@ rejected.push(
   ['positional constructors not executed', file('type P = {x:int;};', main('P {42}.x')), unsupported],
   ['non-assignment in named constructor', file('type P = {x:int;};', main('P {42;}.x')), 'invalid source'],
   ['nested record not supported', file('type P = {x:int;}; type Q = {p:P;};', main('42')), unsupported],
-  ['record field writes deferred', file('type P = {x:int;};', main('let p = P {x=0;}; in p.x=42')), unsupported],
-  ['record var bindings deferred', file('type P = {x:int;};', 'pub let main = fn(): int => do {var p = P {x=42;}; return p.x;};'), unsupported],
+  ['let record field write', file(pointType, main('let p = P {x=0;}; in p.x=42')), readonlyRecord],
+  ['let record replacement', file(pointType, main('let p = P {x=0;}; in (p = P {x=42;}).x')), readonlyRecord],
+  ['record parameter field write', file(pointType, 'let set = fn(p: P): int => p.x=42;', main('42')), readonlyRecord],
+  ['record parameter replacement', file(pointType, 'let set = fn(p: P): P => p = P {x=42;};', main('42')), readonlyRecord],
+  ['readonly record shadows mutable record', file(pointType,
+    main('do {var p = P {x=0;}; return let p = P {x=0;}; in p.x=42;}'),
+  ), readonlyRecord],
+  ['unknown record field write', file(pointType,
+    main('do {var p = P {x=0;}; return p.y=42;}'),
+  ), 'unknown record field'],
+  ['record field write type mismatch', file(pointType,
+    main('do {var p = P {x=0;}; p.x=true; return 42;}'),
+  ), 'type mismatch'],
+  ['record replacement nominal mismatch', file(pointType, 'type Q = {x:int;};',
+    main('do {var p = P {x=0;}; p = Q {x=42;}; return p.x;}'),
+  ), 'type mismatch'],
+  ['temporary record field write', file(pointType, main('P {x=0;}.x=42')), unsupported],
+  ['chained record field write', file('type P = {text:string;};',
+    main('do {var p = P {text="x";}; return p.text.length=42;}'),
+  ), unsupported],
+  ['non-record field write', file(main('do {var s = "x"; return s.length=42;}')), unsupported],
   ['record equality is unavailable', file('type P = {x:int;};', main('if P {x=0;} == P {x=0;} then 42 else 0')), 'type mismatch'],
   ['record module bindings deferred', file('type P = {x:int;}; let p = P {x=42;};', main('42')), 'unsupported form in a constant initializer'],
   ['unselected arm checked', file('let answer = if true then 42 else false;', main('42')), 'type mismatch'],

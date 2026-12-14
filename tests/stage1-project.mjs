@@ -774,6 +774,34 @@ pair('selective-renamed-record-type', {
     'int main(){return total(Pair{20,22,""});}',
   ],
 });
+pair('mutating-an-imported-record-copy', {
+  'src/points.l': points,
+  'src/main.l': [
+    'module app.main; import app.points as points;',
+    `let update = fn(p: points::Point): points::Point => do {
+    var copy: points::Point = p;
+    copy.x = 20;
+    copy.label = "updated";
+    return copy;
+};
+pub let main = fn(): int => do {
+    var original = points::build(0);
+    var changed = update(original);
+    if (original.x != 0) return 1;
+    if (original.label != "P") return 2;
+    if (changed.label != "updated") return 3;
+    return points::total(changed);
+};`,
+    `points::Point update(points::Point p){
+    points::Point copy=p;copy.x=20;copy.label="updated";return copy;
+}
+int main(){
+    points::Point original=points::build(0);points::Point changed=update(original);
+    if(original.x!=0)return 1;if(original.label!="P")return 2;if(changed.label!="updated")return 3;
+    return points::total(changed);
+}`,
+  ],
+});
 pair('constructor-source-order', {
   'src/main.l': [
     'module app.main;',

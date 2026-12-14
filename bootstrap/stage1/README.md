@@ -1069,7 +1069,8 @@ pub let main = fn(): int => do {
 ```
 
 `var name[: Type] = expression;` declares an initialized mutable local.
-The type is inferred if omitted. A block can shadow outer names, but duplicate
+The type is inferred if omitted. Locals can hold scalars or
+[nominal records](#nominal-records). A block can shadow outer names, but duplicate
 names in the same block are rejected. Existing `let/in` expressions still work
 as before. `do` bodies support nested blocks, `if (condition) statement` with
 optional `else`, and expression statements such as assignments and I/O calls.
@@ -1148,16 +1149,30 @@ new runtime representation.
 
 `Name { field = value; ... }` requires every field exactly once, with exact
 types. Initializers evaluate in written order; storage follows field declaration
-order. Record values can be held by local `let` bindings, read via `p.field`,
+order. Record values can be held by local bindings, read via `p.field`,
 passed as parameters and returned by value. `pub` record types can be imported
 by qualification or selective import. A public function cannot expose a
 private record type in its signature. Type annotations and constructors both
 honor lexical shadowing: a local can hide a type or module alias, and an
 earlier parameter can hide a name in a later parameter's annotation.
 
+```l
+var original = Point { x = 20; y = 22; };
+var p: Point = original;
+p.x = 0;
+p = original;
+```
+
+In a `do` body, a local `var` can be updated with `p.field = value` or
+replaced with `p = other`. Field writes require the exact scalar field type,
+and whole-record assignments require the same nominal type. Both assignments
+yield the right-hand value. Records are copied by value, so writing `p.x`
+does not change `original.x`. Record `let` bindings and parameters remain
+read-only, and writes to temporary records or chained fields are not supported.
+
 Anonymous record types and legacy positional constructors remain syntax-only.
-Field writes, mutable record bindings, nested records, record equality, module
-record constants and transparent aliases are not part of this slice.
+Nested records, record equality, module record constants and transparent
+aliases are not part of this slice.
 
 The [points demo](../../examples/new_project/points_demo.l) imports a public
 record and uses it across function calls.

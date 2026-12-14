@@ -42,7 +42,9 @@ Stage 1 projects can also explicitly import `std.io` for binary-safe stream I/O.
 Imperative `fn` bodies support local `var`, `while`, half-open integer ranges
 and scoped `break`/`continue`. Stage 0's source grammar is unchanged.
 Stage 1 also lowers nominal records with scalar fields to the existing struct
-table and supports named construction, field reads, and by-value calls.
+table. It supports named construction, field reads and by-value calls.
+Local `var` bindings can hold records, replace whole values and update fields
+without changing other copies.
 Module/namespace files also accept provisional `[pub] let name: Type = value;`
 bindings, with optional annotations and no `in` body.
 Provisional `[pub] type Name = Type;` declarations accept the same recursive type
