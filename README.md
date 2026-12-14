@@ -13,6 +13,7 @@ GitHub review order and merge instructions: [review guide](docs/REVIEWING.md).
 | --- | --- |
 | [`bootstrap/stage0/`](bootstrap/stage0/) | C11 compiler, verifier, bytecode loader and VM. |
 | [`bootstrap/stage1/`](bootstrap/stage1/README.md) | L-written syntax drivers and a narrow bytecode compiler, built and run by Stage 0. |
+| [`bootstrap/lpkg/`](bootstrap/lpkg/) | `lpkg`, a local package manager with a resolver written in L. |
 | [`examples/`](examples/) | Runnable Stage 0 and Stage 1 programs with explicit package manifests. |
 | [`stdlib/`](stdlib/) | Stream intrinsics and small, explicitly imported standard modules. |
 | [`spec/`](spec/) | Normative module-system rules, not a claim of full language implementation. |
@@ -283,8 +284,56 @@ These are seed-profile limits, not general L language limits.
 
 Not implemented yet: other primitive types,
 dynamic strings, file/network I/O, nested/array-field structs, pointers/slices, ownership/borrows,
-generics/concepts, dynamic values, GC, classes, effects, native/LLVM, self-hosting and build/package
-management. The repository does not imply these subsystems have been implemented.
+generics/concepts, dynamic values, GC, classes, effects, native/LLVM and self-hosting.
+
+## Local package manager: `lpkg`
+
+Build `lpkg` from the checkout with `make lpkg` (Node.js 22+). Add `build/` to your
+`PATH` using its absolute path, then create a Stage 1 application or library:
+
+```sh
+make lpkg
+export PATH="$PWD/build:$PATH"
+L="$PWD"
+lpkg new hello
+lpkg new helper --lib
+cd hello
+lpkg add ../helper
+lpkg add "$L/stdlib/stage1"
+lpkg check
+lpkg build    # Prints the path to target/hello.lbc
+lpkg run
+```
+
+Use `import helper.lib;` or `import std.io;` in `src/main.l` to use the added
+packages. `check`, `build` and `run` find the closest `lpkg.json` in the current
+directory or its parents. They compile `<prefix>.main` by default; `--entry`
+selects a different module with a public `main`. `check` verifies without saving
+an artifact. `run` forwards standard streams and returns the program's exit
+status.
+
+The experimental `lpkg.json` describes one package. The tool generates the
+compiler's existing version 1 manifest; `package.json` and the compiler CLI
+are unchanged. For example:
+
+```json
+{
+  "version": 1,
+  "name": "hello",
+  "prefix": "hello",
+  "source": "src",
+  "dependencies": ["../helper"]
+}
+```
+
+`source` is relative to the package and must stay inside it. Dependency paths
+are relative to the manifest; `lpkg add` takes a directory relative to the
+current working directory or an absolute path and saves a relative path.
+The resolver in L validates the graph and rejects cycles and duplicate package
+names or module prefixes. Transitive packages are built when needed, but a
+package must declare a direct dependency to import it. The Node adapter handles
+files and process launches. This version works offline and does not provide a
+registry, version selection, lockfiles, or incremental builds.
 
 ## Modules and manifests
 

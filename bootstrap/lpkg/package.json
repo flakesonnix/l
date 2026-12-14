@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "package": "lpkg",
+  "module_roots": [
+    {"package": "lpkg", "prefix": "lpkg", "path": "."},
+    {"package": "stdlib", "prefix": "std", "path": "../../stdlib"}
+  ],
+  "dependencies": [{"from": "lpkg", "to": "stdlib"}]
+}

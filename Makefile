@@ -9,7 +9,7 @@ SOURCES = bootstrap/stage0/common.c bootstrap/stage0/config.c \
           bootstrap/stage0/lir.c bootstrap/stage0/bytecode.c \
           bootstrap/stage0/vm.c bootstrap/stage0/main.c
 
-.PHONY: all stage1 test fuzz coverage sanitize clean
+.PHONY: all stage1 lpkg test fuzz coverage sanitize clean
 all: build/l
 
 build/l: $(SOURCES) bootstrap/stage0/l.h
@@ -48,7 +48,16 @@ build/stage1-compiler-driver.lbc: build/l bootstrap/stage1/compiler_main.l $(STA
 build/stage1-project-driver.lbc: build/l bootstrap/stage1/project_main.l bootstrap/stage1/compiler_main.l $(STAGE1_COMPILER_SOURCES)
 	./build/l compile bootstrap/stage1/project_main.l --manifest bootstrap/stage1/package.json -o $@
 
-test: build/l
+lpkg: build/lpkg build/lpkg.lbc build/stage1-project-driver.lbc
+
+build/lpkg: bootstrap/lpkg/lpkg.mjs
+	mkdir -p build
+	ln -sf ../bootstrap/lpkg/lpkg.mjs $@
+
+build/lpkg.lbc: build/l bootstrap/lpkg/resolver.l bootstrap/lpkg/package.json stdlib/io.l
+	./build/l compile bootstrap/lpkg/resolver.l --manifest bootstrap/lpkg/package.json -o $@
+
+test: build/l lpkg
 	sh tests/run.sh ./build/l
 	node tests/modules.mjs ./build/l
 	node tests/stage1.mjs ./build/l
@@ -58,6 +67,7 @@ test: build/l
 	node tests/stage1-functions.mjs ./build/l
 	node tests/stage1-compiler.mjs ./build/l
 	node tests/stage1-project.mjs ./build/l
+	node tests/lpkg.mjs ./build/lpkg ./build/l
 	node tests/unit-lexer.mjs ./build/l
 	node tests/unit-expressions.mjs ./build/l
 	node tests/unit-statements.mjs ./build/l
@@ -87,3 +97,4 @@ coverage:
 
 clean:
 	rm -f build/l build/stage1-lexer.lbc build/stage1-expression.lbc build/stage1-statement.lbc build/stage1-header.lbc build/stage1-function.lbc build/stage1-compiler.lbc build/stage1-compiler-driver.lbc build/stage1-project-driver.lbc
+	rm -f build/lpkg build/lpkg.lbc
