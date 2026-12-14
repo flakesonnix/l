@@ -1,0 +1,130 @@
+# Bytecode and the VM
+
+The compiler discovers reachable modules, orders them by dependency, and
+resolves names and types before lowering to typed SSA register IR with
+explicit local slots. The IR also carries nominal type tables, a string
+pool and global initializers. The compiler verifies the IR before writing
+bytecode; loaded bytecode is verified before execution.
+
+## Artifact compatibility
+
+IR and bytecode have separate versions, both currently 1.9. The loader
+accepts only the exact bytecode version. Recompile all older artifacts
+from source, including scalar-only 1.8 programs. Version 1.8 added four
+stream opcodes to 1.7; 1.9 added global array lengths and indexed global
+access without changing type or opcode IDs. Stage 1 emits the same 1.9
+format. Parser ASTs and VM traces are not serialized.
+
+Artifacts contain no timestamps or absolute source paths. With the same
+source dependency closure and package identities, relocation and root
+registration order do not change output. This is not a hermetic build
+guarantee. `l inspect` prints diagnostic IR, not a stable text format.
+
+## Binary layout
+
+See [`bytecode.c`](../bootstrap/stage0/bytecode.c) for the reader and writer
+and [`l.h`](../bootstrap/stage0/l.h) for type and opcode IDs. Integers are
+little-endian; signed 32-bit values use their two's-complement bit patterns.
+
+The 32-byte header is `LBC\0`, two 16-bit version numbers (major, minor),
+then six 32-bit values: function count, entry function index, global count,
+struct count, enum count, string count. Tables follow in this order:
+
+| Table | Entry |
+| --- | --- |
+| Structs | Name, field count, then pairs of field name and scalar type ID. |
+| Enums | Name, member count, then pairs of member name and signed value. |
+| Strings | Length and raw bytes, without padding or terminator. Zero length is valid. |
+| Globals | Name, scalar or element type ID, initial value, and length. Length is zero for a scalar or 1–65,535 for an array. Array initializers must be zero; elements are not serialized. |
+| Functions | Function metadata, slot types and lengths, register types, argument vector, switch entries and instructions. |
+
+Names have a 32-bit length followed by name bytes. Counts, lengths and
+type IDs are 32-bit. Type IDs: `void` 0, `int` 1, `bool` 2, struct `5+n`,
+enum `261+n` (each with `n` from 0 to 255), `byte` 517 and `string` 518.
+Frontend placeholder IDs 3 and 4 are not valid in artifacts. A string
+initializer or string `const` operand `a` is a pool index.
+
+### Selected instruction operands
+
+| Instruction | Operands |
+| --- | --- |
+| `global.load` | `dst`: result register; `a`: global index. |
+| `global.store` | `dst`: global index; `a`: value register. |
+| `struct.make` | `dst`: result register; `a`: initializer vector offset; `b`: field count. |
+| `field.load` | `dst`: result register; `a`: struct register; `b`: field index. |
+| `field.store` | `dst`: initialized struct slot; `a`: value register; `b`: field index. |
+| `switch` | `a`: selector register; `b`: case-table offset; `c`: entry count; `dst`: fallback PC. `L_NONE` as fallback traps on no match. |
+| `byte.checked` (29), `byte.to_int` (30) | `dst`: result register; `a`: source register. |
+| `string.length` (31), `string.index` (32) | `dst`: result register; `a`: string register; indexing also uses `b`: `int` index register. |
+| `io.read_byte` (33) | `dst`: `int` result register. |
+| `io.write_byte` (34), `io.write_string` (35), `io.write_error` (36) | `dst == L_NONE`; `a`: `byte` or `string` source register. |
+
+Both global instructions use `c == 0` for scalar access (`b` ignored) or
+`c == 1` for array access (`b` is the index register). Other modes are
+invalid. `trap` stops execution with a VM trap. Intrinsic externs lower
+to ordinary callable functions with fixed bodies; there is no runtime
+symbol lookup or serialized extern metadata.
+
+## Verification and execution
+
+The verifier checks type and control-flow consistency, unique register
+definitions and dominance, slot initialization, array and switch metadata,
+call signatures and returns. Initialized, exactly typed globals don't
+initialize local storage. Array access needs an initialized array and
+a dominating `int` index. The VM also checks each element access at
+runtime, independent of any earlier `bounds_check`.
+
+Nominal types keep their identities through storage, calls and returns.
+Struct fields have exact types, and struct registers hold values, not
+aliases into local storage. Enum constants, initializers and case values
+must belong to their declared enum. Boolean and byte values must be in
+range. String pool references must be valid; the loader owns the bytes.
+Duplicate pool entries are valid, count toward the limits and compare by
+content. Indexing strings and narrowing integers to bytes are checked at
+runtime.
+
+Arrays and struct fields occupy 32-bit cells, including `byte` values.
+Strings use opaque pool-index cells. No address or memory layout is
+exposed to L. The VM allows 10 million instructions, call depth 256 and
+128 MiB of managed working memory per execution. These are bootstrap
+limits, not general language limits.
+
+## Embedding
+
+`execute_program(ctx, program)` uses standard streams.
+`execute_program_io(ctx, program, input, output, error)` takes valid
+caller-owned `FILE *` streams and does not close, rewind or clear them.
+Supply a verified `Program` that stays live throughout execution, and
+clean the execution context after traps. Static cells start fresh each run;
+stream side effects stay external. Embedders set their own signal policy.
+The CLI ignores `SIGPIPE` where available so broken pipes report I/O errors.
+
+### VM execution observation
+
+```c
+int32_t execute_program_observed(Context *ctx, const Program *program,
+    FILE *input, FILE *output, FILE *error, VmObserver observer, void *data);
+```
+
+`VmObserver` is `void (*)(void *, VmEvent)`. The observer receives `data`
+unchanged and `VmEvent` by value. A null observer disables callbacks;
+the other execution entry points run without an observer.
+
+An event carries `kind`, `function`, `pc` and `arm`. The function and PC
+index `program->functions[function].code[pc]` to locate the instruction
+and its source position.
+
+- `VM_INSTRUCTION` fires before an opcode executes, with `arm == L_NONE`.
+  This includes instructions that trap, but not instructions rejected by
+  the step limit or callee instructions rejected by the depth limit.
+- `VM_BRANCH` fires before `branch` or `switch` transfers or traps. Its PC
+  is the selector instruction. `branch` uses arm 0 for true and 1 for false.
+  `switch` uses arms 0 through `count - 1` relative to the case vector and
+  `count` for fallback, even when it traps or the table is empty. Arms with
+  the same destination remain distinct.
+
+Call instructions precede callee events; returns precede resumed caller
+events. Observer work does not count toward VM steps. Callers must bound
+its host time and memory. Callbacks must return normally and must not
+mutate the program, context or streams, or reenter the same execution.
+Observation adds no trace buffer, CLI mode or bytecode fields.

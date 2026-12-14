@@ -11,19 +11,13 @@ pub let main = fn(): int => do {
     var in_word = false;
     var next = io::read_byte();
     while next != -1: do {
-        var value = byte(next);
         bytes = bytes + 1;
-        if (next == 10) {
-            lines = lines + 1;
+        if (next == 10) lines = lines + 1;
+        var space = ascii::is_space(byte(next));
+        if (!space) {
+            if (!in_word) words = words + 1;
         }
-        if (ascii::is_space(value)) {
-            in_word = false;
-        } else {
-            if (in_word == false) {
-                words = words + 1;
-            }
-            in_word = true;
-        }
+        in_word = !space;
         next = io::read_byte();
     }
     fmt::write_int(lines);

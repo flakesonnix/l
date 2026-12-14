@@ -63,7 +63,6 @@ namespace type_tag {
 }
 
 pub struct Function {
-    int name_start;
     int name_length;
     int result;
     int parameters;
@@ -990,10 +989,10 @@ pub int function_length() {
     return function_count;
 }
 pub Function function_at(int function) {
-    if (!compiled_function(function)) return Function{0, 0, type_tag::Void, 0, 0, 0, 0, 0};
+    if (!compiled_function(function)) return Function{0, type_tag::Void, 0, 0, 0, 0, 0};
     int next = function + 1;
     int symbol = function_symbols[function];
-    return Function{symbols::name_start(symbol), symbols::name_length(symbol), function_results[function],
+    return Function{symbols::name_length(symbol), function_results[function],
         parameter_starts[next] - parameter_starts[function], slot_starts[next] - slot_starts[function],
         register_starts[next] - register_starts[function], code_starts[next] - code_starts[function],
         argument_starts[next] - argument_starts[function]};
@@ -1030,8 +1029,6 @@ pub int argument_at(int function, int index) {
 int main() { return 0; }
 pub Error error() { return diagnostic().kind; }
 pub string error_message(Error value) { return diagnostic_message(value); }
-pub int error_start() { return diagnostic().start; }
-pub int error_length() { return diagnostic().length; }
 pub int error_line() { return diagnostic().line; }
 pub int error_column() { return diagnostic().column; }
 pub int error_module() { return current_module; }

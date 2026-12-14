@@ -1,0 +1,125 @@
+# `lpkg`
+
+`lpkg` builds [Stage 1 projects](../README.md#supported-stage-1-subset).
+The resolver is written in L; the Node.js adapter handles filesystem and
+Git I/O.
+
+## From a checkout
+
+With Node.js 22 or newer, run from the repository root:
+
+```sh
+make lpkg
+export PATH="$PWD/build:$PATH"
+L="$PWD"
+lpkg new hello
+lpkg new helper --lib
+cd hello
+lpkg add ../helper
+lpkg add "$L/stdlib/stage1"
+lpkg check
+lpkg build
+lpkg run
+```
+
+Import `helper.lib` or `std.io` in `src/main.l` to use the added packages.
+Commands find the nearest `lpkg.l` in the current directory or its parents.
+`check`, `build` and `run` default to `<prefix>.main`; use `--entry MODULE`
+to select another module with a public `main`. `check` verifies without
+saving an artifact. `build` prints the path to `target/<name>.lbc`. `run`
+forwards standard streams and returns the program status, including 70 for
+a VM trap. Usage errors exit 64; compile and package errors exit 65.
+
+## Nix toolchain
+
+`nix build .#lpkg` installs `l` and `lpkg` in `result/bin/`. The package
+bundles the compiler, resolver and compiler-driver bytecode, and Stage 1
+stdlib; its wrapper supplies pinned Node.js and Git. The installed tool
+doesn't need an L checkout. From outside the checkout, refer to the flake
+by path, for example `nix run /path/to/L#lpkg -- new hello`.
+
+With the installed `lpkg` on `PATH`, run these from your project (replace
+`/path/to/L` with the checkout or another flake reference):
+
+```sh
+lpkg --version   # Currently lpkg 0.1.0-alpha.1
+lpkg add "$(nix build --no-link --print-out-paths /path/to/L#lpkg)/share/l/stdlib/stage1"
+```
+
+## Manifest
+
+`lpkg.l` describes one package. `lpkg` turns it into the compiler's internal
+JSON manifest; the compiler's CLI doesn't change.
+
+```l
+{
+  version = 1;
+  name = "hello";
+  prefix = "hello";
+  source = "src";
+  dependencies = ["../helper"];
+}
+```
+
+Manifests and locks are data, not programs. They accept records, lists,
+strings, decimal integers and L comments, not functions, imports or other
+expressions. Use `\xHH` escapes for UTF-8 bytes outside printable ASCII.
+
+`source` is relative to the package and must stay inside it. Local
+dependencies are relative to the manifest; `lpkg add DIRECTORY` accepts
+working-directory-relative or absolute paths and saves a relative path.
+The resolver rejects cycles and duplicate package names or module
+prefixes. Imports require a direct dependency, even if the package
+is present transitively.
+
+## Git dependencies
+
+With Git on `PATH`, add a package from a public HTTPS repository:
+
+```sh
+lpkg add --git https://github.com/OWNER/REPOSITORY.git --rev YOUR_FULL_COMMIT_ID
+```
+
+The revision must be all 40 lowercase hex digits of an available commit,
+not a branch, tag or abbreviated hash. The commit must contain an `lpkg.l`
+at its root. `add` saves a record with `git` and `rev` fields alongside
+existing local paths.
+
+Commands that resolve dependencies download missing Git revisions, including
+transitive dependencies, into `target/.lpkg-git/`. Don't commit the cache.
+`fetch` fills it without compiling. `--offline` uses cached Git revisions
+only; missing revisions are errors.
+
+The adapter extracts ordinary `.l` files from the pinned tree without
+running hooks or checking out submodules. A Git package's path dependencies
+must stay inside its repository. Authentication, registries, version
+ranges and incremental builds are not supported.
+
+## Locking dependencies
+
+`lpkg lock` writes or regenerates the relocatable v1 `lpkg.lock`. It records
+the root package, the ordered dependency edges and module roots, relative
+local paths, and Git URLs and commit IDs. Each non-root package has a
+SHA-256 digest of the names and contents of its compiler-addressable `.l`
+files, up to 1,024 files and 4 MiB per dependency. Its `lpkg.l` is checked
+as graph metadata, not hashed as a module. Root sources are not hashed.
+
+`fetch`, `check`, `build` and `run` verify any existing lock. `--locked`
+also requires a lock to be present. `add` leaves the lock alone; run
+`lpkg lock` when you intend to accept dependency changes.
+
+Commit `lpkg.l`, `lpkg.lock` and your root sources. In a fresh checkout with
+the same toolchain and local dependency layout:
+
+```sh
+lpkg fetch --locked
+lpkg build --locked --offline
+```
+
+Reproducing a build requires the same entry module, sources and toolchain.
+The flake pins the toolchain, not your dependencies. The lock is not a
+filesystem sandbox or source store. Don't edit sources during these commands.
+
+To migrate from JSON, copy the manifest fields into an L record as above,
+save it as `lpkg.l`, and run `lpkg lock`. Git pins must point to revisions
+that contain the new manifest.

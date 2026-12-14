@@ -20,7 +20,6 @@ const int max_symbols = 256 + max_values + max_records + max_aliases;
 
 static byte names[lexer::capacity];
 static int offsets[max_symbols];
-static int starts[max_symbols];
 static int lengths[max_symbols];
 static int owners[max_symbols];
 static int kinds[max_symbols];
@@ -99,7 +98,6 @@ pub int declare(expressions::Node name, int kind, int index, bool public_name) {
     }
     int id = count++;
     offsets[id] = used;
-    starts[id] = name.start;
     lengths[id] = name.length;
     owners[id] = module_id;
     kinds[id] = kind;
@@ -114,7 +112,6 @@ pub int declare(expressions::Node name, int kind, int index, bool public_name) {
 pub int kind_at(int id) { return kinds[id]; }
 pub int index_at(int id) { return indexes[id]; }
 pub bool is_public(int id) { return exported[id]; }
-pub int name_start(int id) { return starts[id]; }
 pub int name_length(int id) { return lengths[id]; }
 pub int name_byte(int id, int index) { return int(names[offsets[id] + index]); }
 

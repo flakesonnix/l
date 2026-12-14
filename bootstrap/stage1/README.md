@@ -1,152 +1,61 @@
-# Stage 1: L-written frontend slices
+# Stage 1
 
-Stage 0 compiles these sources to 1.9 bytecode and the VM executes them. The
-file parser accepts headers, functions, aliases, module constants, static
-storage, provisional `let`/`type` declarations and namespaces; struct/enum
-declarations are not implemented here. The syntax drivers only parse; a
-separate compiler driver checks semantics and emits code for a narrow
-executable subset. The statement parser includes local declarations; the
-header driver handles module/import prefixes only. This is not self-hosting:
-Stage 0 builds every driver.
+Stage 0 builds these L programs as bytecode 1.9. Five drivers check syntax
+without running the input. The [compiler](#executable-slice) checks types
+and emits bytecode for a smaller subset. Stage 1 is not self-hosted.
 
 ## Source syntax status
 
-The implementation sources and legacy examples use legacy bootstrap syntax,
-the C-like grammar Stage 0 compiles. Stage 1 input additionally accepts the
+The drivers themselves use Stage 0's C-like syntax. Stage 1 input also accepts
 provisional [let/in](#letin-expressions), [record](#record-expressions),
 [list](#list-expressions) and [conditional](#conditional-expressions)
 expressions, typed [function expressions](#function-expressions) with nested
 [function](#function-types), [record](#record-types) and [list](#list-types)
 annotations, and provisional [file bindings](#provisional-file-bindings) and
 [type declarations](#provisional-type-declarations) in module/namespace files.
-Most of these forms are syntax-checked only. The
-[executable slice](#executable-slice) compiles `pub let main = fn(): int => …;`
-and calls to local or imported functions with `int`, `bool`, `byte` or `string`
-signatures to 1.9 bytecode, folds immutable module-level values, and supports
-nominal records and [transparent type aliases](#transparent-type-aliases).
-Which of this is guaranteed is listed in the root
-[README](../../README.md#supported-stage-1-subset).
+See the [supported subset](../../README.md#supported-stage-1-subset) for
+what can run.
 
-A replacement syntax is planned but not finalized; switching to it will be a
-breaking source change, so there is no permanent dual grammar.
-`let`/`in`/`then`/`fn`/`type`/`do`/`var` are reserved in Stage 1 input;
-Stage 0 accepts them as ordinary identifiers. Static typing, eager
-left-to-right evaluation and the
-[module-system semantics](../../spec/module-system-v0.1.1.md) are unchanged.
-The provisional ASTs are not a compatibility promise or a serialized format.
-Enum/struct declarations are deferred until after the syntax replacement;
-Stage 0's own enum/struct support is unaffected.
+Stage 1 reserves `let`, `in`, `then`, `fn`, `type`, `do` and `var`; Stage 0
+treats them as identifiers. The grammar is not final. The parser's AST is
+internal and is not serialized.
 
 ## Build and run
 
-Choose the driver matching the input unit. All read stdin through EOF and are
-silent on success; none prints tokens or an AST.
+The first five drivers read stdin through EOF. They are silent on success
+(0), report input errors on stderr (65), and trap on stream errors (70).
 
-| Source entry point (under `bootstrap/stage1/`) | Artifact (under `build/`) | Accepted input |
+| Source in `bootstrap/stage1/` | Artifact in `build/` | Input |
 | --- | --- | --- |
 | `main.l` | `stage1-lexer.lbc` | Any lexically valid token stream; no grammar check. |
 | `expression_main.l` | `stage1-expression.lbc` | Exactly one expression, without a trailing semicolon. |
 | `statement_main.l` | `stage1-statement.lbc` | Exactly one statement or block, including local declarations. |
 | `header_main.l` | `stage1-header.lbc` | A module declaration and imports only, without a body. |
-| `function_main.l` | `stage1-function.lbc` | A module/import header and supported declarations, including namespaces, aliases, globals and provisional `let`/`type` declarations; no struct/enum definitions. |
+| `function_main.l` | `stage1-function.lbc` | A file with headers, functions, externs, aliases, constants, static storage, namespaces and provisional `let`/`type` declarations; no structs or enums. |
 | `compiler_main.l` | `stage1-compiler-driver.lbc` | One module with `pub let main = fn(): int => …;` and optional functions, scalar values and types; writes 1.9 bytecode to stdout. |
 | `compile_project.mjs` + `project_main.l` | `stage1-project-driver.lbc` | An entry module and reachable imports from an explicit package manifest; writes 1.9 bytecode to stdout. |
 
-From the repository root:
-
 ```sh
-make
 make stage1
-./build/l run build/stage1-lexer.lbc < examples/answer.l
-./build/l run build/stage1-lexer.lbc < bootstrap/stage1/lexer.l
-printf 'a = f(1, 2) + -3' | ./build/l run build/stage1-expression.lbc
-printf 'let answer: int = 42; in answer' | ./build/l run build/stage1-expression.lbc
-printf '{ answer: int = 42; }.answer' | ./build/l run build/stage1-expression.lbc
-printf 'if true then 42 else 0' | ./build/l run build/stage1-expression.lbc
-printf 'let inc: fn(int): int = fn(x: int): int => x+1; in inc(41)' | ./build/l run build/stage1-expression.lbc
-printf 'let value: { answer: int; } = { answer=42; }; in value.answer' | ./build/l run build/stage1-expression.lbc
-printf 'let values: [int] = [20, 22,]; in values[0] + values[1]' | ./build/l run build/stage1-expression.lbc
-printf '{ int sum=0; for(int i=0;i<3;i++) sum=sum+i; return sum; }' | ./build/l run build/stage1-statement.lbc
-printf 'module app.main; import std.io; import app.types::{Pair as P,};' | ./build/l run build/stage1-header.lbc
+printf 'let n: int = 42; in n' | ./build/l run build/stage1-expression.lbc
 ./build/l run build/stage1-function.lbc < examples/answer.l
-printf 'module app.main; pub using Count=int; namespace math{pub Count answer(){return 42;}}' | ./build/l run build/stage1-function.lbc
-printf 'module app.data; pub const int answer=42; namespace buffers{static byte data[8];}' | ./build/l run build/stage1-function.lbc
-printf 'module app.main; pub let answer: int = 42; namespace math{pub let inc = fn(x: int): int => x+1;}' | ./build/l run build/stage1-function.lbc
-printf 'module app.data; pub type Item = { value: int; }; pub let items: [Item] = [{ value=42; }];' | ./build/l run build/stage1-function.lbc
 ./build/l run build/stage1-compiler-driver.lbc < examples/new_syntax_answer.l > build/new-answer.lbc
-./build/l run build/new-answer.lbc
-node tests/stage1.mjs ./build/l
-node tests/stage1-expressions.mjs ./build/l
-node tests/stage1-statements.mjs ./build/l
-node tests/stage1-headers.mjs ./build/l
-node tests/stage1-functions.mjs ./build/l
-node tests/stage1-compiler.mjs ./build/l
+./build/l run build/new-answer.lbc  # exits 42
 ```
 
-Alternatively run the driver directly from source:
+To run a driver from source:
 
 ```sh
 ./build/l run bootstrap/stage1/main.l \
   --manifest bootstrap/stage1/package.json < examples/answer.l
 ```
 
-Substitute any source entry point from the table to run another driver. The
-manifest describes the parser implementation's dependencies, not the stdin
-program's imports. Bytecode driver runs need no manifest. `make test` compiles its
-own Stage 1 fixtures and does not require a prior `make stage1`.
+The manifest describes the driver, not the input program. Syntax drivers
+do not follow input imports or check names or types: `1 + true` parses as
+an expression, and `break;` parses even outside a loop.
 
-The lexer driver reads raw stdin bytes. Success produces no output and exits 0. A
-lexical error produces a diagnostic on stderr and exits 65; input overflow also exits 65.
-Reported stream errors retain the VM's trap behavior (70). It validates tokens
-only: input such as `module missing; return` intentionally succeeds. It does not
-resolve the input's modules or check its entry point, grammar or types.
-
-The separate expression driver accepts exactly one expression, without a trailing
-semicolon. It also produces no output on success (0), reports syntax/input-limit
-errors on stderr (65), and retains stream-trap behavior (70). Run it from source
-with `bootstrap/stage1/expression_main.l` and the same manifest. It does **not**
-evaluate expressions, resolve names or check types: `1 + true`, `unknown(42)` and
-the boundary magnitude `2147483648` are syntactically accepted. The later semantic
-checker must enforce the integer boundary's use under unary minus, as Stage 0 does.
-
-The statement driver (`bootstrap/stage1/statement_main.l`, with the same manifest)
-checks exactly one statement or block. It uses the same 0/65/70 success, diagnostic
-and stream-trap conventions. Blocks, expression/empty statements, `if`/`else`,
-`while`, `for`, `return`, `break`, `continue`, and `switch` labels are supported.
-Local scalar/array declarations are supported, including declaration initializers
-in `for` headers. Statement sequences must be wrapped in a block; full source files
-with modules/functions are not accepted.
-
-This is still syntax only: `break;` outside a loop, non-bool conditions, unknown
-names and duplicate switch labels are not semantically checked. Input loops,
-calls and other expressions are parsed, **never executed**.
-
-The header driver (`bootstrap/stage1/header_main.l`, with the same manifest)
-checks a module declaration followed by zero or more imports and EOF. It uses the
-same 0/65/70 conventions. Dotted paths, module aliases, selective imports, qualified
-selected names, selective aliases and optional trailing selection commas follow
-the existing Stage 0 grammar and the normative module specification. Empty
-selection lists and wildcard imports are rejected. Top-level bodies are rejected
-as trailing input: this driver does **not** check complete source files.
-
-The function-file driver (`bootstrap/stage1/function_main.l`, with the same
-manifest) accepts a module/import header followed by function definitions,
-`extern` declarations, aliases, module constants, static scalar/array declarations
-or namespaces containing those declarations, then EOF.
-Empty files after the header and empty namespaces are accepted.
-`pub`, primitive/qualified result
-and parameter types, and optional `const` parameters use existing Stage 0 syntax.
-Arrays/default initializers/trailing commas are not supported in parameter lists;
-non-extern functions require block bodies. Structs and enums
-are not supported by this slice, including inside namespaces. The driver uses the same
-0/65/70 conventions and never invokes the input's `main`, follows its imports,
-executes its bodies, or requires a semantic entry point. The example above checks
-`answer.l`'s syntax and returns 0, not its program result.
-
-The manifest explicitly registers the `l.compiler` and `std` roots and the compiler
-package's direct standard-library dependency. Nothing is implicitly searched.
-The Nix package installs this directory under `share/l/bootstrap/stage1/`, together
-with the stdlib at the relative location required by its manifest.
+The Nix package installs the driver sources and stdlib under `share/l/`.
+`make test` builds its own fixtures; it does not require `make stage1`.
 
 ## Current scanner contract
 
@@ -179,14 +88,10 @@ Integer magnitudes are stored as **minus the written decimal value**, allowing
 Signs are separate tokens. The later semantic checker must decide where that boundary
 magnitude is legal; the lexer does not accept it as an ordinary positive int value.
 
-ASCII identifiers, decimal literals, comments and literal-backed string escapes
-match Stage 0's lexical subset. Punctuation/operators additionally recognize `=>`
-as `Kind::Arrow` only in Stage 1. Keywords match Stage 0 plus `let` (`Kind::Let`),
-`in` (`Kind::In`), `then` (`Kind::Then`), `fn` (`Kind::Fn`) and `type` (`Kind::Type`),
-reserved for the replacement grammar. Only exact, lowercase spellings are keywords:
-`let0`, `let_`, `_let`, `inlet`, `In`, `then0`, `Then`, `fn0`, `Fn`, `type0` and
-`Type` remain names. Existing token tags are unchanged; no token format is
-serialized. Stage 0 has no `=>` operator.
+Identifiers, integers, comments and string escapes follow Stage 0's rules.
+Stage 1 also recognizes `=>` as `Kind::Arrow` and reserves the
+[keywords listed above](#source-syntax-status). Only exact, lowercase
+spellings are reserved; `let0`, `_let` and `Let` are names.
 Comments are non-nesting and may contain high bytes, but not NUL.
 Raw string contents must be printable ASCII; escapes preserve all 256 byte values.
 Error kinds are internal diagnostics, not a serialized token or compiler-artifact
@@ -757,8 +662,11 @@ the enclosing file parser; it retains the header diagnostic.
 their diagnostics, parses the header and all supported declarations,
 and requires EOF. It returns a `Module` root in the **function arena**, or -1 on failure. A
 header-only file is syntax-valid. The parser rejects misplaced module/import
-declarations after functions or inside namespaces. It performs no entry-point, duplicate/overload,
-binding, visibility, type, return-flow, lvalue, or extern-implementation checks.
+declarations after functions or inside namespaces. Non-extern functions need
+block bodies. Parameters may be `const` but cannot have array types or default
+initializers. Parameter lists do not allow trailing commas. The parser performs
+no entry-point, duplicate/overload, binding, visibility, type, return-flow,
+lvalue or extern-implementation checks.
 For example, unknown named types, `void`/`auto` parameters, duplicate signatures,
 and `break` outside a loop remain syntax-valid.
 
@@ -1408,21 +1316,3 @@ under `make test`, `make sanitize`, `make coverage` and the Nix checks. The exis
 **100% line/function/branch gate applies to Stage 0 C code only**; there is not yet
 a coverage gate for L source. No arbitrary mutant bytecode or cyclic verifier
 graphs are executed by these tests.
-
-### Validation snapshot
-
-At parser implementation `4dd9e68`, the independent suites pass through both
-source and serialized execution:
-
-| Suite | Fixtures | Modeled checks |
-| --- | --- | --- |
-| Lexer | 1175 | 95048 token checks |
-| Expressions | 351 | 25352 expression-node checks |
-| Statements/locals | 409 | 14704 statement + 22752 expression-node checks |
-| Module/import headers | 168 | 44012 header-node checks |
-| Function files/globals | 478 | 135036 checks across all four arenas |
-
-The file suite uses 185 batches and 805 commands. These are model assertion
-counts, **not L-source coverage**. Stage 0 C coverage remains 2596/2596 lines,
-163/163 functions and 2660/2660 branches (100%). Hosted results for this exact
-implementation are available in [PR #18's CI](https://github.com/flakesonnix/l/actions/runs/42817722271).

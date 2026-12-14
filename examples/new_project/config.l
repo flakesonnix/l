@@ -18,7 +18,6 @@ pub let defaults = fn(): Config => Config {
     verbose = default_verbose;
 };
 
-// Only the named development profile overrides the defaults.
 pub let for_profile = fn(profile: string, requested_workers: int): Config =>
     let base: Config = defaults();
         development: bool = profile == "development";

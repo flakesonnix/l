@@ -16,38 +16,50 @@ build/l: $(SOURCES) bootstrap/stage0/l.h
 	mkdir -p build
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(SOURCES) $(LDFLAGS) -o $@
 
-stage1: build/stage1-lexer.lbc build/stage1-expression.lbc build/stage1-statement.lbc build/stage1-header.lbc build/stage1-function.lbc build/stage1-compiler.lbc build/stage1-compiler-driver.lbc build/stage1-project-driver.lbc
+STAGE1_TARGETS = build/stage1-lexer.lbc build/stage1-expression.lbc \
+                 build/stage1-statement.lbc build/stage1-header.lbc \
+                 build/stage1-function.lbc build/stage1-compiler.lbc \
+                 build/stage1-compiler-driver.lbc build/stage1-project-driver.lbc
+STAGE1_MANIFEST = bootstrap/stage1/package.json
 
-build/stage1-lexer.lbc: build/l bootstrap/stage1/lexer.l bootstrap/stage1/main.l bootstrap/stage1/package.json stdlib/io.l
-	./build/l compile bootstrap/stage1/main.l --manifest bootstrap/stage1/package.json -o $@
+stage1: $(STAGE1_TARGETS)
 
-build/stage1-expression.lbc: build/l bootstrap/stage1/lexer.l bootstrap/stage1/expressions.l bootstrap/stage1/expression_main.l bootstrap/stage1/package.json stdlib/io.l
-	./build/l compile bootstrap/stage1/expression_main.l --manifest bootstrap/stage1/package.json -o $@
+$(STAGE1_TARGETS): build/l $(STAGE1_MANIFEST) stdlib/io.l
 
-build/stage1-statement.lbc: build/l bootstrap/stage1/lexer.l bootstrap/stage1/expressions.l bootstrap/stage1/statements.l bootstrap/stage1/statement_main.l bootstrap/stage1/package.json stdlib/io.l
-	./build/l compile bootstrap/stage1/statement_main.l --manifest bootstrap/stage1/package.json -o $@
+build/stage1-lexer.lbc: bootstrap/stage1/main.l bootstrap/stage1/lexer.l
+	./build/l compile $< --manifest $(STAGE1_MANIFEST) -o $@
 
-build/stage1-header.lbc: build/l bootstrap/stage1/lexer.l bootstrap/stage1/expressions.l bootstrap/stage1/headers.l bootstrap/stage1/header_main.l bootstrap/stage1/package.json stdlib/io.l
-	./build/l compile bootstrap/stage1/header_main.l --manifest bootstrap/stage1/package.json -o $@
+build/stage1-expression.lbc: bootstrap/stage1/expression_main.l \
+                            bootstrap/stage1/lexer.l bootstrap/stage1/expressions.l
+	./build/l compile $< --manifest $(STAGE1_MANIFEST) -o $@
 
-build/stage1-function.lbc: build/l bootstrap/stage1/lexer.l bootstrap/stage1/expressions.l bootstrap/stage1/statements.l bootstrap/stage1/headers.l bootstrap/stage1/functions.l bootstrap/stage1/function_main.l bootstrap/stage1/package.json stdlib/io.l
-	./build/l compile bootstrap/stage1/function_main.l --manifest bootstrap/stage1/package.json -o $@
+build/stage1-statement.lbc: bootstrap/stage1/statement_main.l \
+                           bootstrap/stage1/lexer.l bootstrap/stage1/expressions.l bootstrap/stage1/statements.l
+	./build/l compile $< --manifest $(STAGE1_MANIFEST) -o $@
+
+build/stage1-header.lbc: bootstrap/stage1/header_main.l \
+                        bootstrap/stage1/lexer.l bootstrap/stage1/expressions.l bootstrap/stage1/headers.l
+	./build/l compile $< --manifest $(STAGE1_MANIFEST) -o $@
+
+build/stage1-function.lbc: bootstrap/stage1/function_main.l \
+                          bootstrap/stage1/lexer.l bootstrap/stage1/expressions.l bootstrap/stage1/statements.l \
+                          bootstrap/stage1/headers.l bootstrap/stage1/functions.l
+	./build/l compile $< --manifest $(STAGE1_MANIFEST) -o $@
 
 STAGE1_COMPILER_SOURCES = bootstrap/stage1/compiler.l bootstrap/stage1/lexer.l bootstrap/stage1/expressions.l \
                           bootstrap/stage1/headers.l bootstrap/stage1/units.l \
                           bootstrap/stage1/diagnostics.l bootstrap/stage1/scalar.l bootstrap/stage1/strings.l bootstrap/stage1/symbols.l \
                           bootstrap/stage1/values.l bootstrap/stage1/intrinsics.l bootstrap/stage1/records.l bootstrap/stage1/types.l \
-                          bootstrap/stage1/aliases.l \
-                          bootstrap/stage1/project.l bootstrap/stage1/package.json stdlib/io.l
+                          bootstrap/stage1/aliases.l bootstrap/stage1/project.l
 
-build/stage1-compiler.lbc: build/l $(STAGE1_COMPILER_SOURCES)
-	./build/l compile bootstrap/stage1/compiler.l --manifest bootstrap/stage1/package.json -o $@
+build/stage1-compiler.lbc: $(STAGE1_COMPILER_SOURCES)
+	./build/l compile $< --manifest $(STAGE1_MANIFEST) -o $@
 
-build/stage1-compiler-driver.lbc: build/l bootstrap/stage1/compiler_main.l $(STAGE1_COMPILER_SOURCES)
-	./build/l compile bootstrap/stage1/compiler_main.l --manifest bootstrap/stage1/package.json -o $@
+build/stage1-compiler-driver.lbc: bootstrap/stage1/compiler_main.l $(STAGE1_COMPILER_SOURCES)
+	./build/l compile $< --manifest $(STAGE1_MANIFEST) -o $@
 
-build/stage1-project-driver.lbc: build/l bootstrap/stage1/project_main.l bootstrap/stage1/compiler_main.l $(STAGE1_COMPILER_SOURCES)
-	./build/l compile bootstrap/stage1/project_main.l --manifest bootstrap/stage1/package.json -o $@
+build/stage1-project-driver.lbc: bootstrap/stage1/project_main.l bootstrap/stage1/compiler_main.l $(STAGE1_COMPILER_SOURCES)
+	./build/l compile $< --manifest $(STAGE1_MANIFEST) -o $@
 
 lpkg: build/lpkg build/lpkg.lbc build/stage1-project-driver.lbc
 
@@ -99,5 +111,5 @@ coverage:
 	CC='$(CC)' node tests/coverage.mjs
 
 clean:
-	rm -f build/l build/stage1-lexer.lbc build/stage1-expression.lbc build/stage1-statement.lbc build/stage1-header.lbc build/stage1-function.lbc build/stage1-compiler.lbc build/stage1-compiler-driver.lbc build/stage1-project-driver.lbc
+	rm -f build/l $(STAGE1_TARGETS)
 	rm -f build/lpkg build/lpkg.lbc

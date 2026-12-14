@@ -13,18 +13,16 @@
       lib = nixpkgs.lib;
       source = lib.fileset.toSource {
         root = ./.;
-        fileset = lib.fileset.unions (
-          [
-            ./Makefile
-            ./README.md
-            ./bootstrap
-            ./examples
-            ./spec
-            ./stdlib
-            ./tests
-          ]
-          ++ lib.optional (builtins.pathExists ./docs) ./docs
-        );
+        fileset = lib.fileset.unions [
+          ./Makefile
+          ./README.md
+          ./bootstrap
+          ./docs
+          ./examples
+          ./spec
+          ./stdlib
+          ./tests
+        ];
       };
       environments = lib.genAttrs systems (
         system:
@@ -49,10 +47,9 @@
               runHook preInstall
               install -Dm755 build/l "$out/bin/l"
               mkdir -p "$out/share/l"
-              cp -r examples spec stdlib README.md "$out/share/l/"
               mkdir -p "$out/share/l/bootstrap"
+              cp -r README.md docs examples spec stdlib "$out/share/l/"
               cp -r bootstrap/stage1 "$out/share/l/bootstrap/"
-              if test -d docs; then cp -r docs "$out/share/l/"; fi
               runHook postInstall
             '';
             doInstallCheck = true;
