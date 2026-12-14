@@ -3,7 +3,7 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { readFileSync, realpathSync, statSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { dirname, isAbsolute, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 
 const modulePath = /^[A-Za-z_][A-Za-z_0-9]*(?:\.[A-Za-z_][A-Za-z_0-9]*)*$/;
@@ -13,9 +13,40 @@ const isName = (value, pattern) => typeof value === 'string' && pattern.test(val
 const hasKeys = (value, ...keys) => value && typeof value === 'object' &&
   Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
 
+function parseManifest(text) {
+  const manifest = JSON.parse(text);
+  // JSON.parse checks syntax but keeps only the last value for each key.
+  // Scan the original strings and braces for duplicates within each object.
+  const objects = [];
+  for (let at = 0; at < text.length; at++) {
+    if (text[at] === '{') objects.push(new Set());
+    else if (text[at] === '}') objects.pop();
+    else if (text[at] === '"') {
+      const start = at++;
+      while (text[at] !== '"') at += text[at] === '\\' ? 2 : 1;
+      const end = at + 1;
+      while (/\s/.test(text[at + 1] ?? '')) at++;
+      if (text[at + 1] !== ':') continue;
+      const key = JSON.parse(text.slice(start, end));
+      const keys = objects.at(-1);
+      if (keys.has(key)) throw new Error(`duplicate manifest key ${JSON.stringify(key)}`);
+      keys.add(key);
+    }
+  }
+  return manifest;
+}
+
+class CanonicalPathError extends Error {}
+
+function canonicalPath(path) {
+  try { return realpathSync.native(path); }
+  catch { throw new CanonicalPathError(`cannot canonicalize path '${path}'`); }
+}
+
 function readManifest(file) {
-  const canonical = realpathSync(file);
-  const manifest = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(readFileSync(canonical)));
+  const canonical = canonicalPath(file);
+  const directory = dirname(canonical);
+  const manifest = parseManifest(new TextDecoder('utf-8', { fatal: true }).decode(readFileSync(canonical)));
   if (!hasKeys(manifest, 'version', 'package', 'module_roots', 'dependencies') ||
       manifest.version !== 1 || !isName(manifest.package, packageName) ||
       !Array.isArray(manifest.module_roots) || !Array.isArray(manifest.dependencies) ||
@@ -28,7 +59,8 @@ function readManifest(file) {
         typeof root.path !== 'string' || !root.path || root.path.includes('\0')) {
       throw new Error('invalid module root registration');
     }
-    const path = realpathSync(resolve(dirname(canonical), root.path));
+    // Let realpath process symlinks before "..", as Stage 0 does.
+    const path = canonicalPath(isAbsolute(root.path) ? root.path : `${directory}/${root.path}`);
     if (!statSync(path).isDirectory()) throw new Error(`module root is not a directory: ${path}`);
     return { ...root, path };
   });
@@ -206,5 +238,5 @@ try {
   process.exitCode = await main();
 } catch (error) {
   console.error(`stage1 project: error: ${error.message}`);
-  process.exitCode = 65;
+  process.exitCode = error instanceof CanonicalPathError ? 74 : 65;
 }
