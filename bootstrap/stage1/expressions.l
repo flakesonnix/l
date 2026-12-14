@@ -538,6 +538,19 @@ pub int parse_from_name(int id, lexer::Token at) {
     return result;
 }
 
+pub void set_nix_calls(bool value) { nix_calls = value; }
+pub bool starts_application_argument() { return application_argument(); }
+pub bool has_infix_or_postfix() { return precedence(current_kind) != 0 || current_kind == lexer::Kind::Dot || current_kind == lexer::Kind::LeftBracket || current_kind == lexer::Kind::Increment || current_kind == lexer::Kind::Decrement; }
+pub int parse_continuation(int id) {
+    if (!enter_at(look())) return -1;
+    if (id < 0 || id >= used) reject(Error::ExpectedExpression, look());
+    int result = postfix(id);
+    result = continuation(result, 1);
+    leave();
+    if (failure != Error::None) return -1;
+    return result;
+}
+
 pub int parse_from_conversion(lexer::Token at) {
     if (!enter_at(at)) return -1;
     if (at.kind != lexer::Kind::Int && at.kind != lexer::Kind::Byte) reject(Error::ExpectedExpression, at);

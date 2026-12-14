@@ -11,7 +11,7 @@ pub enum Kind {
     LeftBrace, RightBrace, LeftParen, RightParen, LeftBracket, RightBracket,
     Semicolon, Colon, Comma, Dot, Plus, Minus, Star, Slash, Percent,
     Bang, Less, Greater, Assign, Equal, NotEqual, LessEqual, GreaterEqual,
-    And, Or, Increment, Decrement, Scope, Let, In, Var, Arrow, Then, Record, Alias, ThinArrow
+    And, Or, Increment, Decrement, Scope, Let, In, Var, Arrow, Then, Record, Alias, ThinArrow, Range
 };
 
 pub enum Error {
@@ -238,6 +238,7 @@ Kind pair(int first, int second) {
     if (first == 45 && second == 45) return Kind::Decrement;
     if (first == 45 && second == 62) return Kind::ThinArrow;
     if (first == 58 && second == 58) return Kind::Scope;
+    if (first == 46 && second == 46) return Kind::Range;
     return Kind::Invalid;
 }
 
@@ -326,6 +327,72 @@ pub bool followed_by(Kind delimiter) {
     token_line = saved_token_line;
     token_column = saved_token_column;
     return found;
+}
+
+// Look past trivia for one whole token kind (words included). Decoding the
+// lookahead token can clobber decoded text, as in colon_before_semicolon().
+pub bool followed_by_kind(Kind expected) {
+    if (failure != Error::None) return false;
+    int saved_position = position;
+    int saved_line = line;
+    int saved_column = column;
+    int saved_start = start;
+    int saved_token_line = token_line;
+    int saved_token_column = token_column;
+    Error saved_failure = failure;
+    int saved_magnitude = magnitude;
+    int saved_text_length = text_length;
+    bool found = next().kind == expected;
+    position = saved_position;
+    line = saved_line;
+    column = saved_column;
+    start = saved_start;
+    token_line = saved_token_line;
+    token_column = saved_token_column;
+    failure = saved_failure;
+    magnitude = saved_magnitude;
+    text_length = saved_text_length;
+    return found;
+}
+
+// Scan clobbers decoded text; caller must have consumed the current Text token.
+pub bool colon_before_semicolon() {
+    if (failure != Error::None) return false;
+    int saved_position = position;
+    int saved_line = line;
+    int saved_column = column;
+    int saved_start = start;
+    int saved_token_line = token_line;
+    int saved_token_column = token_column;
+    Error saved_failure = failure;
+    int saved_magnitude = magnitude;
+    int saved_text_length = text_length;
+    int group_depth = 0;
+    int bindings = 0;
+    bool result = false;
+    bool done = false;
+    while (!done) {
+        Kind kind = next().kind;
+        if (kind == Kind::LeftParen || kind == Kind::LeftBracket || kind == Kind::LeftBrace) group_depth++;
+        else if (kind == Kind::RightParen || kind == Kind::RightBracket || kind == Kind::RightBrace) {
+            group_depth--;
+            if (group_depth < 0) done = true;
+        } else if (kind == Kind::Let) bindings++;
+        else if (kind == Kind::In && bindings > 0) bindings--;
+        else if (group_depth == 0 && bindings == 0 && kind == Kind::Colon) { result = true; done = true; }
+        else if (group_depth == 0 && bindings == 0 && kind == Kind::Semicolon) done = true;
+        else if (kind == Kind::End || kind == Kind::Invalid) done = true;
+    }
+    position = saved_position;
+    line = saved_line;
+    column = saved_column;
+    start = saved_start;
+    token_line = saved_token_line;
+    token_column = saved_token_column;
+    failure = saved_failure;
+    magnitude = saved_magnitude;
+    text_length = saved_text_length;
+    return result;
 }
 
 pub Token next() {

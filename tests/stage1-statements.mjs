@@ -27,9 +27,9 @@ const expression = (kind, start, length, fields = {}) => ({ kind, op: 'None', st
 const statement = (kind, start, length, fields = {}) => ({ kind, start, length,
   expression: null, init: null, condition: null, step: null, body: null, other: null, next: null,
   declaredType: 'Invalid', typeName: null, nameStart: 0, nameLength: 0, immutable: false,
-  array: null, declaration: null, ...fields });
+  array: null, declaration: null, rangeStart: null, rangeEnd: null, ...fields });
 const fixtures = [];
-function good(name, input, tree) { fixtures.push({ name, input, tree }); }
+function good(name, input, tree, options = {}) { fixtures.push({ name, input, tree, ...options }); }
 function bad(input, error, start = input.length, length = start === input.length ? 0 : 1,
   expressionError = 'None', lexical = 'None') {
   fixtures.push({ name: `bad ${JSON.stringify(input.slice(0, 50))}`, input, error, start, length, expressionError, lexical });
@@ -268,7 +268,7 @@ for (let index = 0; index < 96; ++index) rendered(`tree ${index}`, tree(3));
 const generatedStatements = fixtures.slice(generatedStart).flatMap(fixture =>
   flatten([fixture.tree], ['declaration', 'body', 'other', 'next']).nodes);
 const generatedExpressions = flatten(generatedStatements.flatMap(node =>
-  [node.expression, node.init, node.condition, node.step, node.typeName, node.array].filter(Boolean)), ['left', 'right', 'next']).nodes;
+  [node.expression, node.init, node.condition, node.step, node.typeName, node.array, node.rangeStart, node.rangeEnd].filter(Boolean)), ['left', 'right', 'next']).nodes;
 const generatedKinds = new Set(generatedExpressions.map(node => node.kind));
 for (const kind of ['Integer', 'Bool', 'Text', 'Name']) {
   assert.ok(generatedKinds.has(kind), `generated statement corpus must cover ${kind} leaves`);
@@ -370,7 +370,7 @@ for (let index = 0; index < 1023; ++index) {
   if (previous) previous.next = node; else declarations.body = node;
   previous = node;
 }
-good('maximum declaration arena', '{' + 'int x=0;'.repeat(1023) + '}', declarations);
+good('maximum declaration arena', '{' + 'int x=0;'.repeat(1023) + '}', declarations, { passes: 1 });
 bad('{' + 'int x=0;'.repeat(1024) + '}', 'TooManyNodes', 8185, 3);
 bad('{' + 'ns::T x=0;'.repeat(683) + '}', 'Expression', 6829, 1, 'TooManyNodes');
 let mixedDeclaration = statement('Declaration', 46, 1, { declaredType: 'Named', nameStart: 48, nameLength: 1,
@@ -380,6 +380,18 @@ good('maximum declaration depth', '{'.repeat(46) + 'T x=1;' + '}'.repeat(46), mi
 bad('{'.repeat(47) + 'T x=1;' + '}'.repeat(47), 'TooDeep', 51, 1, 'TooDeep');
 bad('{'.repeat(47) + 'int(1);' + '}'.repeat(47), 'TooDeep', 47, 3, 'TooDeep');
 bad('{'.repeat(47) + 'ns::f();' + '}'.repeat(47), 'TooDeep', 47, 2, 'TooDeep');
+// Legacy statement mode has no Nix bodies: ranges and ': do' loops stay
+// C-style only, so the existing errors below must not change. Standalone
+// legacy mode also maps the var keyword token to a name (bootstrap
+// compatibility), so `var x = 1;` is a Named declaration there; replacement
+// grammar hosts (bindings C bodies) reject var statements instead.
+good('legacy var keyword is a type name', 'var x = 1;', statement('Declaration', 0, 3, {
+  declaredType: 'Named', typeName: expression('Name', 0, 3), nameStart: 4, nameLength: 1,
+  expression: expression('Integer', 8, 1, { value: -1 }),
+}));
+bad('for i in 0..3: do {}', 'ExpectedOpen', 4, 1);
+bad('while ready: do {}', 'ExpectedOpen', 6, 5);
+bad('while(ready): do {}', 'Expression', 12, 1, 'ExpectedExpression');
 
 function flatten(roots, links) {
   const nodes = [], ids = new Map(), pending = [...roots].reverse();
@@ -406,11 +418,13 @@ bool invalid(int id) {
         node.line == 0 && node.column == 0 && node.expression == -1 && node.init == -1 && node.condition == -1 &&
         node.step == -1 && node.body == -1 && node.other == -1 && node.next == -1 &&
         node.declared_type == statements::type_kind::Invalid && node.type_name == -1 && node.name_start == 0 &&
-        node.name_length == 0 && !node.immutable && node.array == -1 && node.declaration == -1;
+        node.name_length == 0 && !node.immutable && node.array == -1 && node.declaration == -1 &&
+        node.range_start == -1 && node.range_end == -1;
 }
 bool check_s(int index, int kind, int start, int length, int line, int column,
              int expression, int init, int condition, int step, int body, int other, int next,
-             int declared_type, int type_name, int name_start, int name_length, bool immutable, int array, int declaration) {
+             int declared_type, int type_name, int name_start, int name_length, bool immutable, int array, int declaration,
+             int range_start, int range_end) {
     int id = sids[index];
     if (id < 0 || id >= statements::node_count() || sseen[id]) return false;
     sseen[id] = true;
@@ -427,6 +441,8 @@ bool check_s(int index, int kind, int start, int length, int line, int column,
     if (type_name == -1) { if (node.type_name != -1) return false; } else eids[type_name] = node.type_name;
     if (array == -1) { if (node.array != -1) return false; } else eids[array] = node.array;
     if (declaration == -1) { if (node.declaration != -1) return false; } else sids[declaration] = node.declaration;
+    if (range_start == -1) { if (node.range_start != -1) return false; } else eids[range_start] = node.range_start;
+    if (range_end == -1) { if (node.range_end != -1) return false; } else eids[range_end] = node.range_end;
     return true;
 }
 bool check_e(int index, int kind, int op, int start, int length, int line, int column,
@@ -482,7 +498,7 @@ function runBatch(batch) {
             error.line != ${at.line} || error.column != ${at.column}) return false;`;
     } else {
       const s = flatten([fixture.tree], ['declaration', 'body', 'other', 'next']);
-      const e = flatten(s.nodes.flatMap(node => [node.expression, node.init, node.condition, node.step, node.typeName, node.array].filter(Boolean)), ['left', 'right', 'next']);
+      const e = flatten(s.nodes.flatMap(node => [node.expression, node.init, node.condition, node.step, node.typeName, node.array, node.rangeStart, node.rangeEnd].filter(Boolean)), ['left', 'right', 'next']);
       const chunks = [];
       const assertions = [
         ...s.nodes.map((node, id) => {
@@ -490,7 +506,7 @@ function runBatch(batch) {
           return `if (!check_s(${id},statements::kind::${node.kind},${node.start},${node.length},${at.line},${at.column},
             ${[node.expression, node.init, node.condition, node.step].map(value => e.ids.get(value) ?? -1).join(',')},
             ${[node.body, node.other, node.next].map(value => s.ids.get(value) ?? -1).join(',')},
-            statements::type_kind::${node.declaredType},${e.ids.get(node.typeName) ?? -1},${node.nameStart},${node.nameLength},${node.immutable},${e.ids.get(node.array) ?? -1},${s.ids.get(node.declaration) ?? -1})) return false;`;
+            statements::type_kind::${node.declaredType},${e.ids.get(node.typeName) ?? -1},${node.nameStart},${node.nameLength},${node.immutable},${e.ids.get(node.array) ?? -1},${s.ids.get(node.declaration) ?? -1},${e.ids.get(node.rangeStart) ?? -1},${e.ids.get(node.rangeEnd) ?? -1})) return false;`;
         }),
         ...e.nodes.map((node, id) => {
           const at = position(fixture.input, node.start);
@@ -516,7 +532,7 @@ function runBatch(batch) {
       statementChecks += s.nodes.length * 4; expressionChecks += e.nodes.length * 4;
     }
     functions.push(`bool case_${index}(){if (!load(${quote(fixture.input)})) return false;
-      for (int pass = 0; pass < 2; pass++){${checks}}return !lexer::append(byte(32));}`);
+      for (int pass = 0; pass < ${fixture.passes ?? 2}; pass++){${checks}}return !lexer::append(byte(32));}`);
     cases.push(`if (!case_${index}()) return ${index + 1};`);
   }
   const source = resolve(work, 'main.l'), output = resolve(work, 'model.lbc');
@@ -560,6 +576,9 @@ for (const [input, status, error] of [
   ['@;', 65, 'statement:1:1: error: unsupported character in Stage 0 source\n'],
   ['{'.repeat(48) + ';' + '}'.repeat(48), 65, 'statement:1:49: error: syntax nesting exceeds 48\n'],
   ['{' + ';'.repeat(1024) + '}', 65, 'statement:1:1025: error: statement exceeds 1024 AST nodes\n'],
+  ['for i in 0..3: do {}', 65, 'statement:1:5: error: expected opening delimiter\n'],
+  ['while ready: do {}', 65, 'statement:1:7: error: expected opening delimiter\n'],
+  ['while(ready): do {}', 65, 'statement:1:13: error: expected expression\n'],
   ['int x;', 65, 'statement:1:6: error: local scalar declarations require an initializer\n'],
   ['const;', 65, 'statement:1:6: error: expected local declaration type\n'],
   ['int 1=2;', 65, 'statement:1:5: error: expected variable name\n'],
