@@ -58,6 +58,11 @@ test: build/l
 	node tests/stage1-functions.mjs ./build/l
 	node tests/stage1-compiler.mjs ./build/l
 	node tests/stage1-project.mjs ./build/l
+	node tests/unit-lexer.mjs ./build/l
+	node tests/unit-expressions.mjs ./build/l
+	node tests/unit-statements.mjs ./build/l
+	node tests/unit-modules.mjs ./build/l
+	node tests/unit-executable.mjs ./build/l
 	$(CC) $(CPPFLAGS) $(CFLAGS) -DL_NO_MAIN $(SOURCES) tests/frontend.c $(LDFLAGS) -o build/frontend-test
 	./build/frontend-test
 	$(CC) $(CPPFLAGS) $(CFLAGS) -DL_NO_MAIN $(SOURCES) tests/faults.c $(LDFLAGS) -Wl,--wrap=calloc,--wrap=fread,--wrap=ferror,--wrap=fclose,--wrap=stat -o build/faults-test
