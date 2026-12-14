@@ -162,6 +162,23 @@ status 42 source_compiler run "$root/examples/struct_demo.l"
 status 42 source_compiler run "$root/examples/enum_demo.l"
 status 42 source_compiler run "$root/examples/byte_demo.l"
 status 42 source_compiler run "$root/examples/string_demo.l"
+
+stdlib_tests="$root/tests/stdlib"
+for module in math ascii strings fmt; do
+    expected="$work/expected"
+    : >"$expected"
+    if [ "$module" = fmt ]; then
+        printf '0|1200-42\n-2147483648\n2147483647\n7\n' >"$expected"
+    fi
+    status 0 "$compiler" run "$stdlib_tests/$module.l" --manifest "$stdlib_tests/package.json"
+    cmp "$expected" "$work/stdout"
+    test ! -s "$work/stderr"
+    status 0 "$compiler" compile "$stdlib_tests/$module.l" --manifest "$stdlib_tests/package.json" -o "$work/stdlib.lbc"
+    status 0 "$compiler" run "$work/stdlib.lbc"
+    cmp "$expected" "$work/stdout"
+    test ! -s "$work/stderr"
+done
+
 status 64 "$compiler"
 status 64 "$compiler" unknown ignored
 status 64 "$compiler" compile ignored

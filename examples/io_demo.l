@@ -1,4 +1,4 @@
-/* Echo raw input to stdout, keeping diagnostics on stderr. */
+/* Copy stdin to stdout; send the completion message to stderr. */
 module examples.io_demo;
 
 import std.io as io;

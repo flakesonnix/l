@@ -1,21 +1,25 @@
-# Stage 1: L-written frontend slices
+# Stage 1: L-written tools
 
-These are parsers written in L. Stage 0 compiles them to **1.9 bytecode**, then
-the Stage 0 VM runs them. They turn input into tokens and syntax nodes, not
-executable programs. Reading their own source is a useful test, not self-hosting.
+Stage 0 compiles these tools to **1.9 bytecode** and runs them. The six syntax
+drivers turn input into tokens and syntax nodes, not executable programs.
+The [experimental compiler](#executable-slice) takes a different input grammar
+and emits bytecode. Neither path is self-hosted.
 
 The legacy file parser handles headers, functions, aliases, constants, static
 storage and namespaces. The replacement binding parser adds name-first forms,
-enums, C-style structs and static/extern declarations. There is still no L-written
-semantic checker, code generator or complete compiler.
+enums, C-style structs and static/extern declarations. These parsers do not
+perform semantic checking or code generation.
 
 ## Source syntax status
 
 Unless a section says replacement syntax, it describes **legacy bootstrap syntax**.
-The implementation sources still use that spelling. The L replacement driver
+The implementation sources still use that spelling. The
+[experimental compiler's input](#executable-slice) is documented separately.
+The L replacement driver
 keeps C-style functions/control flow and adds selected Nix-inspired bindings and
 expressions, including syntax-only `do` bodies with `var` locals and Nix loops.
-The superseded `=>` definitions are out; name-first records, aliases,
+The replacement driver rejects experimental `fn`/`let`/`type` declarations
+and `=>` definitions; name-first records, aliases,
 namespaces and enums are in. C-style structs remain the second aggregate spelling.
 This is a source migration in progress, not two permanent user grammars.
 
@@ -30,7 +34,7 @@ three categories separate for the imperative forms below:
   `while cond: do { ... }` loops.
 - **Stage 1-recognized:** the binding driver records those forms
   syntactically, under the contracts below.
-- **Not implemented by Stage 1:** name resolution, type checking,
+- **Not implemented by the replacement driver:** name resolution, type checking,
   evaluation, lowering and code generation for them. The range bounds are
   intended to be evaluated once, left to right, and iterated half-open;
   that is future lowering/semantics, not parser behavior.
@@ -38,7 +42,7 @@ three categories separate for the imperative forms below:
 The executable stack through **#37 is already merged** at `e2ca42a3`, but that work
 is in the **C frontend**, not these L modules:
 
-| Operation | Stage 0 C compiler | These L-written drivers |
+| Operation | Stage 0 C compiler | L-written syntax drivers |
 | --- | --- | --- |
 | Parse supported replacement forms | Yes | Yes, with the contracts below |
 | Resolve imports, names, types and visibility | Yes | No |
@@ -52,7 +56,7 @@ order. Value expressions accept int/bool/byte/string/enums and records/structs, 
 whole-array results, and remain runtime-only. Aggregates use existing by-value
 slots and branch temporaries, not references to lexical cells. This extends the
 merged #37 snapshot. The L parser contracts below were later extended by
-PR #62 (separate-signature expression bodies) and by this slice (`do`
+PR #62 (separate-signature expression bodies) and #63 (`do`
 bodies, `var` locals, range loops and Nix-style `while`).
 Aggregate globals, aggregate arrays and nested aggregate fields are still
 unsupported. The [executable contract](../../README.md#first-executable-replacement-subset)
@@ -71,7 +75,7 @@ deferred behind replacement work; Stage 0 already supports them.
 
 ## Build and run
 
-From the repository root:
+For the syntax drivers, run from the repository root:
 
 ```sh
 make
@@ -1173,6 +1177,126 @@ indexed calls and hash comments, spans, replay and all-four-arena
 rollback. For a `{` opening the implementation uses
 `lexer::while_brace_continues`: it stops at the first matching `}` and
 gates on the following token before seeking `:`. No input body is executed.
+
+## Executable slice
+
+The experimental compiler from #64 uses private `l.compiler.provisional.*`
+modules in [`provisional/`](provisional/) for the lexer, expression parser and
+module headers. Its compiler drivers do not consume the #63 binding checker's
+ASTs. They parse and check the original `fn`/`let`/`type` input and emit **1.9
+bytecode** for Stage 0's existing verifier and VM. They do not accept #62/#63
+separate signatures, whitespace application or name-first `record` declarations.
+
+The stdin driver accepts one module without imports. Its entry point is
+`pub let main = fn(): int => ...;`. Calls use `f(a, b)`, evaluate arguments
+left to right, and can call later declarations or recurse. Functions as values,
+partial application, closures, runtime lists and namespaces are not supported.
+List literals, anonymous record literals, and `fn` values parse but are
+rejected by the compiler as unsupported. Register and argument arenas are
+program-wide (4,096 registers and 2,048 arguments total, not per function).
+`void` is a result type only. Function signatures use exact types.
+
+```sh
+make stage1
+./build/l run build/stage1-compiler-driver.lbc < examples/new_syntax_answer.l > build/new-answer.lbc
+./build/l check build/new-answer.lbc
+./build/l run build/new-answer.lbc   # exits 42
+```
+
+Compiler diagnostics go to stderr (status 65); successful compilation writes
+only bytecode to stdout. Stream failures trap (70). The VM budget applies to
+the compiler itself as well as to its compiled programs.
+
+### Imperative bodies and loops
+
+```l
+module app.main;
+pub let main = fn(): int => do {
+    var total: int = 0;
+    for i in 0..7: do {
+        total = total + i;
+    }
+    while total < 42: do {
+        total = total + 1;
+    }
+    return total;
+};
+```
+
+The type of an initialized `var` can be inferred. Blocks have lexical scope;
+`do` bodies support C-style `if (condition) statement` with optional `else`,
+assignment and explicit returns. Non-void bodies must return on every path.
+`while` reevaluates its bool condition. A range evaluates both int bounds once,
+left to right, before introducing the fresh mutable loop counter. It runs
+half-open, with zero iterations for empty or reversed bounds. Both loop forms
+require braces after `do`. `break` and `continue` apply to the innermost loop.
+
+### Module-level values
+
+`[pub] let name[: Type] = constant_expression;` declares a scalar module constant.
+Types are `int`, `bool`, `byte` and `string`, optionally inferred. Forward
+references work, but type inference and evaluated dependency cycles are errors.
+Conditions must be bool and value branches must match; evaluation skips unselected
+branches and short-circuited operands. Runtime `&&` and `||` are unsupported;
+they work only in constant expressions. Constants are inlined; there are no
+global cells or runtime initializers. Evaluated overflow, division by zero,
+narrowing and bounds failures in constants are compile errors. Equivalent
+runtime failures trap.
+
+### Literal-backed strings
+
+Strings use the same literal escapes and byte semantics as
+[Stage 0](../../docs/STAGE0.md#values-and-types). Equality compares bytes;
+`.length` counts bytes; indexing evaluates the string then the int index and
+returns a `byte`. There is no concatenation or dynamic allocation. The linked
+literal pool is limited to 1,024 distinct literals and 65,535 decoded bytes.
+
+### Nominal records
+
+```l
+pub type Point = { x: int; y: int; };
+pub let make = fn(x: int, y: int): Point => Point { y = y; x = x; };
+```
+
+Records have 1–64 unique scalar fields and nominal identity. Named literals
+require every field exactly once with its exact type; field expressions run in
+written order. Bindings, calls and returns copy records by value. Assignments to
+local `var` records or their fields preserve exact types; record `let` bindings,
+parameters and temporary fields are not writable. Nested records, equality
+and record constants are excluded.
+
+### Transparent type aliases
+
+`type Count = int;` and `pub type Position = Point;` name existing types,
+including records. Aliases can refer forward but cannot form cycles; an alias to
+a record is also usable as its constructor name. Public declarations cannot
+expose private nominal types. Aliases add no runtime types or metadata.
+
+### Compiling multiple modules
+
+```sh
+make stage1
+node bootstrap/stage1/compile_project.mjs --manifest examples/new_project/package.json app.main > build/new-project.lbc
+./build/l run build/new-project.lbc   # exits 42
+```
+
+The Node.js adapter resolves paths with an explicit JSON manifest and supplies
+source snapshots to `build/stage1-project-driver.lbc`. The L driver checks
+headers, rejects import cycles and compiles dependencies before their importers.
+Only the entry module supplies the entry point. Qualified, aliased and
+selective imports expose `pub` declarations and require direct package
+dependencies. The driver caps discovery at 256 reachable modules and 4,096
+import edges; the source limit is 65,535 bytes per module. [`lpkg`](../../docs/LPKG.md)
+generates the manifest from an L package file.
+
+### Standard stream I/O
+
+Register [`stdlib/stage1/`](../../stdlib/stage1/) under `std` and explicitly
+import `std.io`. Only its four exact public extern signatures provide
+[stream intrinsics](../../README.md#standard-stream-io); there is no general FFI.
+An unannotated discard binding such as `let _ = io::write_string("hello"); in 0`
+evaluates the void call without introducing a variable. See the
+[echo example](../../examples/new_project/echo.l) and [CLI filters](../../examples/cli/).
 
 ## Limits and verification
 

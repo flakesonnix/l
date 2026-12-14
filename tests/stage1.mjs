@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { bytes, keywords, lexerChecks, model, pairs, quote, singles, token } from './lexer-fixtures.mjs';
 
 const compiler = resolve(process.argv[2]);
 const root = resolve(import.meta.dirname, '..');
@@ -20,59 +21,6 @@ function command(status, args, options = {}) {
   ++executions;
   return result;
 }
-const bytes = value => Buffer.isBuffer(value) ? value : Buffer.from(value, 'latin1');
-const quote = value => `"${[...bytes(value)].map(byte => `\\x${byte.toString(16).padStart(2, '0')}`).join('')}"`;
-const keywords = new Map([
-  'int', 'bool', 'void', 'auto', 'const', 'true', 'false', 'if', 'else', 'while', 'for',
-  'return', 'module', 'break', 'continue', 'switch', 'case', 'default', 'import', 'as',
-  'pub', 'namespace', 'static', 'using', 'struct', 'enum', 'byte', 'string', 'extern', 'let', 'in', 'var', 'then', 'record', 'alias',
-].map(word => [word, word[0].toUpperCase() + word.slice(1)]));
-const singles = Object.fromEntries([...('{}()[];:,.+-*/%!<>=')].map((value, index) => [value, [
-  'LeftBrace', 'RightBrace', 'LeftParen', 'RightParen', 'LeftBracket', 'RightBracket',
-  'Semicolon', 'Colon', 'Comma', 'Dot', 'Plus', 'Minus', 'Star', 'Slash', 'Percent',
-  'Bang', 'Less', 'Greater', 'Assign',
-][index]]));
-const pairs = { '==': 'Equal', '!=': 'NotEqual', '<=': 'LessEqual', '>=': 'GreaterEqual',
-  '&&': 'And', '||': 'Or', '++': 'Increment', '--': 'Decrement', '::': 'Scope', '=>': 'Arrow', '->': 'ThinArrow', '..': 'Range' };
-function position(source, start) {
-  const prefix = source.subarray(0, start).toString('latin1');
-  return { line: prefix.split('\n').length, column: start - prefix.lastIndexOf('\n') };
-}
-function token(source, kind, start, length, fields = {}) {
-  return { kind, start, length, ...position(source, start), magnitude: 0, text: Buffer.alloc(0), error: 'None', ...fields };
-}
-
-// Independent successful-input model: regex spans, BigInt magnitudes, prefix-derived positions.
-function model(input) {
-  const source = bytes(input), text = source.toString('latin1'), tokens = [];
-  let at = 0;
-  while (at < text.length) {
-    const tail = text.slice(at);
-    const trivia = /^(?:[ \t\r\n]+|\/\/[^\n\0]*|#[^\n\0]*|\/\*(?:(?!\*\/|\0)[\s\S])*\*\/)/.exec(tail);
-    if (trivia) { at += trivia[0].length; continue; }
-    const name = /^[A-Za-z_][A-Za-z_0-9]*/.exec(tail);
-    const integer = /^[0-9]+/.exec(tail);
-    const literal = /^"(?:[\x20-\x21\x23-\x5b\x5d-\x7e]|\\(?:["\\nrt0]|x[0-9a-fA-F]{2}))*"/.exec(tail);
-    let kind, length, fields = {};
-    if (name) { kind = keywords.get(name[0]) ?? 'Name'; length = name[0].length; }
-    else if (integer) {
-      assert.ok(BigInt(integer[0]) <= 2147483648n);
-      assert.doesNotMatch(tail.slice(integer[0].length), /^[A-Za-z_]/);
-      kind = 'Integer'; length = integer[0].length; fields.magnitude = -Number(BigInt(integer[0]));
-    } else if (literal) {
-      kind = 'Text'; length = literal[0].length;
-      fields.text = Buffer.from(literal[0].slice(1, -1).replace(/\\(?:x([0-9a-fA-F]{2})|(["\\nrt0]))/g,
-        (_, hex, escape) => String.fromCharCode(hex ? parseInt(hex, 16) :
-          ({ '"': 34, '\\': 92, n: 10, r: 13, t: 9, 0: 0 })[escape])), 'latin1');
-    } else if (pairs[tail.slice(0, 2)]) { kind = pairs[tail.slice(0, 2)]; length = 2; }
-    else { kind = singles[tail[0]]; length = 1; }
-    assert.ok(kind, `invalid successful model input at ${at}: ${JSON.stringify(tail.slice(0, 30))}`);
-    tokens.push(token(source, kind, at, length, fields));
-    at += length;
-  }
-  tokens.push(token(source, 'End', source.length, 0));
-  return tokens;
-}
 
 const fixtures = [];
 function good(name, input) { fixtures.push({ name, input: bytes(input), tokens: model(input) }); }
@@ -88,6 +36,12 @@ good('replacement tokens and adjacency', 'let in var => ==> =>= = > if then else
 for (const word of keywords.keys()) {
   good(`keyword ${word}`, [word, `${word}x`, `x${word}`, word.toUpperCase(), word.slice(0, -1)].join(' '));
 }
+good('replacement keyword boundaries', 'let0 let_ letx _let xlet LET Let in0 in_ inx _in xin IN In inlet letin');
+good('replacement keyword trivia', 'let/**/in;let(in)\nlet\tin\r\n"let in" // let in\n/* let in */ let in');
+good('conditional keyword boundaries and trivia', 'then then0 then_ _then Then THEN thenx xthen /* then */ "then"\nif/**/a\tthen//branch\n b else c');
+good('function keyword and arrow boundaries', 'fn fn0 fn_ _fn Fn FN fnx xfn => ==> >=> ===> = > /* fn => */ "fn =>"\nfn/**/()=>0');
+good('type keyword boundaries and trivia', 'type type0 type_ _type Type TYPE typex xtype /* type */ "type"\ntype/**/Item\t=\r\n[int];');
+good('loop keyword and range boundaries', 'var do do_ _do Do VAR var0 0..2 -1..end ... . .');
 for (const name of ['constructor', '__defineGetter__', '__defineSetter__', 'hasOwnProperty',
   '__lookupGetter__', '__lookupSetter__', 'isPrototypeOf', 'propertyIsEnumerable',
   'toString', 'valueOf', '__proto__', 'toLocaleString']) {
@@ -162,28 +116,6 @@ for (const path of ['bootstrap/stage1/lexer.l', 'bootstrap/stage1/main.l',
   good(path, readFileSync(resolve(root, path)));
 }
 
-const helpers = `
-bool load(string source) {
-    lexer::reset();
-    if (lexer::source_byte(0) != -1 || lexer::text_byte(0) != -1) return false;
-    for (int index = 0; index < source.length; index++) {
-        if (!lexer::append(source[index])) return false;
-        if (lexer::source_byte(index) != int(source[index])) return false;
-    }
-    return lexer::source_byte(-1) == -1 && lexer::source_byte(source.length) == -1;
-}
-bool expect(lexer::Kind kind, int start, int length, int line, int column,
-            int magnitude, lexer::Error error, string text) {
-    lexer::Token token = lexer::next();
-    if (token.kind != kind || token.start != start || token.length != length ||
-        token.line != line || token.column != column || token.magnitude != magnitude ||
-        token.error != error || token.text_length != text.length) return false;
-    for (int index = 0; index < text.length; index++) {
-        if (lexer::text_byte(index) != int(text[index])) return false;
-    }
-    return lexer::text_byte(-1) == -1 && lexer::text_byte(text.length) == -1;
-}
-`;
 let batches = 0;
 function runBatch(batch) {
   const functions = [];
@@ -210,7 +142,7 @@ function runBatch(batch) {
     tokenChecks += tokens.length * 4;
   }
   const source = resolve(work, 'main.l'), output = resolve(work, 'model.lbc');
-  writeFileSync(source, `module tests.main;\nimport l.compiler.lexer as lexer;\n${helpers}\n${functions.join('\n')}\nint main(){${cases.join('\n')}return 0;}\n`);
+  writeFileSync(source, `module tests.main;\nimport l.compiler.lexer as lexer;\n${lexerChecks}\n${functions.join('\n')}\nint main(){${cases.join('\n')}return 0;}\n`);
   try {
     command(0, ['run', source, '--manifest', manifest]);
     command(0, ['compile', source, '--manifest', manifest, '-o', output]);
@@ -234,12 +166,21 @@ for (const fixture of fixtures) {
 }
 if (batch.length) runBatch(batch);
 
+// The provisional lexer reserves these spellings; Stage 0 accepts them as names
+// here. `let`, `in`, `then`, and `var` are already Stage 0 keywords.
+const legacySource = resolve(work, 'legacy_keywords.l'), legacyOutput = resolve(work, 'legacy_keywords.lbc');
+writeFileSync(legacySource, 'module tests.legacy_keywords; int type(int x){return x;} int fn(int x){return type(x);} int do(int x){return fn(x);} int main(){return do(42);}\n');
+command(42, ['run', legacySource, '--manifest', manifest]);
+command(0, ['compile', legacySource, '--manifest', manifest, '-o', legacyOutput]);
+command(0, ['check', legacyOutput]);
+command(42, ['run', legacyOutput]);
+
 const driver = resolve(root, 'bootstrap/stage1/main.l');
 const driverManifest = resolve(root, 'bootstrap/stage1/package.json');
 const output = resolve(work, 'lexer.lbc');
 command(0, ['compile', driver, '--manifest', driverManifest, '-o', output]);
 for (const [input, status, error] of [
-  ['', 0, ''], ['module missing; return', 0, ''],
+  ['', 0, ''], ['module missing; return', 0, ''], ['let in then', 0, ''],
   [readFileSync(resolve(root, 'bootstrap/stage1/lexer.l')), 0, ''],
   [' \n\t@', 65, 'lexer:2:2: error: unsupported character in Stage 0 source\n'],
   ['2147483649', 65, 'lexer:1:1: error: integer literal exceeds int range\n'],

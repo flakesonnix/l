@@ -1,43 +1,74 @@
-# Language L — Stage 0
+# Language L
 
-L is a language under construction. This is its C11 bootstrap compiler and
-bytecode VM: enough to compile and run real programs, not a finished implementation
-of L 0.1 or L-Core. There is no LLVM dependency, and no external library dependency.
+L is a small, statically typed language. This checkout includes the C11
+bootstrap compiler and bytecode VM (Stage 0), L-written syntax checkers
+and an experimental compiler (Stage 1), and the [`lpkg` package manager](docs/LPKG.md).
+It is not a complete L 0.1 implementation. Stage 0 needs neither LLVM nor
+external libraries.
 
 Build, Nix and CI instructions: [development guide](docs/DEVELOPMENT.md).
 GitHub review order and merge instructions: [review guide](docs/REVIEWING.md).
+See the [Stage 0 reference](docs/STAGE0.md) and [bytecode and VM reference](docs/BYTECODE.md)
+for compiler and runtime details.
 
 ## Source syntax status
 
-The executable replacement stack, **#30–#37, is merged**. The
-[`examples/replacement/`](examples/replacement/) programs run through the C
-bootstrap; they are not just parser demos. The merged compiler snapshot is
-`e2ca42a3`, with [passing main CI](https://github.com/flakesonnix/l/actions/runs/44551718137).
+The [`examples/replacement/`](examples/replacement/) programs run through
+Stage 0. The first executable replacement stack (#30–#37) merged at
+`e2ca42a3`; later work added aggregate expressions, typed Nix-style
+functions and direct calls, and imperative bodies. See the [review record](docs/REVIEWING.md).
 
-The goal is **Nix-style syntax with imperative loops and explicit mutation**,
-not C with a few Nix spellings. This branch adds typed Nix-style function
-definitions and direct calls to `let/in`, conditional expressions, and name-first
-constants, aliases, namespaces, enums and records. Runtime `let` and conditional values can be `int`,
-`bool`, `byte`, `string`, nominal enums or record/struct values. Aggregate
-expressions extend the merged snapshot above without adding a new backend or
-bytecode version. C-style definitions remain bootstrap/compatibility syntax;
-the earlier `=>` arrow-function form is still out.
+The replacement syntax uses **Nix-style definitions and application with
+imperative loops and explicit mutation**, alongside `let/in`, conditional
+expressions and name-first constants, aliases, namespaces, enums and records.
+Runtime `let` and conditional values can be `int`, `bool`, `byte`, `string`,
+nominal enums or record/struct values. C-style definitions remain bootstrap and
+compatibility syntax. The earlier `=>` arrow-function form is not part of this
+replacement grammar.
 
 The Nix influence stops at syntax. Evaluation is eager and left to right, types
 are static, and [module resolution](spec/module-system-v0.1.1.md) needs an explicit
 manifest. There is no laziness, dynamic typing or implicit module search.
 IR/bytecode is still **1.9**.
 
-There are two paths to keep straight:
+There are three paths to keep straight:
 
 - **Stage 0, written in C, compiles and runs programs.** It supports the executable
   subset below and still accepts the old bootstrap sources.
-- **Stage 1, written in L, checks syntax.** Its parsers accept more of the planned
-  grammar, but do not resolve names, check types or compile their input.
+- **Stage 1 syntax checkers, written in L, parse input.** The replacement
+  binding checker includes the Nix-style signatures, direct calls and
+  imperative bodies from #62 and #63. It does not resolve names, check types
+  or compile input.
+- **The experimental Stage 1 compiler (#64), also written in L, compiles a
+  different subset.** It uses separate private parser modules under
+  [`bootstrap/stage1/provisional/`](bootstrap/stage1/provisional/) for the
+  original `fn`/`let`/`type` source forms. It is not a backend for the #63
+  syntax checker. Stage 0 still builds all these tools and runs their bytecode.
 
 The source migration is unfinished. Keeping old code working while that happens
 does not mean maintaining two permanent user grammars. New syntax takes priority
 over adding enum/struct declarations to the legacy Stage 1 file parser.
+
+### Supported Stage 1 subset
+
+The [experimental compiler](bootstrap/stage1/README.md#executable-slice)
+accepts `pub let main = fn(): int => ...;`, not `main: () -> int; main = ...;`.
+It supports exact scalar types (`int`, `bool`, `byte`, literal-backed `string`),
+direct calls, scalar module constants, nominal records with scalar fields, and
+transparent aliases. Imperative `do` bodies support initialized `var` locals,
+`if`, `while`, half-open integer ranges, `break`, `continue` and `return`.
+Runtime `&&` and `||` are not supported; they work in constant expressions.
+Lists, closures, first-class functions, dynamic strings, nested record fields,
+file and network I/O, and generics are outside the subset.
+
+The stdin driver accepts a single module without imports. The project driver
+and [`lpkg`](docs/LPKG.md) use explicit roots and dependencies for qualified,
+aliased or selective imports. See [rot13](examples/cli/rot13/) and
+[wc](examples/cli/wc/) for byte-stream programs using the experimental stdlib.
+Neither compiler driver is self-hosted. The documented 0.1.0 project subset
+is separate from the replacement grammar: incompatible changes to that subset,
+`lpkg.l` or `lpkg.lock` v1, or bytecode 1.9 need a version change and migration
+notes.
 
 ### First executable replacement subset
 
@@ -652,6 +683,8 @@ incomplete, not a permanent second user grammar. See the
 
 ## Build and run the current bootstrap
 
+### Building
+
 ```sh
 make
 ./build/l check examples/answer.l --manifest examples/package.json
@@ -678,17 +711,17 @@ make coverage                                  # Requires GCC/gcov and Node.js 2
 
 ## L-written frontend slices
 
-[`bootstrap/stage1/`](bootstrap/stage1/README.md) is where the L-written frontend
-is growing: lexer, expression/statement/header parsers, a legacy function-file
-parser, a replacement binding-file parser and stdin drivers. Stage 0 compiles and
-runs those tools. Their implementation sources still use bootstrap syntax.
+[`bootstrap/stage1/`](bootstrap/stage1/README.md) documents the six syntax
+drivers and the separate experimental compiler. Stage 0 compiles and runs
+these tools; their implementation sources still use bootstrap syntax.
 
 The legacy file parser handles functions, externs, aliases, constants, static
 scalars/arrays and nested/reopened namespaces, but not struct/enum declarations.
-The replacement parser handles those declarations syntactically. Neither checks
-types, resolves names or executes the input. There is **no L-written semantic
-checker, code generator or self-hosted compiler** yet. Use the C pipeline to run
-the supported replacement subset.
+The replacement binding parser handles those declarations syntactically as well
+as structs and enums. Neither syntax checker checks types, resolves names or
+executes the input. Use Stage 0 to run the supported replacement subset, or the
+[separate compiler driver](bootstrap/stage1/README.md#executable-slice) for
+experimental `fn`/`let`/`type` sources.
 
 ```sh
 make stage1
@@ -821,11 +854,10 @@ defined traps without C overflow UB. The VM limits execution to 10 million
 instructions, call depth to 256 and managed working memory to 128 MiB.
 These are seed-profile limits, not general L language limits.
 
-Still missing: other primitive types, dynamic strings, file/network I/O,
-nested/array-field structs, pointers/slices, ownership/borrows, generics/concepts,
-dynamic values, GC, classes, effects, native/LLVM output, self-hosting and
-build/package management. Those are not hidden behind a flag; they are not
-implemented here yet.
+Stage 0 does not implement other primitive types, dynamic strings, file/network
+I/O, nested or array-valued struct fields, pointers/slices, ownership/borrows,
+generics/concepts, dynamic values, GC, classes, effects or native/LLVM output.
+The experimental package manager is a separate tool, not a feature of Stage 0.
 
 ## Modules and manifests
 
@@ -836,9 +868,9 @@ resolution. Public function signatures may contain public primitives and public
 struct/enum types, but must not expose private nominal types. Public constants,
 statics and struct fields must also expose only publicly accessible types.
 
-Every source command needs `--manifest FILE.json`. There is no fallback search for
-a manifest, module directory, standard library or dependency. Manifest version 1
-has exactly these required fields:
+Every Stage 0 source command needs `--manifest FILE.json`. There is no fallback
+search for a manifest, module directory, standard library or dependency.
+Manifest version 1 has exactly these required fields:
 
 ```json
 {
@@ -1065,6 +1097,23 @@ unevaluated operands. Different spellings of equal bytes share storage. String
 values occupy one opaque 32-bit pool-index cell; no address or index is exposed
 to L code. Literal storage remains valid for the lifetime of its `Program` and
 survives individual VM executions and trap cleanup.
+
+### Standard library modules
+
+Register [`stdlib/`](stdlib/) for Stage 0 or [`stdlib/stage1/`](stdlib/stage1/)
+for the experimental compiler under the prefix `std`, and import the modules
+explicitly. They provide the same public APIs in different source spellings:
+
+| Module | API |
+| --- | --- |
+| `std.io` | Byte input; byte and string output. See [standard stream I/O](#standard-stream-io). |
+| `std.math` | `min`, `max`, `sign` and inclusive `clamp` on integers. |
+| `std.ascii` | `is_digit`, `is_alpha`, `is_alnum`, `is_space`, `to_lower` and `to_upper` on bytes. |
+| `std.strings` | `starts_with`, `ends_with`, `index_of` (first byte offset, or −1) and `contains` on byte strings. |
+| `std.fmt` | `write_int` and `write_int_line` write signed decimal to stdout; only the latter adds LF. |
+
+[`examples/new_project/`](examples/new_project/) shows an explicit registration
+for the experimental stdlib; [`lpkg`](docs/LPKG.md) can generate the manifest.
 
 ### Standard stream I/O
 

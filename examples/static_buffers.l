@@ -1,4 +1,4 @@
-/* Shared source storage without pointers: read stdin, then emit its bytes in reverse. */
+/* Read stdin into a static buffer, then write the bytes in reverse. */
 module examples.static_buffers;
 
 import std.io as io;

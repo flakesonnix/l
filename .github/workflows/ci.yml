@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 concurrency:
-  # Keep push, PR, and manual checks independent; cancel only superseded runs.
+  # Keep push, PR, and manual runs separate.
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
@@ -33,14 +33,16 @@ jobs:
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: '22'
-      - name: Verify workflow concurrency
+      - name: Check workflow and flake
         if: matrix.target == 'test'
-        run: node tests/workflow.mjs
-      - name: Build and verify
+        run: |
+          node tests/workflow.mjs
+          node tests/nix-workflow.mjs
+      - name: Run make ${{ matrix.target }}
         env:
           TARGET: ${{ matrix.target }}
         run: make CC=gcc "$TARGET"
-      - name: Retain coverage and failure diagnostics
+      - name: Upload coverage and fuzz log
         if: ${{ always() && (matrix.target == 'coverage' || failure()) }}
         uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
         with:
@@ -59,20 +61,20 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
-      - name: Detect flake support in this review slice
+      - name: Find flake.nix
         id: flake
         run: |
           if test -f flake.nix; then
             echo 'present=true' >> "$GITHUB_OUTPUT"
           else
             echo 'present=false' >> "$GITHUB_OUTPUT"
-            echo 'Nix checks start with the Nix flake review slice.'
+            echo 'No flake.nix; skipping Nix checks.'
           fi
       - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31.11.3
         if: steps.flake.outputs.present == 'true'
         with:
           extra_nix_config: |
             experimental-features = nix-command flakes
-      - name: Check pinned package, tests, sanitizers, coverage and formatting
+      - name: Run nix flake check
         if: steps.flake.outputs.present == 'true'
         run: nix flake check --print-build-logs
