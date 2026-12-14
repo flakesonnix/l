@@ -99,7 +99,7 @@ function materialize(repo, revision, destination) {
     if (tab === -1) throw new Error('invalid Git tree entry');
     const rawPath = record.subarray(tab + 1);
     const leaf = rawPath.subarray(rawPath.lastIndexOf(47) + 1);
-    if (!leaf.equals(Buffer.from('lpkg.json')) && !leaf.subarray(-2).equals(Buffer.from('.l'))) continue;
+    if (!leaf.subarray(-2).equals(Buffer.from('.l'))) continue;
     const path = utf8.decode(rawPath);
     if (path.split('/').some(part => !part || part === '.' || part === '..' || part === '.git' || part.includes('\\'))) {
       throw new Error('invalid path in Git package');
@@ -114,7 +114,7 @@ function materialize(repo, revision, destination) {
     }
     files.push({ path, id, size });
   }
-  if (!files.some(file => file.path === 'lpkg.json')) throw new Error('Git dependency has no lpkg.json at its root');
+  if (!files.some(file => file.path === 'lpkg.l')) throw new Error('Git dependency has no lpkg.l at its root');
 
   const data = repoGit(repo, ['cat-file', '--batch'], files.map(file => `${file.id}\n`).join(''));
   mkdirSync(destination);

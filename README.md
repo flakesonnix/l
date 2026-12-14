@@ -312,25 +312,30 @@ lpkg run
 ```
 
 Use `import helper.lib;` or `import std.io;` in `src/main.l` to use the added
-packages. `check`, `build` and `run` find the closest `lpkg.json` in the current
+packages. `check`, `build` and `run` find the closest `lpkg.l` in the current
 directory or its parents. They compile `<prefix>.main` by default; `--entry`
 selects a different module with a public `main`. `check` verifies without saving
 an artifact. `run` forwards standard streams and returns the program's exit
 status.
 
-The experimental `lpkg.json` describes one package. The tool generates the
-compiler's existing version 1 manifest; `package.json` and the compiler CLI
-are unchanged. For example:
+The experimental `lpkg.l` describes one package as an L record. The tool
+generates the compiler's existing internal `package.json`; the compiler CLI
+is unchanged. For example:
 
-```json
+```l
 {
-  "version": 1,
-  "name": "hello",
-  "prefix": "hello",
-  "source": "src",
-  "dependencies": ["../helper"]
+  version = 1;
+  name = "hello";
+  prefix = "hello";
+  source = "src";
+  dependencies = ["../helper"];
 }
 ```
+
+`lpkg` reads both the manifest and lock as data. It accepts record fields,
+lists, strings, decimal integers and L comments, but does not evaluate
+functions, imports or other expressions. Use L byte escapes (`\xHH`) to
+encode UTF-8 bytes outside printable ASCII in strings.
 
 `source` is relative to the package and must stay inside it. Local dependency
 paths are relative to the manifest; `lpkg add` takes a directory relative to
@@ -348,9 +353,9 @@ lpkg add --git https://github.com/OWNER/REPOSITORY.git --rev YOUR_FULL_COMMIT_ID
 ```
 
 Replace the example URL and commit ID. The repository must expose the requested
-commit and have an `lpkg.json` at its root. `--rev` requires all 40 lowercase hex
+commit and have an `lpkg.l` at its root. `--rev` requires all 40 lowercase hex
 digits of a commit ID, not a branch, tag or abbreviated hash. `lpkg add` saves
-an object with `git` and `rev` fields in `dependencies`; existing local path
+an L record with `git` and `rev` fields in `dependencies`; existing local path
 entries are unchanged.
 
 `add`, `check`, `build` and `run` download missing Git dependencies, including
@@ -358,8 +363,8 @@ transitive dependencies, into `target/.lpkg-git/`. `lpkg fetch` fills this cache
 without compiling. Pass `--offline` to use only cached revisions; a missing
 revision is an error. Don't commit the cache.
 
-The Node adapter handles Git and filesystem I/O. It takes only ordinary `.l`
-files and `lpkg.json` descriptors from the pinned tree, without running Git
+The Node adapter handles Git and filesystem I/O. It extracts only ordinary `.l`
+files, including `lpkg.l`, from the pinned tree, without running Git
 hooks or checking out submodules. A Git package's path dependencies must stay
 inside its repository. Authentication, a package registry, version ranges and
 incremental builds are not supported.
@@ -367,21 +372,23 @@ incremental builds are not supported.
 ### Locking dependencies
 
 Run `lpkg lock` (optionally with `--offline`) to write or regenerate `lpkg.lock`.
-This relocatable version-1 JSON file records the root package, all direct and
-transitive dependencies, and the ordered dependency edges and module roots.
+This relocatable version-1 file uses L record syntax. It records the root
+package, all direct and transitive dependencies, and the ordered dependency
+edges and module roots.
 Local paths are relative, and Git dependencies record their URLs and full
 commit IDs. For every non-root package, including Git packages, the lock records
 a SHA-256 digest of the names and contents of all compiler-addressable `.l`
-files, up to 1,024 files and 4 MiB of source data per dependency. Track root
+files, up to 1,024 files and 4 MiB of source data per dependency. The package's
+own `lpkg.l` is checked as graph metadata, not hashed as a module. Track root
 sources in version control; the lock doesn't hash them.
 
 `fetch`, `check`, `build` and `run` automatically verify an existing lock and
 fail if the graph or locked sources don't match. Pass `--locked` to also fail
 if the lock is missing. Without a lock and without `--locked`, these commands
-work as before. `lpkg add` changes `lpkg.json` but leaves any existing lock
+work as before. `lpkg add` changes `lpkg.l` but leaves any existing lock
 untouched. Run `lpkg lock` when you intend to accept the dependency changes.
 
-To reproduce a build, run `lpkg lock` and commit both `lpkg.json` and `lpkg.lock`
+To reproduce a build, run `lpkg lock` and commit both `lpkg.l` and `lpkg.lock`
 along with your root sources. In a fresh checkout, use the same fixed toolchain
 and prepare the Git cache before building offline:
 
@@ -396,6 +403,10 @@ lock. Use the same entry module, root sources and toolchain. The Nix flake pins
 the development environment, not package dependencies. The lock is not a
 filesystem sandbox or a source store; don't edit source files while these
 commands are running.
+
+To migrate from the old JSON format, copy each manifest's fields into an L
+record as shown above, save it as `lpkg.l`, and run `lpkg lock` to replace the
+old lockfile. Git pins must point to revisions that contain the new manifest.
 
 ## Modules and manifests
 

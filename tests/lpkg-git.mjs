@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
+import { formatData, parseData } from '../bootstrap/lpkg/data.mjs';
 
 const lpkg = resolve(process.argv[2]);
 const work = mkdtempSync(resolve(dirname(lpkg), 'lpkg-git.'));
@@ -28,8 +29,8 @@ function commit(dir) {
   git(dir, 'commit', '--quiet', '--no-gpg-sign', '-m', 'Fixture');
   return git(dir, 'rev-parse', 'HEAD');
 }
-function packageJson(name, dependencies = []) {
-  return JSON.stringify({ version: 1, name, prefix: name, source: 'src', dependencies });
+function packageData(name, dependencies = []) {
+  return formatData({ version: 1, name, prefix: name, source: 'src', dependencies });
 }
 function repository(name, files) {
   const dir = join(work, name);
@@ -46,7 +47,7 @@ function fetches() {
 
 try {
   const leaf = repository('leaf', {
-    'lpkg.json': packageJson('leaf'),
+    'lpkg.l': packageData('leaf'),
     'src/lib.l': 'module leaf.lib; pub let value = fn(): int => 42;\n',
   });
   // The public repository has moved on. A full revision pin still selects the old code.
@@ -55,18 +56,18 @@ try {
   assert.notEqual(commit(leafDirectory), leaf.rev);
 
   const bridge = repository('bridge', {
-    'lpkg.json': packageJson('bridge', [leaf, './helper']),
+    'lpkg.l': packageData('bridge', [leaf, './helper']),
     'src/lib.l': 'module bridge.lib; import leaf.lib as leaf; import helper.lib as h; pub let value = fn(): int => leaf::value() + h::value();\n',
-    'helper/lpkg.json': packageJson('helper'),
+    'helper/lpkg.l': packageData('helper'),
     'helper/src/lib.l': 'module helper.lib; pub let value = fn(): int => 1;\n',
     'unrelated.txt': 'Not a source file\n',
   });
   const escape = repository('escape', {
-    'lpkg.json': packageJson('escape', ['..']),
+    'lpkg.l': packageData('escape', ['..']),
     'src/lib.l': 'module escape.lib;\n',
   });
   let link = repository('link', {
-    'lpkg.json': packageJson('link'),
+    'lpkg.l': packageData('link'),
     'src/real.l': 'module link.real;\n',
   });
   symlinkSync('real.l', join(repositories['/link.git'], 'src/lib.l'));
@@ -114,7 +115,7 @@ process.exitCode = call.status ?? 1;
   const app = join(work, 'app');
   const clean = join(work, 'clean');
   cli(['new', 'app'], 0, work);
-  const config = join(app, 'lpkg.json');
+  const config = join(app, 'lpkg.l');
   const before = readFileSync(config);
   const add = dep => ['add', '--git', dep.git, '--rev', dep.rev];
   assert.match(cli(add({ ...bridge, git: 'http://example.org/repo' }), 65).stderr, /public HTTPS/);
@@ -124,7 +125,7 @@ process.exitCode = call.status ?? 1;
   assert.deepEqual(fetches(), []);
   assert.deepEqual(readFileSync(config), before);
   cli(add(bridge));
-  assert.deepEqual(JSON.parse(readFileSync(config)).dependencies, [bridge]);
+  assert.deepEqual(parseData(readFileSync(config)).dependencies, [bridge]);
   assert.deepEqual(fetches(), [[bridge.git, bridge.rev], [leaf.git, leaf.rev]]);
 
   write(app, 'src/main.l', 'module app.main; import bridge.lib as b; pub let main = fn(): int => b::value();\n');
@@ -133,7 +134,7 @@ process.exitCode = call.status ?? 1;
   assert.equal(fetches().length, 2);
 
   cli(['new', 'clean'], 0, work);
-  write(clean, 'lpkg.json', readFileSync(config));
+  write(clean, 'lpkg.l', readFileSync(config));
   write(clean, 'src/main.l', readFileSync(join(app, 'src/main.l')));
   assert.match(cli(['build', '--offline'], 65, clean).stderr, /not cached/);
   assert.equal(fetches().length, 2);
@@ -154,7 +155,7 @@ process.exitCode = call.status ?? 1;
   const checkout = join(work, 'repro-checkout');
   cli(['new', 'repro'], 0, work);
   git(repro, 'init', '--quiet', '--template=', '--object-format=sha1');
-  write(repro, 'lpkg.json', packageJson('repro', [bridge]));
+  write(repro, 'lpkg.l', packageData('repro', [bridge]));
   write(repro, 'src/main.l', 'module repro.main; import bridge.lib as b; pub let main = fn(): int => b::value();\n');
   const pins = [[bridge.git, bridge.rev], [leaf.git, leaf.rev]];
   const beforeLock = fetches().length;
@@ -184,11 +185,11 @@ process.exitCode = call.status ?? 1;
   assert.deepEqual(fetches(), prepared);
 
   // Matching Git pins are not enough if locked source verification fails.
-  const graph = JSON.parse(lock);
+  const graph = parseData(lock);
   const helper = graph.packages.find(pkg => pkg.name === 'helper');
   assert.match(helper?.sha256 ?? '', /^[0-9a-f]{64}$/);
   helper.sha256 = helper.sha256.replace(/^./, digit => digit === '0' ? '1' : '0');
-  writeFileSync(checkoutLock, `${JSON.stringify(graph, null, 2)}\n`);
+  writeFileSync(checkoutLock, formatData(graph));
   assert.match(cli(['build', ...lockedOffline], 65, checkout).stderr, /lpkg\.lock is out of date/);
   writeFileSync(checkoutLock, lock);
 
@@ -196,7 +197,7 @@ process.exitCode = call.status ?? 1;
   const bridgeDirectory = repositories['/bridge.git'];
   write(bridgeDirectory, 'unrelated.txt', 'A new revision\n');
   const movedBridge = { ...bridge, rev: commit(bridgeDirectory) };
-  write(checkout, 'lpkg.json', packageJson('repro', [movedBridge]));
+  write(checkout, 'lpkg.l', packageData('repro', [movedBridge]));
   assert.match(cli(['build'], 65, checkout).stderr, /lpkg\.lock is out of date/);
   assert.deepEqual(fetches(), prepared);
   assert.deepEqual(readFileSync(checkoutLock), lock);

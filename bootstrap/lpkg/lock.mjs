@@ -4,16 +4,13 @@ import {
 } from 'node:fs';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { formatData, parseData } from './data.mjs';
 
 const lockName = 'lpkg.lock';
 const maxBytes = 4 * 1024 * 1024;
 const maxPackages = 256;
 const maxEdges = 1024;
 const regenerate = 'run `lpkg lock` to regenerate it';
-// Field order for v1 objects, independent of how their keys were inserted.
-const fields = ['version', 'root', 'packages', 'name', 'prefix', 'source', 'origin',
-  'git', 'rev', 'path', 'dependencies', 'package', 'sha256'];
-
 function keys(value, ...expected) {
   return value !== null && typeof value === 'object' && !Array.isArray(value) &&
     Object.keys(value).length === expected.length && expected.every(key => Object.hasOwn(value, key));
@@ -105,9 +102,9 @@ export function readLock(project, required) {
 
   let graph;
   try {
-    graph = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(data));
-  } catch {
-    lockError(path, 'is invalid: expected UTF-8 JSON');
+    graph = parseData(data);
+  } catch (error) {
+    lockError(path, `is invalid L data: ${error.message}`);
   }
   if (!validGraph(graph)) lockError(path, 'is invalid: expected a version 1 package graph');
   return graph;
@@ -118,7 +115,7 @@ export function writeLock(project, graph) {
   lockStat(path); // A regular file can be replaced even when its contents are invalid.
   if (!validGraph(graph)) lockError(path, 'cannot be written: expected a version 1 package graph',
     'resolve the package graph and try again');
-  const data = `${JSON.stringify(graph, fields, 2)}\n`;
+  const data = formatData(graph);
   if (Buffer.byteLength(data) > maxBytes) lockError(path, `would exceed ${maxBytes} bytes`,
     'reduce the package graph and run `lpkg lock` again');
   const staging = mkdtempSync(join(project, '.lpkg-lock-'));

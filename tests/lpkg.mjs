@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
+import { formatData, parseData } from '../bootstrap/lpkg/data.mjs';
 
 const lpkg = resolve(process.argv[2]);
 const vm = resolve(process.argv[3]);
@@ -26,7 +27,7 @@ function cli(args, expected = 0, cwd = projects, input) {
 function source(packagePath, module, body) {
   writeFileSync(join(packagePath, 'src', `${module}.l`), body);
 }
-function config(packagePath) { return join(packagePath, 'lpkg.json'); }
+function config(packagePath) { return join(packagePath, 'lpkg.l'); }
 
 function snapshot(packages) {
   const u16 = n => Buffer.from([n & 255, n >> 8]);
@@ -41,6 +42,50 @@ function graph(packages, status = 0) {
   });
 }
 
+function checkLManifest() {
+  const tree = join(projects, 'l-manifest');
+  mkdirSync(tree);
+  cli(['new', 'app'], 0, tree);
+  cli(['new', 'helper', '--lib'], 0, tree);
+  const app = join(tree, 'app');
+  const local = 'café "helper"\n';
+  const helper = join(tree, local);
+  renameSync(join(tree, 'helper'), helper);
+  renameSync(join(helper, 'src/lib.l'), join(helper, 'lib.l'));
+  const helperData = formatData({ ...parseData(readFileSync(config(helper))), source: '.' });
+  writeFileSync(config(helper), helperData);
+  source(app, 'main', 'module app.main; import helper.lib as h; pub let main = fn(): int => h::answer();\n');
+  const configPath = config(app);
+  const scaffold = readFileSync(configPath);
+  assert.match(scaffold.toString(), /\n  name = "app";\n/);
+  assert.equal(existsSync(join(app, 'lpkg.json')), false);
+  writeFileSync(configPath, String.raw`{
+    dependencies = [ "../caf\xc3\xa9 \"helper\"\n", ]; // L escapes and trailing comma
+    /* fields may be reordered */
+    source = "src"; prefix = "app"; name = "app"; version = 1;
+  }`);
+  cli(['lock'], 0, app);
+  const lock = join(app, 'lpkg.lock');
+  assert.equal(parseData(readFileSync(lock)).packages[1].origin.path, `../${local}`);
+  cli(['run', '--locked'], 42, app);
+  writeFileSync(config(helper), `// The manifest is data, not a module.\n${helperData}`);
+  cli(['check', '--locked'], 0, app);
+
+  for (const [invalid, diagnostic] of [
+    ['{"version":1}', /expected a record field name/],
+    ['{ version = 1; version = 1; }', /duplicate field 'version'/],
+    ['{ version = 1 + 0; }', /expected ';'/],
+    ['{ name = "\\xff"; }', /not valid UTF-8/],
+    ['let value = {}; in value', /expected an L record/],
+  ]) {
+    writeFileSync(configPath, invalid);
+    assert.match(cli(['check'], 65, app).stderr.toString(), diagnostic);
+    assert.equal(readFileSync(configPath, 'utf8'), invalid);
+  }
+  renameSync(configPath, join(app, 'lpkg.json'));
+  assert.match(cli(['check'], 65, app).stderr.toString(), /convert the legacy lpkg\.json/);
+}
+
 function checkLock() {
   const tree = join(projects, 'lock-tree');
   const app = join(tree, 'app');
@@ -49,7 +94,7 @@ function checkLock() {
   const leaf = join(tree, 'leaf');
   const lock = join(app, 'lpkg.lock');
   const artifact = join(app, 'target/app.lbc');
-  const manifest = (dir, data) => writeFileSync(config(dir), JSON.stringify(data));
+  const manifest = (dir, data) => writeFileSync(config(dir), formatData(data));
   const verbs = ['fetch', 'check', 'build', 'run'];
   const lockFailure = args => {
     const result = cli(args, 65, app);
@@ -68,7 +113,7 @@ pub let main = fn(): int => bridge::answer() + ${n};
   cli(['new', 'app'], 0, tree);
   for (const dir of ['packages/z-bridge', 'a-unused', 'leaf']) cli(['new', dir, '--lib'], 0, tree);
   symlinkSync('packages/z-bridge', join(tree, 'bridge-alias'));
-  const appConfig = JSON.parse(readFileSync(config(app)));
+  const appConfig = parseData(readFileSync(config(app)));
   appConfig.dependencies = ['../bridge-alias', '.././a-unused'];
   manifest(app, appConfig);
   cli(['add', '../../leaf'], 0, bridge);
@@ -89,7 +134,7 @@ pub let answer = fn(): int => leaf::answer();
 
   cli(['lock', '--offline'], 0, join(app, 'src'));
   const original = readFileSync(lock);
-  const { packages, ...header } = JSON.parse(original);
+  const { packages, ...header } = parseData(original);
   assert.deepEqual(header, { version: 1, root: 'app' });
   assert.equal(Object.hasOwn(packages[0], 'sha256'), false);
   assert.deepEqual(packages.map(({ sha256, ...pkg }, index) => {
@@ -142,7 +187,7 @@ pub let answer = fn(): int => leaf::answer();
   stale();
   renameSync(movedModule, unusedModule);
 
-  const unusedConfig = JSON.parse(readFileSync(config(unused)));
+  const unusedConfig = parseData(readFileSync(config(unused)));
   manifest(unused, { ...unusedConfig, name: 'renamed-unused' });
   stale();
   manifest(unused, unusedConfig);
@@ -151,11 +196,11 @@ pub let answer = fn(): int => leaf::answer();
   manifest(app, appConfig);
 
   cli(['add', '../leaf'], 0, app); // Adds a direct edge, not a new package.
-  assert.deepEqual(JSON.parse(readFileSync(config(app))).dependencies, [...appConfig.dependencies, '../leaf']);
+  assert.deepEqual(parseData(readFileSync(config(app))).dependencies, [...appConfig.dependencies, '../leaf']);
   stale();
   cli(['lock'], 0, app);
   const updated = readFileSync(lock);
-  assert.deepEqual(JSON.parse(updated), {
+  assert.deepEqual(parseData(updated), {
     ...header,
     packages: [
       { ...packages[0], dependencies: [...packages[0].dependencies, { path: '../leaf', package: 'leaf' }] },
@@ -166,12 +211,26 @@ pub let answer = fn(): int => leaf::answer();
   assert.deepEqual(readFileSync(lock), updated);
   const recoveredArtifact = readFileSync(artifact);
 
+  // The files use genuine Stage 1 expression syntax, but lpkg treats them as data.
+  const expression = join(work, 'data-expression.lbc');
+  command(vm, ['compile', join(root, 'bootstrap/stage1/expression_main.l'),
+    '--manifest', join(root, 'bootstrap/stage1/package.json'), '-o', expression], 0);
+  command(vm, ['run', expression], 0, { input: readFileSync(config(app)) });
+  command(vm, ['run', expression], 0, { input: updated });
+  const graph = parseData(updated);
+  writeFileSync(lock, `// Field order does not change graph identity.\n${formatData({
+    root: graph.root, packages: graph.packages, version: graph.version,
+  })}`);
+  cli(['check', '--locked'], 0, app);
+
   rmSync(join(app, 'src/main.l'));
-  const malformed = Buffer.from('{\n');
+  const malformed = Buffer.from(JSON.stringify(graph)); // No legacy JSON lock fallback.
   writeFileSync(lock, malformed);
   lockFailure(['build']);
   assert.deepEqual(readFileSync(lock), malformed);
   assert.deepEqual(readFileSync(artifact), recoveredArtifact);
+  cli(['lock'], 0, app);
+  assert.deepEqual(readFileSync(lock), updated);
   rmSync(lock);
   const backingLock = join(tree, 'lpkg.lock');
   writeFileSync(backingLock, updated);
@@ -195,16 +254,16 @@ try {
   const fresh = readFileSync(config(app));
   assert.match(cli(['new', 'demo'], 65).stderr.toString(), /EEXIST/);
   assert.deepEqual(readFileSync(config(app)), fresh);
-  assert.match(cli(['check'], 65).stderr.toString(), /no lpkg\.json/);
+  assert.match(cli(['check'], 65).stderr.toString(), /no lpkg\.l\b/);
   assert.match(cli(['check', '--lib'], 64).stderr.toString(), /Usage:/);
   cli(['check'], 0, join(app, 'src'));
   assert.equal(existsSync(join(app, 'target')), false);
 
   cli(['add', '../util-name'], 0, bridge);
   cli(['add', '../../bridge'], 0, join(app, 'src'));
-  assert.deepEqual(JSON.parse(readFileSync(config(app))).dependencies, ['../bridge']);
+  assert.deepEqual(parseData(readFileSync(config(app))).dependencies, ['../bridge']);
   cli(['add', join(root, 'stdlib/stage1')], 0, app);
-  assert.equal(JSON.parse(readFileSync(config(app))).dependencies[1], relative(app, join(root, 'stdlib/stage1')));
+  assert.equal(parseData(readFileSync(config(app))).dependencies[1], relative(app, join(root, 'stdlib/stage1')));
   source(bridge, 'lib', `module bridge.lib;
 import util_name.lib as util;
 pub let answer = fn(): int => util::answer();
@@ -252,10 +311,10 @@ pub let main = fn(): int => do {
 
   cli(['new', 'impersonator', '--lib']);
   const duplicate = config(join(projects, 'impersonator'));
-  const other = JSON.parse(readFileSync(duplicate));
-  writeFileSync(duplicate, JSON.stringify({ ...other, name: 'bridge' }));
+  const other = parseData(readFileSync(duplicate));
+  writeFileSync(duplicate, formatData({ ...other, name: 'bridge' }));
   assert.match(cli(['add', '../impersonator'], 65, app).stderr.toString(), /duplicate package name/);
-  writeFileSync(duplicate, JSON.stringify({ ...other, prefix: 'bridge' }));
+  writeFileSync(duplicate, formatData({ ...other, prefix: 'bridge' }));
   assert.match(cli(['add', '../impersonator'], 65, app).stderr.toString(), /duplicate module prefix/);
   assert.deepEqual(readFileSync(config(app)), before);
 
@@ -277,6 +336,7 @@ pub let main = fn(): int => do {
   assert.match(graph([{ ...chain[0], edges: [1] }], 65).stderr.toString(), /invalid package dependency/);
   assert.match(graph([{ ...chain[0], prefix: 'pkg.', edges: [] }], 65).stderr.toString(), /invalid module prefix/);
 
+  checkLManifest();
   checkLock();
   console.log(`lpkg: ${commands} CLI, resolver, compiler and VM checks passed`);
 } finally {

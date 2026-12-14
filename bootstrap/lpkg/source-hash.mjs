@@ -12,7 +12,7 @@ const maxPath = 4096;
 const component = /^[A-Za-z_][A-Za-z_0-9]*$/;
 const moduleFile = /^[A-Za-z_][A-Za-z_0-9]*\.l$/;
 
-function sourceFiles(source) {
+function sourceFiles(source, descriptor) {
   const files = [];
   const pending = [''];
   let entries = 0;
@@ -28,6 +28,7 @@ function sourceFiles(source) {
         const module = entry.isFile() && moduleFile.test(entry.name);
         if (!directory && !module) continue;
         const path = parent ? `${parent}/${entry.name}` : entry.name;
+        if (path === descriptor) continue;
         if (path.length > maxPath) throw new Error(`relative source path exceeds ${maxPath} bytes: ${path}`);
         if (directory) {
           pending.push(path);
@@ -67,14 +68,14 @@ function readModule(file, buffer, remaining) {
 }
 
 // The caller passes the canonical module root used in the compiler manifest.
-export function hashSources(source) {
+export function hashSources(source, descriptor = null) {
   source = resolve(source);
   if (!lstatSync(source).isDirectory()) throw new Error(`expected a real source directory: ${source}`);
   const hash = createHash('sha256').update('lpkg-source-hash-v1\0');
   const lengths = Buffer.alloc(8);
   const bytes = Buffer.allocUnsafe(maxFile + 1);
   let total = 0;
-  for (const path of sourceFiles(source)) {
+  for (const path of sourceFiles(source, descriptor)) {
     const size = readModule(join(source, path), bytes, maxPayload - total);
     total += size;
     // Record: u32be path length, u32be data length, ASCII path, exact bytes.

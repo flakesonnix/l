@@ -8,6 +8,7 @@ import {
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
+import { formatData, parseData } from './data.mjs';
 import { gitDependency, gitSources, localDirectory, within } from './git.mjs';
 import { readLock, staleLock, verifyLock, writeLock } from './lock.mjs';
 import { hashSources } from './source-hash.mjs';
@@ -16,7 +17,7 @@ const root = resolve(import.meta.dirname, '../..');
 const vm = join(root, 'build/l');
 const resolver = join(root, 'build/lpkg.lbc');
 const compiler = join(root, 'bootstrap/stage1/compile_project.mjs');
-const manifestName = 'lpkg.json';
+const manifestName = 'lpkg.l';
 const maxPackages = 256;
 const maxEdges = 1024;
 const maxText = 65535;
@@ -32,7 +33,6 @@ const usage = `Usage: lpkg new DIRECTORY [--lib]
 Run add, lock, fetch, check, build or run from inside a package.`;
 
 function fail(message) { throw new Error(message); }
-function json(value) { return `${JSON.stringify(value, null, 2)}\n`; }
 function localPath(value) {
   return typeof value === 'string' && value.length > 0 && !value.includes('\0') && !isAbsolute(value);
 }
@@ -51,9 +51,9 @@ function readPackage(dir) {
   if (data.length > maxText) fail(`package manifest exceeds ${maxText} bytes: ${path}`);
   let manifest;
   try {
-    manifest = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(data));
+    manifest = parseData(data);
   } catch (error) {
-    fail(`invalid JSON in ${path}: ${error.message}`);
+    fail(`invalid L manifest ${path}: ${error.message}`);
   }
   const keys = ['version', 'name', 'prefix', 'source', 'dependencies'];
   if (!manifest || typeof manifest !== 'object' || Object.keys(manifest).length !== keys.length ||
@@ -63,16 +63,20 @@ function readPackage(dir) {
       manifest.dependencies.length > maxEdges) {
     fail(`expected a version 1 package manifest: ${path}`);
   }
-  manifest.dependencies = manifest.dependencies.map(dep => {
+  const dependencies = manifest.dependencies.map(dep => {
     if (localPath(dep)) return dep;
     return gitDependency(dep);
   });
-  return manifest;
+  const { version, name, prefix, source } = manifest;
+  return { version, name, prefix, source, dependencies };
 }
 
 function currentPackage() {
   for (let dir = realpathSync(process.cwd());; dir = dirname(dir)) {
     if (lstatSync(join(dir, manifestName), { throwIfNoEntry: false })) return dir;
+    if (lstatSync(join(dir, 'lpkg.json'), { throwIfNoEntry: false })) {
+      fail(`convert the legacy lpkg.json in ${dir} to ${manifestName}`);
+    }
     if (dirname(dir) === dir) fail(`no ${manifestName} in this directory or its parents`);
   }
 }
@@ -134,7 +138,7 @@ function snapshot(project, selection, gitSource, recordLock, expected) {
       const path = relativePath(checkout ?? project, dir);
       const origin = pin ? { ...pin, path } : { path };
       node = { name: config.name, prefix: config.prefix, source: relativePath(dir, source), origin, dependencies: [] };
-      packages.push({ node, source });
+      packages.push({ node, source, descriptor: source === dir ? manifestName : null });
       if (expected) {
         const locked = expected.packages[index];
         // A stale manifest must not cause a fetch of a new pin. Always source
@@ -176,9 +180,9 @@ function resolvePackages(project, config, gitSource, { expected = null, createLo
   const result = launch(vm, ['run', resolver], { input, stdio: ['pipe', 'pipe', 'inherit'] });
   if (result.status !== 0 || !packages.length) return result;
 
-  const graph = { version: 1, root: config.name, packages: packages.map(({ node, source }, index) => {
+  const graph = { version: 1, root: config.name, packages: packages.map(({ node, source, descriptor }, index) => {
     for (const edge of node.dependencies) edge.package = packages[edge.package].node.name;
-    if (index !== 0) node.sha256 = hashSources(source);
+    if (index !== 0) node.sha256 = hashSources(source, descriptor);
     return node;
   }) };
   if (expected) verifyLock(expected, graph);
@@ -197,7 +201,7 @@ function scaffold(path, library) {
   const config = { version: 1, name, prefix, source: 'src', dependencies: [] };
   mkdirSync(dir);
   mkdirSync(join(dir, 'src'));
-  writeFileSync(join(dir, manifestName), json(config), { flag: 'wx' });
+  writeFileSync(join(dir, manifestName), formatData(config), { flag: 'wx' });
   writeFileSync(join(dir, '.gitignore'), '/target/\n', { flag: 'wx' });
   const [module, body] = library
     ? ['lib', 'pub let answer = fn(): int => 42;']
@@ -210,7 +214,7 @@ function scaffold(path, library) {
 function add(project, config, requested, gitSource) {
   const dep = typeof requested === 'string' ? relative(project, directory(resolve(requested))) || '.' : requested;
   config.dependencies.push(dep);
-  const data = json(config);
+  const data = formatData(config);
   if (Buffer.byteLength(data) > maxText) fail(`package manifest exceeds ${maxText} bytes`);
   const resolved = resolvePackages(project, config, gitSource);
   if (resolved.status !== 0) return resolved.status;
