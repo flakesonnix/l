@@ -191,9 +191,16 @@ for signatures. `=>` remains lexable for diagnostics/models, but is not part of
 replacement syntax. Legacy parser cursors temporarily expose those six keywords as names
 to keep existing bootstrap inputs usable; the replacement parser reserves them
 in both headers and bodies. This compatibility is migration scaffolding, not a
-permanent second source grammar. Comments are non-nesting and may contain high bytes, but not NUL.
-Raw string contents must be printable ASCII; escapes preserve all 256 byte values.
-Error kinds are internal diagnostics, not a serialized token or compiler-artifact
+permanent second source grammar. Comments are non-nesting and may
+contain high bytes, but not NUL. A `#` line comment is trivia like
+`//`: it runs to the next LF (in CRLF, the CR is consumed as comment
+content before that LF) or to EOF, and a NUL inside it is invalid,
+as in the other comment forms. `#` inside a string literal is string
+content, not the start of a comment: trivia is skipped only between
+tokens. This matches Stage 0's spelling; Stage 1 now skips the same
+trivia and emits no token for it. Raw string contents must be
+printable ASCII; escapes preserve all 256 byte values. Error kinds
+are internal diagnostics, not a serialized token or compiler-artifact
 format.
 
 ## Current expression parser contract
@@ -644,10 +651,57 @@ so `while (condition) { ... }` stays a C-style block. C-style `while`
 remains valid in both body styles. This parser does not check that the
 condition is bool, re-evaluate it, or execute the body.
 
-Stage 1 implements none of the semantics of these three forms: no name
-resolution, type/inference checks, evaluation, loop lowering or code
-generation. Expression-bodied functions and all legacy C-style syntax
-above are unchanged.
+### Conditional expression statements
+
+Inside a `do` body, `if cond then expr else expr;` may be used as a
+statement. It is recorded as an ordinary `Expression` statement whose
+expression is the conditional-expression tree (`Conditional` over
+`Branches`); the result is discarded, and the trailing `;` is
+required. The `else` branch is mandatory, unlike C-style `if`.
+
+Statement-start `if` is ambiguous with C-style `if (cond) stmt`, so
+in a `do` body the parser first asks the lexer token-only lookahead
+`lexer::if_expression_ahead` whether this is the expression form. The
+lookahead scans tokens only, restores the scanner state, and builds
+no speculative statement or expression nodes; the selected form is
+then parsed once. Outside a `do` body nothing changes:
+statement-start `if` still selects C-style syntax there.
+
+Stage 0 supports and executes this form, evaluating the condition
+once, running only the selected branch, and discarding its result.
+Stage 1 does none of that: it does not check that the condition is
+bool or that the branches match, does not evaluate either branch,
+and does not implement the discard. Both branch trees are retained,
+so `if 1 then "wrong" else false;` is syntax-valid here, as with
+conditional expressions in other positions.
+
+### Indexed call statements and named arrays
+
+In a `do` body, `consume values[i];` is an `Expression` statement
+holding an ordinary Nix-mode application `Call` tree: `left` is the
+callee `consume`, and `right` is its single argument, the index
+expression `values[i]`. There is no parenthesis or comma form here;
+application syntax is the existing one.
+
+That exact single-argument shape is also how a named-type array
+declaration is written: `Name name[index];`. So, plainly, a
+non-`const` named array declaration in a Nix `do` body parses as a
+`Call` at syntax level, not as a `Declaration` node:
+`Buffer values[32];` is the same tree kind as the call above.
+Stage 0 parity: the later semantic phase reinterprets that shared
+shape, as a declaration when the first name resolves to a type or
+as a direct call when it resolves to a function. Stage 1 performs
+no such reinterpretation: no name resolution, arity check, array
+allocation, or length/type check. A named declaration with an `=`
+initializer is a different shape and remains a `Declaration` node,
+as before. Primitive-keyword arrays such as `int values[32];` are
+likewise unchanged `Declaration` nodes.
+
+Stage 1 implements none of the semantics of these forms: no name
+resolution (including no declaration-versus-call reinterpretation
+of the indexed shape), type/inference checks, evaluation, loop
+lowering or code generation. Expression-bodied functions and all
+legacy C-style syntax above are unchanged.
 
 C-style bodies compose the existing statement parser in replacement-expression
 mode: blocks, `if`/optional `else`, `while`, `for`, `switch`/`case`/`default`,
@@ -658,10 +712,13 @@ zero-initialized syntax and reject explicit initializers. Types, lengths, readon
 writes, return flow and control-flow contexts are not checked. This is not full C,
 and does not introduce pointers, implicit conversions or unspecified argument order.
 
-`let/in`, Nix conditional expressions and named record literals can occur in return
-values, conditions, loop headers, calls and initializers. Statement-start `if`
-selects C statement syntax; a discarded Nix conditional must be parenthesized.
-`return if ready then 1 else 0;` needs no such grouping. The superseded
+`let/in`, Nix conditional expressions and named record literals can
+occur in return values, conditions, loop headers, calls and
+initializers. Outside a `do` body, statement-start `if` selects
+C statement syntax, so a discarded Nix conditional there must be
+parenthesized; inside a `do` body the bare conditional-expression
+statement above is also available. `return if ready then 1 else 0;`
+needs no such grouping. The superseded
 `name = (arg: Type): Result => expression;` form is rejected, not retained as a
 second function-definition grammar.
 
