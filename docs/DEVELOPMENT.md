@@ -19,8 +19,9 @@ provisional expressions.
 Module/namespace files additionally accept provisional `[pub] let name: Type = value;`
 bindings, with optional annotations and no `in` body. They share the same syntax-only
 parsers and resource limits. Provisional `[pub] type Name = Type;` declarations
-record recursive targets at the same scopes; legacy `using`/declarations remain
-unchanged. The `type` keyword is reserved only in Stage 1 input.
+record recursive targets at the same scopes in the syntax driver. The
+executable compiler resolves supported `type` aliases, not legacy `using`
+declarations. The `type` keyword is reserved only in Stage 1 input.
 A narrow executable slice additionally compiles a single `pub let main =
 fn(): int => …;` to existing 1.9 bytecode for Stage 0's `check`/`inspect`/`run`.
 The commands below exercise the implemented grammar, not a complete replacement.
@@ -193,8 +194,10 @@ For a Stage 1 project with stdin, stdout and stderr, see the
 [standard stream example](../bootstrap/stage1/README.md#standard-stream-io).
 The example uses a mutable `var` and a `while` loop to echo bytes until EOF;
 the same Stage 1 body syntax also supports half-open integer range loops.
-The [nominal records example](../bootstrap/stage1/README.md#nominal-records)
-uses named construction and field reads with the existing 1.9 struct table.
+The [points demo](../bootstrap/stage1/README.md#transparent-type-aliases)
+constructs a record through its transparent alias and uses it as the original
+nominal type across an import. Aliases resolve at compile time; the record
+uses the existing 1.9 struct table.
 
 For binary-safe input/output through shared static storage:
 
@@ -225,8 +228,9 @@ bytes, including NUL and values above 127; they do not perform text conversion.
 | Stage 1 list expressions | 1.9 unchanged | Syntax-only ordered elements/indexing; no runtime allocation. |
 | Stage 1 list type annotations | 1.9 unchanged | Recursive element type descriptors; shared limits, no type checking. |
 | Stage 1 module/namespace bindings | 1.9 unchanged | Provisional `[pub] let name [:type] = value;`; syntax only, no evaluation/storage. |
-| Stage 1 type declarations | 1.9 unchanged | Provisional `[pub] type Name = Type;`; recursive targets, no alias resolution. |
+| Stage 1 type declaration syntax | 1.9 unchanged | Provisional `[pub] type Name = Type;`; recursive targets recorded but not resolved by the syntax driver. |
 | Stage 1 executable slice | 1.9 unchanged | Scalar module values and direct calls; `byte` and `string` reuse existing opcodes and literal tables. |
+| Stage 1 transparent type aliases | 1.9 unchanged | Scalar and nominal record aliases resolve to the original type, with no runtime metadata. |
 | Complete source-syntax replacement | 1.9 unchanged | Not implemented; Stage 0 still accepts only legacy syntax. |
 
 The loader accepts only the current exact version, including for programs that do

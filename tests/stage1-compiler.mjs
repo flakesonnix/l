@@ -47,6 +47,8 @@ const helpers = Array.from({ length: 256 }, (_, i) => `let helper${i} = fn(): in
 const entryError = 'expected pub let main with no parameters and int result';
 const unsupported = 'unsupported form in the executable slice';
 const readonlyRecord = 'cannot assign to a read-only record binding; use var';
+const expectedTypeName = 'expected a (?:nominal record type|type name)';
+const privateRecordExposure = 'public signature exposes a private record type';
 const allBytes = Buffer.from(Array.from({ length: 256 }, (_, i) => i));
 const allEscapes = Array.from(allBytes, octet => `\\x${octet.toString(16).padStart(2, '0')}`).join('');
 const accepted = [
@@ -100,6 +102,11 @@ accepted.push(
   ), 42],
   ['conditional skips call', file(main('if true then 42 else trap()'), 'let trap = fn(): int => 1 / 0;'), 42],
   ['folded module value', file(main('answer'), 'let answer: int = base + 2;', 'let base = 40;'), 42],
+  ['forward scalar type alias', file(
+    'let answer: Count = let n: Count = 40; in n + 2;',
+    'pub let main = fn(): Count => answer;',
+    'type Count = int;',
+  ), 42],
   ['pure let in initializer', file(
     'let base = 40;',
     'let answer = let base: int = 2; copy = external; in copy + base;',
@@ -147,6 +154,17 @@ accepted.push(
     main('let p: Point = if true then shift(Point { y = 22; x = 19; }) else Point { x = 0; y = 0; }; in total(p)'),
     'type Point = { x: int; y: int; };',
     'let shift = fn(p: Point): Point => Point { x = p.x + 1; y = p.y; };',
+  ), 42],
+  ['private alias preserves nominal record identity', file(
+    'type Handle = Forward;',
+    'let exchange: fn(Handle): P = fn(p: P): Handle => p;',
+    main(`do {
+      var saved: Handle = P { x = 20; };
+      saved = Handle { x = saved.x + 22; };
+      return let copy: P = exchange(saved); in copy.x;
+    }`),
+    'type Forward = P;',
+    pointType,
   ), 42],
   ['mutable record assignment results and copy isolation', file(
     pointType,
@@ -209,7 +227,23 @@ rejected.push(
   ['legacy declaration', file('int main(){return 42;}'), unsupported],
   ['import', file('import lib.help;', main('42')), unsupported],
   ['namespace', file('namespace ns {let help = fn(): int => 42;}', main('42')), unsupported],
-  ['type alias', file('type Count = int;', main('42')), unsupported],
+  ['list type alias', file('type Items = [int];', main('42')), unsupported],
+  ['function type alias', file('type Callback = fn(int): int;', main('42')), unsupported],
+  ['void type alias', file('type Nothing = void;', main('42')), unsupported],
+  ['type alias self cycle', file('type Count = Count;', main('42')), 'type alias dependency cycle detected'],
+  ['unknown type alias target', file('type Count = Missing;', main('42')), 'unknown binding'],
+  ['value is not a type alias target', file('let value = 42; type Count = value;', main('42')), expectedTypeName],
+  ['scalar type alias is not a record constructor', file('type Count = int;', main('Count { x = 42; }.x')), expectedTypeName],
+  ['scalar type alias does not coerce', file('type Octet = byte;', main('let n: Octet = 42; in int(n)')), 'type mismatch'],
+  ['type alias shadowed by local', file('type Count = int;', main('let Count = 1; n: Count = 42; in n')), expectedTypeName],
+  ['public alias cannot expose private record', file(pointType, 'type Local = P; pub type View = Local;', main('42')),
+    'public alias exposes a private record type'],
+  ['public parameter alias cannot expose private record', file(pointType, 'type View = P;',
+    'pub let take = fn(p: View): int => p.x;', main('42'),
+  ), privateRecordExposure],
+  ['public result alias cannot expose private record', file(pointType, 'type View = P;',
+    'pub let make = fn(): View => View { x = 42; };', main('42'),
+  ), privateRecordExposure],
   ['empty record type', file('type Point = {};', main('42')), 'record type must declare at least one field'],
   ['duplicate record fields', file('type P = {x:int; x:int;};', main('42')), 'duplicate binding'],
   ['missing named field', file('type P = {x:int; y:int;};', main('P {x=42;}.x')), 'missing record field initializer'],
@@ -220,6 +254,10 @@ rejected.push(
   ['positional constructors not executed', file('type P = {x:int;};', main('P {42}.x')), unsupported],
   ['non-assignment in named constructor', file('type P = {x:int;};', main('P {42;}.x')), 'invalid source'],
   ['nested record not supported', file('type P = {x:int;}; type Q = {p:P;};', main('42')), unsupported],
+  ['nested record alias not supported', file(pointType, 'type Item = P; type Q = {p:Item;};', main('42')), unsupported],
+  ['record aliases preserve distinct nominal types', file(pointType, 'type Q = {x:int;}; type A = P; type B = Q;',
+    'let get = fn(p: A): int => p.x;', main('get(B { x = 42; })'),
+  ), 'type mismatch'],
   ['let record field write', file(pointType, main('let p = P {x=0;}; in p.x=42')), readonlyRecord],
   ['let record replacement', file(pointType, main('let p = P {x=0;}; in (p = P {x=42;}).x')), readonlyRecord],
   ['record parameter field write', file(pointType, 'let set = fn(p: P): int => p.x=42;', main('42')), readonlyRecord],

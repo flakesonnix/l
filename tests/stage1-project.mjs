@@ -774,6 +774,92 @@ pair('selective-renamed-record-type', {
     'int main(){return total(Pair{20,22,""});}',
   ],
 });
+
+const aliasTypes = ['module app.types;',
+  `pub type Count = Internal;
+pub type Flag = bool;
+pub type Octet = byte;
+pub type Text = string;
+pub let add: fn(Count, int): Count = fn(a: Internal, b: int): int => a + b;
+type Internal = int;`,
+  `pub using Count=Internal;
+pub using Flag=bool;
+pub using Octet=byte;
+pub using Text=string;
+pub int add(Internal a,int b){return a+b;}
+using Internal=int;`,
+];
+pair('transparent-scalar-alias-imports', {
+  'src/types.l': aliasTypes,
+  'src/main.l': [
+    'module app.main; import app.types::{Count as Number, Flag as Ready, Octet, Text, add};',
+    `let base: Number = 20;
+type Packet = { count: Number; ready: Ready; text: Label; code: Octet; };
+type Label = Text;
+pub let main = fn(): Number => do {
+    var count: Number = base;
+    count = add(count, 20);
+    return let sample: Packet = Packet { count = count; ready = true; text = "ok"; code = byte(2); }; in
+        if sample.ready then (if sample.text == "ok" then sample.count + int(sample.code) else 0) else 0;
+};`,
+    `const Number base=20;
+using Label=Text;
+struct Packet{Number count;Ready ready;Label text;Octet code;};
+Number main(){
+    Number count=base;count=add(count,20);
+    Packet sample=Packet{count,true,"ok",byte(2)};
+    if(sample.ready && sample.text=="ok")return sample.count+int(sample.code);return 0;
+}`,
+  ],
+});
+pair('private-qualified-alias-target', {
+  'src/types.l': aliasTypes,
+  'src/main.l': [
+    'module app.main; import app.types as t;',
+    'type Number = t::Internal; pub let main = fn(): int => 42;',
+    'using Number=t::Internal; int main(){return 42;}',
+  ],
+}, { error: /inaccessible symbol.*private/, reference: /inaccessible symbol/ });
+pair('private-selective-renamed-alias', {
+  'src/types.l': aliasTypes,
+  'src/main.l': main('import app.types::{Internal as Number};', '42'),
+}, { error: /inaccessible symbol.*private/, reference: /selective import requires pub/ });
+pair('type-alias-cycle-in-unused-dependency', {
+  'src/main.l': main('import app.types;', '42'),
+  'src/types.l': ['module app.types;',
+    'type A = B; type B = C; type C = A;',
+    'using A=B; using B=C; using C=A;'],
+}, { error: /types\.l:2:\d+: error: type alias dependency cycle detected/, reference: /type alias dependency cycle/ });
+
+// Stage 0 models the imported alias with a selective rename of the nominal record.
+const aliasRecordArtifact = pair('transparent-nominal-alias-imports', {
+  'src/points.l': [points[0], `pub type View = Point;\n${points[1]}`, points[2]],
+  'src/views.l': [
+    'module app.views; import app.points as p;',
+    `pub type View = Local;
+type Local = p::View;
+pub let as_view = fn(point: View): Local => point;`,
+    'pub p::Point as_view(p::Point point){return point;}',
+  ],
+  'src/main.l': [
+    'module app.main; import app.views as v;',
+    `import app.points::{View as Imported, total};
+pub let main = fn(): int => do {
+    var value: v::View = Imported { x = 18; y = 22; label = "P"; };
+    value.x = value.x + 1;
+    return let copy: Imported = v::as_view(value); in
+        total(v::View { x = copy.x + 1; y = copy.y; label = copy.label; });
+};`,
+    `import app.points::{Point as Imported, total};
+int main(){
+    Imported value=Imported{18,22,"P"};value.x=value.x+1;
+    Imported copy=v::as_view(value);
+    return total(Imported{copy.x+1,copy.y,copy.label});
+}`,
+  ],
+});
+assert.equal(aliasRecordArtifact.readUInt32LE(20), 1, 'record aliases must not allocate nominal IDs');
+
 pair('mutating-an-imported-record-copy', {
   'src/points.l': points,
   'src/main.l': [

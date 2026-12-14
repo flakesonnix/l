@@ -25,7 +25,8 @@ Module/namespace files also support provisional
 [executable slice](#executable-slice) compiles `pub let main = fn(): int => …;`
 and calls to local or imported functions with `int`, `bool`, `byte` or `string`
 signatures to existing 1.9 bytecode. It also folds immutable module-level
-values of those types.
+values of those types and supports nominal records and
+[transparent type aliases](#transparent-type-aliases).
 The approved replacement is typed and Nix-inspired: declarative bindings,
 `let/in`, records and expression-oriented functions, with explicit modules.
 It is a breaking source migration, not a permanent dual grammar. The complete
@@ -55,7 +56,7 @@ silent on success; none prints tokens or an AST.
 | `statement_main.l` | `stage1-statement.lbc` | Exactly one statement or block, including local declarations. |
 | `header_main.l` | `stage1-header.lbc` | A module declaration and imports only, without a body. |
 | `function_main.l` | `stage1-function.lbc` | A module/import header and supported declarations, including namespaces, aliases, globals and provisional `let`/`type` declarations; no struct/enum definitions. |
-| `compiler_main.l` | `stage1-compiler-driver.lbc` | One module with `pub let main = fn(): int => …;` and optional helper functions; writes 1.9 bytecode to stdout. |
+| `compiler_main.l` | `stage1-compiler-driver.lbc` | One module with `pub let main = fn(): int => …;` and optional functions, scalar values and types; writes 1.9 bytecode to stdout. |
 | `compile_project.mjs` + `project_main.l` | `stage1-project-driver.lbc` | An entry module and reachable imports from an explicit package manifest; writes 1.9 bytecode to stdout. |
 
 From the repository root:
@@ -899,7 +900,7 @@ provisional `let` and legacy declarations, including in nested/reopened namespac
 `pub` is recorded per declaration and does not change namespace visibility.
 
 Names are single identifiers and the target/semicolon are mandatory. Type
-parameters, opaque/nominal declarations, qualified/dotted declaration names,
+parameters, opaque types, qualified/dotted declaration names,
 `extern`/`const`/`static` modifiers and initializer expressions are not supported.
 This does not add local type declarations: `type Item=int;` is rejected inside
 legacy statement bodies. Legacy `using` targets and function/declaration types
@@ -923,9 +924,10 @@ first nested diagnostic and hide all four arenas, including earlier strings.
 
 `type` is reserved only in Stage 1 input, including identifier positions; `type0`
 and `Type` remain names. Stage 0 still accepts `type` as an identifier. These are
-unresolved alias-form syntax nodes: targets are not expanded or checked for cycles,
+unresolved syntax nodes: targets are not expanded or checked for cycles,
 duplicates or structural equivalence. No nominal identity, layout or runtime type
-is created.
+is created by the syntax driver. See the executable slice for
+[nominal records](#nominal-records) and [transparent type aliases](#transparent-type-aliases).
 Self-referential, mutually recursive, unresolved, `void` and `auto` targets can be
 syntax-valid without being semantically valid. Stage 0 and bytecode 1.9 are
 unchanged.
@@ -1010,11 +1012,11 @@ unchanged:
 ./build/l run build/new-answer.lbc   # exit 42
 ```
 
-The input is one module header followed by `[pub] let name = fn(…): Type => …;`
-bindings. It must include `pub let main = fn(): int => …;`, in any declaration
-position. Functions take `int`, `bool`, `byte` or `string` parameters and can
-return those types or `void`. An optional file-binding annotation such as
-`let add: fn(int, int): int = …;` must match the signature.
+The input is one module header followed by function, scalar value and type
+declarations. It must include `pub let main = fn(): int => …;`, in any declaration
+position. Functions take `int`, `bool`, `byte`, `string` or nominal record
+parameters and can return those types or `void`. An optional file-binding
+annotation such as `let add: fn(int, int): int = …;` must match the signature.
 Duplicate function and parameter names are rejected. Unqualified direct calls
 can target later declarations or recurse, and arguments evaluate left to right.
 Locals and parameters shadow file-level function names; calling a local scalar
@@ -1036,10 +1038,11 @@ that range traps using the existing `byte.checked` opcode. Same-type byte
 equality (`==`/`!=`) is supported; widen operands explicitly for arithmetic or
 ordering. The entry point still returns `int`.
 
-Functions as values, closures, lists, namespaces and transparent type aliases
-are not supported. Record values are limited to the nominal forms below.
+Functions as values, closures, lists and namespaces are not supported.
+Record values are limited to the nominal forms below.
 Legacy declarations are unsupported except the four
-standard stream externs in `std.io`. The stdin driver rejects imports.
+standard stream externs in `std.io`; use `type`, not `using`, for executable
+aliases. The stdin driver rejects imports.
 Compilation errors write a `compiler:line:column:` diagnostic
 to stderr, exit 65 and write no bytecode. Successful compilation writes only
 bytecode to stdout.
@@ -1091,12 +1094,13 @@ branch/jump instructions. Stage 0 and its grammar are unchanged.
 
 ### Module-level values
 
-`[pub] let name[: int|bool|byte|string] = constant_expression;` declares an immutable
-module value. An omitted annotation is inferred. Values and functions share the
-same module declaration namespace. To read a value, use its unqualified name
-in the declaring module, a qualified import (`math::factor`), or a selective
-import (`import app.math::{factor as scale};`). Imports obey the same visibility
-rules as functions. Lexical bindings shadow module names as usual.
+`[pub] let name[: Type] = constant_expression;` declares an immutable module value.
+Its type must resolve to `int`, `bool`, `byte` or `string`; an omitted annotation
+is inferred. Values, functions and types share the same module declaration
+namespace. To read a value, use its unqualified name in the declaring module,
+a qualified import (`math::factor`), or a selective import
+(`import app.math::{factor as scale};`). Imports obey the same visibility rules
+as functions. Lexical bindings shadow module names as usual.
 
 Initializers support literals, value references, explicit byte conversions,
 arithmetic, comparisons, string operations, short-circuit `&&`/`||`,
@@ -1141,9 +1145,9 @@ pub let sum = fn(p: Point): int => p.x + p.y;
 ```
 
 Each `type Name = { ... };` declares a distinct identity, even when two
-layouts match. A record must declare 1–64 uniquely named fields of type
-`int`, `bool`, `byte` or `string`. Fields of a visible record are readable;
-there is no separate per-field visibility syntax in this slice. The compiler
+layouts match. A record must declare 1–64 uniquely named fields whose types
+resolve to `int`, `bool`, `byte` or `string`. Fields of a visible record are
+readable; there is no separate per-field visibility syntax. The compiler
 uses the existing 1.9 struct table (up to 256 record types); there is no
 new runtime representation.
 
@@ -1171,11 +1175,38 @@ does not change `original.x`. Record `let` bindings and parameters remain
 read-only, and writes to temporary records or chained fields are not supported.
 
 Anonymous record types and legacy positional constructors remain syntax-only.
-Nested records, record equality, module record constants and transparent
-aliases are not part of this slice.
+Nested records, record equality and module record constants are not supported.
 
-The [points demo](../../examples/new_project/points_demo.l) imports a public
-record and uses it across function calls.
+### Transparent type aliases
+
+At module scope, `type Count = int;` and `pub type Position = Point;` give
+existing types another name, not a new identity. An alias can refer to `int`,
+`bool`, `byte`, `string`, a named nominal record, or another alias. In contrast,
+`type Point = { x: Count; y: Count; };` declares a new nominal record.
+`void`, `auto`, and compound alias targets such as list and function types
+are not supported.
+
+Aliases support forward references but cannot form cycles. They are private
+unless marked `pub`. Use public aliases through a qualified name
+(`geometry::Position`) or a selective import (`import app.geometry::{Position as P};`).
+A public alias cannot expose a private underlying nominal type, even through
+another alias.
+
+Use aliases in parameter and result types, local annotations, scalar module
+constants and scalar record fields. An alias resolving to a record also works
+as a constructor name: `P { x = 4; y = 5; }` constructs a `Point`. The compiler
+uses the resolved type throughout; aliases add no runtime type tags or bytecode
+metadata.
+
+In the [points demo](../../examples/new_project/points_demo.l),
+[`geometry::point`](../../examples/new_project/geometry.l) constructs and returns
+a `Position`, which the caller uses as a `Point`. The demo exits with status 42:
+
+```sh
+make stage1
+node bootstrap/stage1/compile_project.mjs --manifest examples/new_project/package.json app.points_demo > build/new-points.lbc
+./build/l run build/new-points.lbc
+```
 
 ### Compiling multiple modules
 
@@ -1195,9 +1226,9 @@ module supplies `pub let main = fn(): int => …;`.
 
 Use `import app.math;` with `app::math::sum(...)`, `import app.math as math;`
 with `math::sum(...)`, or `import app.math::{sum as total};` with `total(...)`.
-Only `pub` functions and values are accessible from another module. Transitive imports are
-loaded but are not visible unless imported directly. Functions can recurse
-within their own module; mutual recursion across modules would require a
+Only `pub` functions, values and types are accessible from another module.
+Transitive imports are loaded but are not visible unless imported directly.
+Functions can recurse within their own module; mutual recursion across modules would require a
 forbidden import cycle. Types, argument evaluation order and the 1.9 bytecode
 format are the same as for the stdin driver.
 

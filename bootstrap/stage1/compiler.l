@@ -15,6 +15,7 @@ import l.compiler.strings as strings;
 import l.compiler.intrinsics as intrinsics;
 import l.compiler.types as types;
 import l.compiler.records as records;
+import l.compiler.aliases as aliases;
 
 const int max_functions = units::max_functions;
 const int max_instructions = 16384;
@@ -771,7 +772,10 @@ void collect_declaration(int id) {
         return;
     }
     if (declaration.kind == units::Type) {
-        records::declare(declaration_name(declaration), declaration.expression, declaration.exported);
+        expressions::Node target = expressions::node(declaration.expression);
+        if (target.value == expressions::type_kind::Record) {
+            records::declare(declaration_name(declaration), declaration.expression, declaration.exported);
+        } else aliases::declare(declaration_name(declaration), declaration.expression, declaration.exported);
         return;
     }
     expressions::Node binding = expressions::node(declaration.expression);
@@ -895,6 +899,7 @@ void reset() {
     values::reset();
     strings::reset();
     records::reset();
+    aliases::reset();
     restore_bindings(0);
 }
 
@@ -917,12 +922,17 @@ void compile_file() {
     int count = units::parse();
     if (!ok()) return;
     records::begin_file(header.path);
+    aliases::begin_file();
     bool standard_io = current_module >= 0 && intrinsics::standard_module(header.path);
     for (int item = 0; item < count; item++) {
         collect_declaration(item);
         if (!ok()) return;
     }
     if (current_module >= 0) symbols::bind_imports(header.items);
+    if (!ok()) return;
+    aliases::resolve_file();
+    if (!ok()) return;
+    records::resolve_file();
     if (!ok()) return;
     restore_bindings(0);
     for (int function = first; function < function_count; function++) {

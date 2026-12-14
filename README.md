@@ -46,6 +46,10 @@ Stage 1 also lowers nominal records with scalar fields to the existing struct
 table. It supports named construction, field reads and by-value calls.
 Local `var` bindings can hold records, replace whole values and update fields
 without changing other copies.
+[Transparent type aliases](bootstrap/stage1/README.md#transparent-type-aliases)
+such as `type Count = int;` and `pub type Position = Point;` name existing
+scalar or nominal record types without creating new identities. An inline record
+declaration still creates a new nominal type.
 Module/namespace files also accept provisional `[pub] let name: Type = value;`
 bindings, with optional annotations and no `in` body.
 Provisional `[pub] type Name = Type;` declarations accept the same recursive type
@@ -181,8 +185,9 @@ provisional [let/in](bootstrap/stage1/README.md#letin-expressions),
 [function](bootstrap/stage1/README.md#function-expressions) expression slices.
 Its [file bindings](bootstrap/stage1/README.md#provisional-file-bindings) reuse
 those expressions and annotations without changing legacy declaration syntax.
-[Type declarations](bootstrap/stage1/README.md#provisional-type-declarations)
-record recursive targets without resolving or expanding aliases.
+The syntax drivers record recursive
+[type declarations](bootstrap/stage1/README.md#provisional-type-declarations)
+without resolving them; the executable compiler resolves supported alias targets.
 
 ### Typed configs and cooperative tasks
 

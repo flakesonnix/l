@@ -1,9 +1,13 @@
 module app.geometry;
 
+pub type Position = Point;
+
 pub type Point = {
-    x: int;
-    y: int;
+    x: Count;
+    y: Count;
 };
 
-pub let point = fn(x: int, y: int): Point => Point { y = y; x = x; };
-pub let distance_squared = fn(p: Point): int => p.x * p.x + p.y * p.y;
+type Count = int;
+
+pub let point = fn(x: Count, y: Count): Position => Position { y = y; x = x; };
+pub let distance_squared = fn(p: Point): Count => p.x * p.x + p.y * p.y;

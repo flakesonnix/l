@@ -5,6 +5,7 @@ import l.compiler.lexer as lexer;
 import l.compiler.headers as headers;
 import l.compiler.expressions as expressions;
 import l.compiler.symbols as symbols;
+import l.compiler.aliases as aliases;
 import l.compiler.scalar as scalar;
 import l.compiler.diagnostics as diag;
 
@@ -14,18 +15,20 @@ const int max_fields = 64;
 const int field_capacity = max_records * max_fields;
 static int count = 0;
 static int used = 0;
+static int first = 0;
 static int module_path = -1;
 static byte names[lexer::capacity];
 static int record_offsets[max_records];
 static int record_lengths[max_records];
 static bool exported[max_records];
+static int definitions[max_records]; // AST IDs used only while resolving their file.
 static int field_starts[max_records + 1];
 static int field_offsets[field_capacity];
 static int field_lengths[field_capacity];
 static int field_types[field_capacity];
 
-pub void reset() { count = 0; used = 0; field_starts[0] = 0; }
-pub void begin_file(int path) { module_path = path; }
+pub void reset() { count = 0; used = 0; first = 0; field_starts[0] = 0; }
+pub void begin_file(int path) { module_path = path; first = count; }
 pub int length() { return count; }
 pub bool is_record(int type) { return type >= first_type && type - first_type < count; }
 pub bool public_type(int type) { return exported[type - first_type]; }
@@ -74,7 +77,6 @@ pub void declare(expressions::Node name, int definition, bool public_name) {
         diag::reject(diag::Error::Unsupported, type);
         return;
     }
-    if (type.left == -1) { diag::reject(diag::Error::EmptyRecord, type); return; }
     if (count == max_records) { diag::reject(diag::Error::Limit, name); return; }
     symbols::declare(name, symbols::Record, first_type + count, public_name);
     if (!diag::ok()) return;
@@ -91,23 +93,34 @@ pub void declare(expressions::Node name, int definition, bool public_name) {
     if (!diag::ok()) return;
     record_lengths[count] = used - record_offsets[count];
     exported[count] = public_name;
+    definitions[count++] = definition;
+}
 
-    int start = field_starts[count];
-    int end = start;
-    for (int id = type.left; id != -1; id = expressions::node(id).next) {
-        expressions::Node field = expressions::node(id);
-        if (end - start == max_fields) { diag::reject(diag::Error::Limit, field); return; }
-        for (int previous = start; previous < end; previous++) {
-            if (matches(field, previous)) { diag::reject(diag::Error::Duplicate, field); return; }
+pub void resolve_file() {
+    for (int index = first; index < count && diag::ok(); index++) {
+        expressions::Node type = expressions::node(definitions[index]);
+        if (type.left == -1) { diag::reject(diag::Error::EmptyRecord, type); return; }
+        int start = field_starts[index];
+        int end = start;
+        for (int id = type.left; id != -1; id = expressions::node(id).next) {
+            expressions::Node field = expressions::node(id);
+            if (end - start == max_fields) { diag::reject(diag::Error::Limit, field); return; }
+            for (int previous = start; previous < end; previous++) {
+                if (matches(field, previous)) { diag::reject(diag::Error::Duplicate, field); return; }
+            }
+            int scalar_type = aliases::annotation(field.left);
+            if (!diag::ok()) return;
+            if (scalar_type != scalar::Int && scalar_type != scalar::Bool &&
+                scalar_type != scalar::Byte && scalar_type != scalar::String) {
+                diag::reject(diag::Error::Unsupported, expressions::node(field.left));
+                return;
+            }
+            field_offsets[end] = used;
+            save_name(field.start, field.length, field);
+            if (!diag::ok()) return;
+            field_lengths[end] = field.length;
+            field_types[end++] = scalar_type;
         }
-        int scalar_type = scalar::annotation(field.left);
-        if (!diag::ok()) return;
-        field_offsets[end] = used;
-        save_name(field.start, field.length, field);
-        if (!diag::ok()) return;
-        field_lengths[end] = field.length;
-        field_types[end++] = scalar_type;
+        field_starts[index + 1] = end;
     }
-    count++;
-    field_starts[count] = end;
 }

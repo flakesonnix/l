@@ -5,6 +5,7 @@ import l.compiler.expressions as expressions;
 import l.compiler.symbols as symbols;
 import l.compiler.scalar as scalar;
 import l.compiler.records as records;
+import l.compiler.aliases as aliases;
 import l.compiler.diagnostics as diag;
 
 pub int named(int id) {
@@ -12,18 +13,22 @@ pub int named(int id) {
     if (name.kind != expressions::kind::Name) { diag::reject(diag::Error::RecordType, name); return scalar::Void; }
     int symbol = symbols::resolve(id);
     if (!diag::ok()) return scalar::Void;
-    if (symbols::kind_at(symbol) != symbols::Record) {
-        diag::reject(diag::Error::RecordType, name);
-        return scalar::Void;
+    int kind = symbols::kind_at(symbol);
+    if (kind == symbols::Record) return symbols::index_at(symbol);
+    if (kind == symbols::Alias) {
+        int type = aliases::type_at(symbols::index_at(symbol));
+        if (records::is_record(type)) return type;
     }
-    return symbols::index_at(symbol);
+    diag::reject(diag::Error::RecordType, name);
+    return scalar::Void;
 }
 
 pub int annotation(int id, bool result) {
-    expressions::Node type = expressions::node(id);
-    if (type.kind == expressions::kind::Type && type.value == expressions::type_kind::Named) return named(type.left);
-    if (result) return scalar::result_annotation(id);
-    return scalar::annotation(id);
+    if (result) {
+        expressions::Node type = expressions::node(id);
+        if (type.kind == expressions::kind::Type && type.value == expressions::type_kind::Void) return scalar::Void;
+    }
+    return aliases::annotation(id);
 }
 
 pub void check_public(int type, bool exported, int at) {

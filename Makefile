@@ -37,6 +37,7 @@ STAGE1_COMPILER_SOURCES = bootstrap/stage1/compiler.l bootstrap/stage1/lexer.l b
                           bootstrap/stage1/headers.l bootstrap/stage1/units.l \
                           bootstrap/stage1/diagnostics.l bootstrap/stage1/scalar.l bootstrap/stage1/strings.l bootstrap/stage1/symbols.l \
                           bootstrap/stage1/values.l bootstrap/stage1/intrinsics.l bootstrap/stage1/records.l bootstrap/stage1/types.l \
+                          bootstrap/stage1/aliases.l \
                           bootstrap/stage1/project.l bootstrap/stage1/package.json stdlib/io.l
 
 build/stage1-compiler.lbc: build/l $(STAGE1_COMPILER_SOURCES)

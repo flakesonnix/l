@@ -11,10 +11,12 @@ import l.compiler.diagnostics as diag;
 pub const int Function = 1;
 pub const int Value = 2;
 pub const int Record = 3;
+pub const int Alias = 4;
 pub const int max_records = 256;
 pub const int max_values = 1024;
+pub const int max_aliases = 1024;
 pub const int buckets = 2053;
-const int max_symbols = 256 + max_values + max_records;
+const int max_symbols = 256 + max_values + max_records + max_aliases;
 
 static byte names[lexer::capacity];
 static int offsets[max_symbols];
@@ -111,6 +113,7 @@ pub int declare(expressions::Node name, int kind, int index, bool public_name) {
 
 pub int kind_at(int id) { return kinds[id]; }
 pub int index_at(int id) { return indexes[id]; }
+pub bool is_public(int id) { return exported[id]; }
 pub int name_start(int id) { return starts[id]; }
 pub int name_length(int id) { return lengths[id]; }
 pub int name_byte(int id, int index) { return int(names[offsets[id] + index]); }

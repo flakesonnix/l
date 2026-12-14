@@ -4,6 +4,7 @@ module l.compiler.values;
 
 import l.compiler.expressions as expressions;
 import l.compiler.symbols as symbols;
+import l.compiler.aliases as aliases;
 import l.compiler.scalar as scalar;
 import l.compiler.diagnostics as diag;
 import l.compiler.strings as strings;
@@ -14,6 +15,7 @@ const int max_int = 2147483647;
 const int max_values = symbols::max_values;
 
 static int bodies[max_values];
+static int annotations[max_values];
 static int types[max_values];
 static bool checking[max_values];
 static bool checked[max_values];
@@ -41,11 +43,9 @@ pub void declare(expressions::Node binding, bool exported) {
     if (used == max_values) { diag::reject(diag::Error::Limit, binding); return; }
     symbols::declare(binding, symbols::Value, used, exported);
     if (!diag::ok()) return;
-    int type = scalar::Void;
-    if (binding.right != -1) type = scalar::annotation(binding.right);
-    if (!diag::ok()) return;
     bodies[used] = binding.left;
-    types[used] = type;
+    annotations[used] = binding.right;
+    types[used] = scalar::Void;
     checking[used] = false;
     checked[used] = false;
     states[used++] = 0;
@@ -67,12 +67,25 @@ int type_of(int id, int depth, expressions::Node at) {
 }
 
 int local_at(expressions::Node name) {
-    if (name.right != -1) return -1;
     for (int i = local_count - 1; i >= scope_start; i--) {
         expressions::Node binding = expressions::node(locals[i]);
         if (binding.length == name.length && symbols::matches(binding.start, name.start, name.length)) return locals[i];
     }
     return -1;
+}
+
+int annotation(int id) {
+    expressions::Node type = expressions::node(id);
+    if (type.kind == expressions::kind::Type && type.value == expressions::type_kind::Named) {
+        expressions::Node name = expressions::node(type.left);
+        if (local_at(name) != -1) { diag::reject(diag::Error::RecordType, name); return scalar::Void; }
+    }
+    int resolved = aliases::annotation(id);
+    if (!diag::ok()) return scalar::Void;
+    if (resolved == scalar::Int || resolved == scalar::Bool ||
+        resolved == scalar::Byte || resolved == scalar::String) return resolved;
+    diag::reject(diag::Error::Unsupported, type);
+    return scalar::Void;
 }
 
 int check(int id, int depth) {
@@ -86,7 +99,8 @@ int check(int id, int depth) {
     if (node.kind == expressions::kind::Bool) return scalar::Bool;
     if (node.kind == expressions::kind::Text) return scalar::String;
     if (node.kind == expressions::kind::Name) {
-        int local = local_at(node);
+        int local = -1;
+        if (node.right == -1) local = local_at(node);
         if (local != -1) {
             references[id] = -local - 1;
             return local_types[local];
@@ -142,7 +156,7 @@ int check(int id, int depth) {
         for (int item = node.left; item != -1 && diag::ok(); item = expressions::node(item).next) {
             expressions::Node binding = expressions::node(item);
             int type = check(binding.left, depth + 1);
-            if (binding.right != -1 && scalar::annotation(binding.right) != type) {
+            if (binding.right != -1 && diag::ok() && annotation(binding.right) != type) {
                 diag::reject(diag::Error::Type, binding);
             }
             local_types[item] = type;
@@ -266,6 +280,10 @@ int evaluate(int id, int depth) {
 }
 
 pub void analyze() {
+    // Install every declared type before following references during inference.
+    for (int id = first; id < used && diag::ok(); id++) {
+        if (annotations[id] != -1) types[id] = annotation(annotations[id]);
+    }
     for (int id = first; id < used && diag::ok(); id++) {
         if (checked[id]) continue;
         expressions::Node body = expressions::node(bodies[id]);
