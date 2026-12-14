@@ -33,7 +33,8 @@ observers, Nix/CI support and the syntax-only Stage 1 frontend through global
 storage. The original 1.7 baseline is historical, not the current checkout.
 
 Native builds need a C11 compiler and GNU Make. Tests also need Node.js 22 or
-newer and a POSIX shell. Coverage needs GCC and its matching gcov. The fault tests
+newer, Git and a POSIX shell. The Git tests use local fixtures without Internet
+access. Coverage needs GCC and its matching gcov. The fault tests
 use Linux facilities such as `/dev/full`, directory-read errors and GNU linker
 wrapping. Sanitizers need compiler/runtime support for AddressSanitizer and
 UndefinedBehaviorSanitizer.
@@ -79,6 +80,7 @@ Stage 1 suite checks both source execution and serialized bytecode;
 | Stage 1 function files, namespaces, aliases and globals | `node tests/stage1-functions.mjs ./build/l` |
 | Stage 1 single-file compiler | `node tests/stage1-compiler.mjs ./build/l` |
 | Stage 0 vs. Stage 1 differential tests | `node tests/stage1-project.mjs ./build/l` |
+| Package manager and pinned downloads | `make lpkg`, then `node tests/lpkg.mjs ./build/lpkg ./build/l` and `node tests/lpkg-git.mjs ./build/lpkg` |
 | C frontend, faults, verifier and observer | `make test` builds and runs the C harnesses. |
 | Deterministic mutation and semantic models | `make fuzz` |
 | Workflow concurrency | `node tests/workflow.mjs` |

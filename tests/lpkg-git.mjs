@@ -1,0 +1,152 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+
+const lpkg = resolve(process.argv[2]);
+const work = mkdtempSync(resolve(dirname(lpkg), 'lpkg-git.'));
+const origin = 'https://packages.example.org';
+const repositories = {};
+const log = join(work, 'fetch.log');
+let checks = 0;
+
+function run(bin, args, cwd, status, env = process.env) {
+  const result = spawnSync(bin, args, { cwd, env, timeout: 30_000, encoding: 'utf8' });
+  assert.ifError(result.error);
+  assert.equal(result.status, status, `${args.join(' ')}\n${result.stderr}`);
+  return result;
+}
+function git(cwd, ...args) {
+  return run('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.org', ...args], cwd, 0).stdout.trim();
+}
+function write(dir, path, text) {
+  mkdirSync(dirname(join(dir, path)), { recursive: true });
+  writeFileSync(join(dir, path), text);
+}
+function commit(dir) {
+  git(dir, 'add', '.');
+  git(dir, 'commit', '--quiet', '--no-gpg-sign', '-m', 'Fixture');
+  return git(dir, 'rev-parse', 'HEAD');
+}
+function packageJson(name, dependencies = []) {
+  return JSON.stringify({ version: 1, name, prefix: name, source: 'src', dependencies });
+}
+function repository(name, files) {
+  const dir = join(work, name);
+  mkdirSync(dir);
+  git(dir, 'init', '--quiet', '--template=', '--object-format=sha1');
+  for (const [path, content] of Object.entries(files)) write(dir, path, content);
+  repositories[`/${name}.git`] = dir;
+  return { git: `${origin}/${name}.git`, rev: commit(dir) };
+}
+function fetches() {
+  if (!existsSync(log)) return [];
+  return readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+}
+
+try {
+  const leaf = repository('leaf', {
+    'lpkg.json': packageJson('leaf'),
+    'src/lib.l': 'module leaf.lib; pub let value = fn(): int => 42;\n',
+  });
+  // The public repository has moved on. A full revision pin still selects the old code.
+  const leafDirectory = repositories['/leaf.git'];
+  write(leafDirectory, 'src/lib.l', 'module leaf.lib; pub let value = fn(): int => 99;\n');
+  assert.notEqual(commit(leafDirectory), leaf.rev);
+
+  const bridge = repository('bridge', {
+    'lpkg.json': packageJson('bridge', [leaf, './helper']),
+    'src/lib.l': 'module bridge.lib; import leaf.lib as leaf; import helper.lib as h; pub let value = fn(): int => leaf::value() + h::value();\n',
+    'helper/lpkg.json': packageJson('helper'),
+    'helper/src/lib.l': 'module helper.lib; pub let value = fn(): int => 1;\n',
+    'unrelated.txt': 'Not a source file\n',
+  });
+  const escape = repository('escape', {
+    'lpkg.json': packageJson('escape', ['..']),
+    'src/lib.l': 'module escape.lib;\n',
+  });
+  let link = repository('link', {
+    'lpkg.json': packageJson('link'),
+    'src/real.l': 'module link.real;\n',
+  });
+  symlinkSync('real.l', join(repositories['/link.git'], 'src/lib.l'));
+  link = { ...link, rev: commit(repositories['/link.git']) };
+
+  const bin = join(work, 'bin');
+  mkdirSync(bin);
+  // Test without Internet or a Git service: assert the HTTPS-only invocation,
+  // then substitute the local transport for that command, keeping Git's real
+  // fetch, object verification and extraction in the loop.
+  writeFileSync(join(bin, 'git'), `#!${process.execPath}
+const assert = require('node:assert/strict');
+const { spawnSync } = require('node:child_process');
+const { appendFileSync } = require('node:fs');
+const { pathToFileURL } = require('node:url');
+const args = process.argv.slice(2);
+const env = { ...process.env, PATH: process.env.LPKG_TEST_PATH };
+assert.equal(env.GIT_ALLOW_PROTOCOL, 'https');
+assert.equal(env.GIT_TERMINAL_PROMPT, '0');
+const fetch = args.indexOf('fetch');
+if (fetch !== -1) {
+  const at = args.indexOf('--', fetch) + 1;
+  assert.ok(at > fetch);
+  const url = new URL(args[at]);
+  assert.equal(url.origin, ${JSON.stringify(origin)});
+  assert.match(args[at + 1], /^[0-9a-f]{40}:refs\\/lpkg\\/pinned$/);
+  const repo = ${JSON.stringify(repositories)}[url.pathname];
+  assert.ok(repo, url.pathname);
+  appendFileSync(${JSON.stringify(log)}, JSON.stringify([args[at], args[at + 1].split(':')[0]]) + '\\n');
+  args[at] = pathToFileURL(repo).href;
+  env.GIT_ALLOW_PROTOCOL = 'file';
+}
+const call = spawnSync('git', args, { env, stdio: 'inherit' });
+if (call.error) throw call.error;
+process.exitCode = call.status ?? 1;
+`, { mode: 0o755 });
+  const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, LPKG_TEST_PATH: process.env.PATH };
+  function cli(args, status = 0, cwd = app) {
+    const result = run(process.execPath, [lpkg, ...args], cwd, status, env);
+    checks++;
+    return result;
+  }
+
+  const app = join(work, 'app');
+  const clean = join(work, 'clean');
+  cli(['new', 'app'], 0, work);
+  const config = join(app, 'lpkg.json');
+  const before = readFileSync(config);
+  const add = dep => ['add', '--git', dep.git, '--rev', dep.rev];
+  assert.match(cli(add({ ...bridge, git: 'http://example.org/repo' }), 65).stderr, /public HTTPS/);
+  assert.match(cli(add({ ...bridge, git: 'https://user@example.org/repo' }), 65).stderr, /credentials/);
+  assert.match(cli(add({ ...bridge, rev: 'main' }), 65).stderr, /full 40-digit/);
+  assert.match(cli([...add(bridge), '--offline'], 65).stderr, /not cached/);
+  assert.deepEqual(fetches(), []);
+  assert.deepEqual(readFileSync(config), before);
+  cli(add(bridge));
+  assert.deepEqual(JSON.parse(readFileSync(config)).dependencies, [bridge]);
+  assert.deepEqual(fetches(), [[bridge.git, bridge.rev], [leaf.git, leaf.rev]]);
+
+  write(app, 'src/main.l', 'module app.main; import bridge.lib as b; pub let main = fn(): int => b::value();\n');
+  cli(['run', '--offline'], 43);
+  cli(['fetch', '--offline']);
+  assert.equal(fetches().length, 2);
+
+  cli(['new', 'clean'], 0, work);
+  write(clean, 'lpkg.json', readFileSync(config));
+  write(clean, 'src/main.l', readFileSync(join(app, 'src/main.l')));
+  assert.match(cli(['build', '--offline'], 65, clean).stderr, /not cached/);
+  assert.equal(fetches().length, 2);
+  cli(['run'], 43, clean);
+  assert.deepEqual(fetches().slice(2), [[bridge.git, bridge.rev], [leaf.git, leaf.rev]]);
+  cli(['fetch'], 0, clean);
+  assert.equal(fetches().length, 4);
+
+  const saved = readFileSync(config);
+  assert.match(cli(add(escape), 65).stderr, /path dependency escapes its Git repository/);
+  assert.match(cli(add(link), 65).stderr, /ordinary file: src\/lib\.l/);
+  cli(add({ ...leaf, rev: 'f'.repeat(40) }), 65);
+  assert.deepEqual(readFileSync(config), saved);
+  console.log(`lpkg Git: ${checks} CLI checks passed (local transport, no Internet required)`);
+} finally {
+  rmSync(work, { recursive: true, force: true });
+}

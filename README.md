@@ -13,7 +13,7 @@ GitHub review order and merge instructions: [review guide](docs/REVIEWING.md).
 | --- | --- |
 | [`bootstrap/stage0/`](bootstrap/stage0/) | C11 compiler, verifier, bytecode loader and VM. |
 | [`bootstrap/stage1/`](bootstrap/stage1/README.md) | L-written syntax drivers and a narrow bytecode compiler, built and run by Stage 0. |
-| [`bootstrap/lpkg/`](bootstrap/lpkg/) | `lpkg`, a local package manager with a resolver written in L. |
+| [`bootstrap/lpkg/`](bootstrap/lpkg/) | `lpkg`, a package manager with a resolver written in L. |
 | [`examples/`](examples/) | Runnable Stage 0 and Stage 1 programs with explicit package manifests. |
 | [`stdlib/`](stdlib/) | Stream intrinsics and small, explicitly imported standard modules. |
 | [`spec/`](spec/) | Normative module-system rules, not a claim of full language implementation. |
@@ -64,7 +64,8 @@ expanding the legacy Stage 1 grammar with enum/struct declarations.
 ## Build and run the current bootstrap
 
 Run from the repository root with a C11 compiler and GNU Make. Node.js 22+ is
-needed for tests, not for building or running the compiler.
+needed for tests, not for building or running the compiler. The package manager's
+Git tests also need Git but do not use the Internet.
 
 ```sh
 make
@@ -286,7 +287,7 @@ Not implemented yet: other primitive types,
 dynamic strings, file/network I/O, nested/array-field structs, pointers/slices, ownership/borrows,
 generics/concepts, dynamic values, GC, classes, effects, native/LLVM and self-hosting.
 
-## Local package manager: `lpkg`
+## Package manager: `lpkg`
 
 Build `lpkg` from the checkout with `make lpkg` (Node.js 22+). Add `build/` to your
 `PATH` using its absolute path, then create a Stage 1 application or library:
@@ -326,14 +327,39 @@ are unchanged. For example:
 }
 ```
 
-`source` is relative to the package and must stay inside it. Dependency paths
-are relative to the manifest; `lpkg add` takes a directory relative to the
-current working directory or an absolute path and saves a relative path.
+`source` is relative to the package and must stay inside it. Local dependency
+paths are relative to the manifest; `lpkg add` takes a directory relative to
+the current working directory or an absolute path and saves a relative path.
 The resolver in L validates the graph and rejects cycles and duplicate package
-names or module prefixes. Transitive packages are built when needed, but a
-package must declare a direct dependency to import it. The Node adapter handles
-files and process launches. This version works offline and does not provide a
-registry, version selection, lockfiles, or incremental builds.
+names or module prefixes. A package must declare a direct dependency to import
+it, even if the package is already present transitively.
+
+### Downloading Git dependencies
+
+With Git on your `PATH`, you can add a package from a public HTTPS repository:
+
+```sh
+lpkg add --git https://github.com/OWNER/REPOSITORY.git --rev YOUR_FULL_COMMIT_ID
+lpkg fetch
+lpkg build --offline
+```
+
+Replace the example URL and commit ID. The repository must expose the requested
+commit and have an `lpkg.json` at its root. `--rev` requires all 40 lowercase hex
+digits of a commit ID, not a branch, tag or abbreviated hash. `lpkg add` saves
+an object with `git` and `rev` fields in `dependencies`; existing local path
+entries are unchanged.
+
+`add`, `check`, `build` and `run` download missing Git dependencies, including
+transitive dependencies, into `target/.lpkg-git/`. `lpkg fetch` fills this cache
+without compiling. Pass `--offline` to use only cached revisions; a missing
+revision is an error. Commit `lpkg.json`, not the cache.
+
+The Node adapter handles Git and filesystem I/O. It takes only ordinary `.l`
+files and `lpkg.json` descriptors from the pinned tree, without running Git
+hooks or checking out submodules. A Git package's path dependencies must stay
+inside its repository. Authentication, a package registry, version ranges,
+lockfiles and incremental builds are not supported.
 
 ## Modules and manifests
 

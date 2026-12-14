@@ -35,7 +35,10 @@
             version = "0.1.0-stage0";
             src = source;
             strictDeps = true;
-            nativeBuildInputs = [ pkgs.nodejs_22 ];
+            nativeBuildInputs = [
+              pkgs.git
+              pkgs.nodejs_22
+            ];
             doCheck = true;
             checkPhase = ''
               runHook preCheck
@@ -77,7 +80,10 @@
               version = "0.1.0-stage0";
               src = source;
               strictDeps = true;
-              nativeBuildInputs = [ pkgs.nodejs_22 ];
+              nativeBuildInputs = [
+                pkgs.git
+                pkgs.nodejs_22
+              ];
               # Coverage compiles at -O0; glibc fortification requires optimization.
               hardeningDisable = lib.optional (name == "coverage") "fortify";
               buildPhase = ''

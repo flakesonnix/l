@@ -6,8 +6,9 @@ import {
   rmSync, statSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
+import { gitDependency, gitSources, localDirectory, within } from './git.mjs';
 
 const root = resolve(import.meta.dirname, '../..');
 const vm = join(root, 'build/l');
@@ -20,10 +21,12 @@ const maxText = 65535;
 const reserved = new Set(('as auto bool break byte case const continue default do else enum extern false fn for ' +
   'if import in int let module namespace pub return static string struct switch then true type using var void while').split(' '));
 const usage = `Usage: lpkg new DIRECTORY [--lib]
-       lpkg add DIRECTORY
-       lpkg check|build|run [--entry MODULE]
+       lpkg add DIRECTORY [--offline]
+       lpkg add --git HTTPS_URL --rev COMMIT [--offline]
+       lpkg fetch [--offline]
+       lpkg check|build|run [--entry MODULE] [--offline]
 
-Dependencies are local packages. Run add, check, build or run from inside a package.`;
+Run add, fetch, check, build or run from inside a package.`;
 
 function fail(message) { throw new Error(message); }
 function json(value) { return `${JSON.stringify(value, null, 2)}\n`; }
@@ -53,9 +56,13 @@ function readPackage(dir) {
       !keys.every(key => Object.hasOwn(manifest, key)) || manifest.version !== 1 ||
       typeof manifest.name !== 'string' || typeof manifest.prefix !== 'string' ||
       !localPath(manifest.source) || !Array.isArray(manifest.dependencies) ||
-      manifest.dependencies.length > maxEdges || !manifest.dependencies.every(localPath)) {
+      manifest.dependencies.length > maxEdges) {
     fail(`expected a version 1 package manifest: ${path}`);
   }
+  manifest.dependencies = manifest.dependencies.map(dep => {
+    if (localPath(dep)) return dep;
+    return gitDependency(dep);
+  });
   return manifest;
 }
 
@@ -83,8 +90,8 @@ function launch(exe, args, options) {
 
 // Assign an ID per canonical directory and snapshot its direct links. No package
 // identity, graph, or module-prefix decisions are made by the filesystem adapter.
-function snapshot(project, selection) {
-  const queue = [project];
+function snapshot(project, selection, gitSource) {
+  const queue = [{ dir: project, checkout: null }];
   const ids = new Map([[project, 0]]);
   const payload = [];
   let edgeCount = 0;
@@ -94,11 +101,10 @@ function snapshot(project, selection) {
     data.writeUInt16LE(value);
     return data;
   };
-  for (const dir of queue) {
+  for (const { dir, checkout } of queue) {
     const config = dir === project ? selection : readPackage(dir);
     const source = directory(resolve(dir, config.source));
-    const suffix = relative(dir, source);
-    if (isAbsolute(suffix) || suffix === '..' || suffix.startsWith(`..${sep}`)) {
+    if (!within(dir, source)) {
       fail(`source directory must be inside its package: ${source}`);
     }
     for (const field of [config.name, config.prefix, source]) {
@@ -111,11 +117,23 @@ function snapshot(project, selection) {
     if (edgeCount > maxEdges) fail(`package snapshot exceeds ${maxEdges} dependencies`);
     payload.push(u16(config.dependencies.length));
     for (const requested of config.dependencies) {
-      const target = directory(resolve(dir, requested));
+      const remote = typeof requested !== 'string';
+      let target;
+      if (remote) {
+        target = gitSource(requested);
+      } else {
+        const path = resolve(dir, requested);
+        const inside = path => {
+          if (checkout && !within(checkout, path)) fail(`path dependency escapes its Git repository: ${requested}`);
+        };
+        inside(path);
+        target = directory(path);
+        inside(target);
+      }
       if (!ids.has(target)) {
         if (queue.length === maxPackages) fail(`package snapshot exceeds ${maxPackages} packages`);
         ids.set(target, queue.length);
-        queue.push(target);
+        queue.push({ dir: target, checkout: remote ? target : checkout });
       }
       payload.push(u16(ids.get(target)));
     }
@@ -123,9 +141,9 @@ function snapshot(project, selection) {
   return Buffer.concat([u16(queue.length), ...payload]);
 }
 
-function resolvePackages(project, config) {
+function resolvePackages(project, config, gitSource) {
   return launch(vm, ['run', resolver], {
-    input: snapshot(project, config), stdio: ['pipe', 'pipe', 'inherit'],
+    input: snapshot(project, config, gitSource), stdio: ['pipe', 'pipe', 'inherit'],
   });
 }
 
@@ -150,12 +168,12 @@ function scaffold(path, library) {
   return 0;
 }
 
-function add(project, config, requested) {
-  const dependency = directory(resolve(requested));
-  config.dependencies.push(relative(project, dependency) || '.');
+function add(project, config, requested, gitSource) {
+  const dep = typeof requested === 'string' ? relative(project, directory(resolve(requested))) || '.' : requested;
+  config.dependencies.push(dep);
   const data = json(config);
   if (Buffer.byteLength(data) > maxText) fail(`package manifest exceeds ${maxText} bytes`);
-  const resolved = resolvePackages(project, config);
+  const resolved = resolvePackages(project, config, gitSource);
   if (resolved.status !== 0) return resolved.status;
   const manifest = join(project, manifestName);
   sandbox(join(project, '.lpkg-'), dir => {
@@ -163,39 +181,35 @@ function add(project, config, requested) {
     writeFileSync(file, data, { mode: lstatSync(manifest).mode & 0o777 });
     renameSync(file, manifest);
   });
-  console.log(`Added ${config.dependencies.at(-1)}`);
+  console.log(`Added ${typeof dep === 'string' ? dep : `${dep.git} at ${dep.rev}`}`);
   return 0;
 }
 
-function build(project, config, command, entry) {
-  const manifest = resolvePackages(project, config);
+function build(project, config, command, entry, workspace, gitSource) {
+  const manifest = resolvePackages(project, config, gitSource);
   if (manifest.status !== 0) return manifest.status;
-  return sandbox(join(tmpdir(), 'lpkg-'), dir => {
-    const manifestPath = join(dir, 'package.json');
-    const artifact = join(dir, 'program.lbc');
-    writeFileSync(manifestPath, manifest.stdout);
-    const compiled = launch(process.execPath, [compiler, '--manifest', manifestPath, entry], {
-      stdio: ['ignore', 'pipe', 'inherit'],
-    });
-    if (compiled.status !== 0) return compiled.status;
-    writeFileSync(artifact, compiled.stdout);
-    const checked = launch(vm, ['check', artifact], { stdio: 'inherit' });
-    if (checked.status !== 0 || command === 'check') return checked.status;
-    const target = join(project, 'target');
-    if (!lstatSync(target, { throwIfNoEntry: false })) mkdirSync(target);
-    if (!lstatSync(target).isDirectory()) fail('target must be a directory, not a symlink');
-    const output = join(target, `${config.name}.lbc`);
-    sandbox(join(target, '.lpkg-'), staging => {
-      const file = join(staging, 'program.lbc');
-      writeFileSync(file, compiled.stdout);
-      renameSync(file, output);
-    });
-    if (command === 'build') {
-      console.log(output);
-      return 0;
-    }
-    return launch(vm, ['run', artifact], { stdio: 'inherit' }).status;
+  const manifestPath = join(workspace, 'package.json');
+  const artifact = join(workspace, 'program.lbc');
+  writeFileSync(manifestPath, manifest.stdout);
+  const compiled = launch(process.execPath, [compiler, '--manifest', manifestPath, entry], {
+    stdio: ['ignore', 'pipe', 'inherit'],
   });
+  if (compiled.status !== 0) return compiled.status;
+  writeFileSync(artifact, compiled.stdout);
+  const checked = launch(vm, ['check', artifact], { stdio: 'inherit' });
+  if (checked.status !== 0 || command === 'check') return checked.status;
+  const target = localDirectory(join(project, 'target'));
+  const output = join(target, `${config.name}.lbc`);
+  sandbox(join(target, '.lpkg-'), staging => {
+    const file = join(staging, 'program.lbc');
+    writeFileSync(file, compiled.stdout);
+    renameSync(file, output);
+  });
+  if (command === 'build') {
+    console.log(output);
+    return 0;
+  }
+  return launch(vm, ['run', artifact], { stdio: 'inherit' }).status;
 }
 
 function main() {
@@ -203,6 +217,7 @@ function main() {
   try {
     args = parseArgs({ allowPositionals: true, options: {
       lib: { type: 'boolean' }, entry: { type: 'string' }, help: { type: 'boolean', short: 'h' },
+      git: { type: 'string' }, rev: { type: 'string' }, offline: { type: 'boolean' },
     } });
   } catch (error) {
     console.error(`lpkg: ${error.message}\n${usage}`);
@@ -213,11 +228,14 @@ function main() {
     console.log(usage);
     return 0;
   }
-  const valid = command === 'new'
-    ? paths.length === 1 && values.entry === undefined
-    : command === 'add'
-      ? paths.length === 1 && values.entry === undefined && !values.lib
-      : ['check', 'build', 'run'].includes(command) && paths.length === 0 && !values.lib;
+  const gitOption = values.git !== undefined || values.rev !== undefined;
+  const entryOption = values.entry !== undefined;
+  let valid = false;
+  if (command === 'new') valid = paths.length === 1 && !entryOption && !gitOption && !values.offline;
+  if (command === 'add') valid = !entryOption && !values.lib &&
+    (gitOption ? paths.length === 0 && Boolean(values.git && values.rev) : paths.length === 1);
+  if (command === 'fetch') valid = paths.length === 0 && !entryOption && !gitOption && !values.lib;
+  if (['check', 'build', 'run'].includes(command)) valid = paths.length === 0 && !gitOption && !values.lib;
   if (!valid) {
     console.error(usage);
     return 64;
@@ -225,8 +243,13 @@ function main() {
   if (command === 'new') return scaffold(paths[0], values.lib);
   const project = currentPackage();
   const config = readPackage(project);
-  if (command === 'add') return add(project, config, paths[0]);
-  return build(project, config, command, values.entry ?? `${config.prefix}.main`);
+  const requested = gitOption ? gitDependency({ git: values.git, rev: values.rev }) : paths[0];
+  return sandbox(join(tmpdir(), 'lpkg-'), workspace => {
+    const gitSource = gitSources(project, workspace, values.offline);
+    if (command === 'add') return add(project, config, requested, gitSource);
+    if (command === 'fetch') return resolvePackages(project, config, gitSource).status;
+    return build(project, config, command, values.entry ?? `${config.prefix}.main`, workspace, gitSource);
+  });
 }
 
 try {
