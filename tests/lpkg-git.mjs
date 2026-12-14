@@ -96,6 +96,7 @@ if (fetch !== -1) {
   const repo = ${JSON.stringify(repositories)}[url.pathname];
   assert.ok(repo, url.pathname);
   appendFileSync(${JSON.stringify(log)}, JSON.stringify([args[at], args[at + 1].split(':')[0]]) + '\\n');
+  assert.notEqual(env.LPKG_TEST_NO_FETCH, '1', 'unexpected Git fetch');
   args[at] = pathToFileURL(repo).href;
   env.GIT_ALLOW_PROTOCOL = 'file';
 }
@@ -146,6 +147,59 @@ process.exitCode = call.status ?? 1;
   assert.match(cli(add(link), 65).stderr, /ordinary file: src\/lib\.l/);
   cli(add({ ...leaf, rev: 'f'.repeat(40) }), 65);
   assert.deepEqual(readFileSync(config), saved);
+
+  // Commit a locked app, then reproduce its bytecode with the same toolchain
+  // in a fresh checkout. Bridge brings in both a Git pin and an in-repo path.
+  const repro = join(work, 'repro');
+  const checkout = join(work, 'repro-checkout');
+  cli(['new', 'repro'], 0, work);
+  git(repro, 'init', '--quiet', '--template=', '--object-format=sha1');
+  write(repro, 'lpkg.json', packageJson('repro', [bridge]));
+  write(repro, 'src/main.l', 'module repro.main; import bridge.lib as b; pub let main = fn(): int => b::value();\n');
+  const pins = [[bridge.git, bridge.rev], [leaf.git, leaf.rev]];
+  const beforeLock = fetches().length;
+  cli(['lock'], 0, repro);
+  assert.deepEqual(fetches().slice(beforeLock), pins);
+  const lock = readFileSync(join(repro, 'lpkg.lock'));
+  commit(repro);
+  git(work, 'clone', '--quiet', '--no-local', repro, checkout);
+  const checkoutLock = join(checkout, 'lpkg.lock');
+  assert.deepEqual(readFileSync(checkoutLock), lock);
+  assert.equal(existsSync(join(checkout, 'target')), false);
+
+  const artifact = dir => join(dir, 'target/repro.lbc');
+  const lockedOffline = ['--locked', '--offline'];
+  assert.match(cli(['build', ...lockedOffline], 65, checkout).stderr, /not cached/);
+  assert.deepEqual(fetches().slice(beforeLock), pins);
+  cli(['fetch', '--locked'], 0, checkout);
+  const prepared = fetches();
+  assert.deepEqual(prepared.slice(beforeLock), [...pins, ...pins]);
+  assert.equal(existsSync(artifact(checkout)), false);
+
+  env.LPKG_TEST_NO_FETCH = '1';
+  cli(['build', ...lockedOffline], 0, repro);
+  cli(['build', ...lockedOffline], 0, checkout);
+  assert.deepEqual(readFileSync(artifact(checkout)), readFileSync(artifact(repro)));
+  cli(['run', ...lockedOffline], 43, checkout);
+  assert.deepEqual(fetches(), prepared);
+
+  // Matching Git pins are not enough if locked source verification fails.
+  const graph = JSON.parse(lock);
+  const helper = graph.packages.find(pkg => pkg.name === 'helper');
+  assert.match(helper?.sha256 ?? '', /^[0-9a-f]{64}$/);
+  helper.sha256 = helper.sha256.replace(/^./, digit => digit === '0' ? '1' : '0');
+  writeFileSync(checkoutLock, `${JSON.stringify(graph, null, 2)}\n`);
+  assert.match(cli(['build', ...lockedOffline], 65, checkout).stderr, /lpkg\.lock is out of date/);
+  writeFileSync(checkoutLock, lock);
+
+  // An existing lock is enforced even without --locked or --offline.
+  const bridgeDirectory = repositories['/bridge.git'];
+  write(bridgeDirectory, 'unrelated.txt', 'A new revision\n');
+  const movedBridge = { ...bridge, rev: commit(bridgeDirectory) };
+  write(checkout, 'lpkg.json', packageJson('repro', [movedBridge]));
+  assert.match(cli(['build'], 65, checkout).stderr, /lpkg\.lock is out of date/);
+  assert.deepEqual(fetches(), prepared);
+  assert.deepEqual(readFileSync(checkoutLock), lock);
   console.log(`lpkg Git: ${checks} CLI checks passed (local transport, no Internet required)`);
 } finally {
   rmSync(work, { recursive: true, force: true });

@@ -345,8 +345,6 @@ With Git on your `PATH`, you can add a package from a public HTTPS repository:
 
 ```sh
 lpkg add --git https://github.com/OWNER/REPOSITORY.git --rev YOUR_FULL_COMMIT_ID
-lpkg fetch
-lpkg build --offline
 ```
 
 Replace the example URL and commit ID. The repository must expose the requested
@@ -358,13 +356,46 @@ entries are unchanged.
 `add`, `check`, `build` and `run` download missing Git dependencies, including
 transitive dependencies, into `target/.lpkg-git/`. `lpkg fetch` fills this cache
 without compiling. Pass `--offline` to use only cached revisions; a missing
-revision is an error. Commit `lpkg.json`, not the cache.
+revision is an error. Don't commit the cache.
 
 The Node adapter handles Git and filesystem I/O. It takes only ordinary `.l`
 files and `lpkg.json` descriptors from the pinned tree, without running Git
 hooks or checking out submodules. A Git package's path dependencies must stay
-inside its repository. Authentication, a package registry, version ranges,
-lockfiles and incremental builds are not supported.
+inside its repository. Authentication, a package registry, version ranges and
+incremental builds are not supported.
+
+### Locking dependencies
+
+Run `lpkg lock` (optionally with `--offline`) to write or regenerate `lpkg.lock`.
+This relocatable version-1 JSON file records the root package, all direct and
+transitive dependencies, and the ordered dependency edges and module roots.
+Local paths are relative, and Git dependencies record their URLs and full
+commit IDs. For every non-root package, including Git packages, the lock records
+a SHA-256 digest of the names and contents of all compiler-addressable `.l`
+files, up to 1,024 files and 4 MiB of source data per dependency. Track root
+sources in version control; the lock doesn't hash them.
+
+`fetch`, `check`, `build` and `run` automatically verify an existing lock and
+fail if the graph or locked sources don't match. Pass `--locked` to also fail
+if the lock is missing. Without a lock and without `--locked`, these commands
+work as before. `lpkg add` changes `lpkg.json` but leaves any existing lock
+untouched. Run `lpkg lock` when you intend to accept the dependency changes.
+
+To reproduce a build, run `lpkg lock` and commit both `lpkg.json` and `lpkg.lock`
+along with your root sources. In a fresh checkout, use the same fixed toolchain
+and prepare the Git cache before building offline:
+
+```sh
+lpkg fetch --locked
+lpkg build --locked --offline
+```
+
+`--offline` only prevents Git fetching. Local path dependencies must still be
+present in the same relative layout, and dependency sources must match the
+lock. Use the same entry module, root sources and toolchain. The Nix flake pins
+the development environment, not package dependencies. The lock is not a
+filesystem sandbox or a source store; don't edit source files while these
+commands are running.
 
 ## Modules and manifests
 

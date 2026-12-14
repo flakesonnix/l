@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 
 const lpkg = resolve(process.argv[2]);
@@ -39,6 +39,147 @@ function graph(packages, status = 0) {
   return command(vm, ['run', resolver], status, {
     input: Buffer.isBuffer(packages) ? packages : snapshot(packages),
   });
+}
+
+function checkLock() {
+  const tree = join(projects, 'lock-tree');
+  const app = join(tree, 'app');
+  const bridge = join(tree, 'packages/z-bridge');
+  const unused = join(tree, 'a-unused');
+  const leaf = join(tree, 'leaf');
+  const lock = join(app, 'lpkg.lock');
+  const artifact = join(app, 'target/app.lbc');
+  const manifest = (dir, data) => writeFileSync(config(dir), JSON.stringify(data));
+  const verbs = ['fetch', 'check', 'build', 'run'];
+  const lockFailure = args => {
+    const result = cli(args, 65, app);
+    const diagnostic = result.stderr.toString();
+    assert.match(diagnostic, /lpkg\.lock/);
+    assert.doesNotMatch(diagnostic, /module not found/);
+    assert.equal(result.stdout.length, 0);
+    return diagnostic;
+  };
+  const main = n => source(app, 'main', `module app.main;
+import z_bridge.lib as bridge;
+pub let main = fn(): int => bridge::answer() + ${n};
+`);
+
+  mkdirSync(join(tree, 'packages'), { recursive: true });
+  cli(['new', 'app'], 0, tree);
+  for (const dir of ['packages/z-bridge', 'a-unused', 'leaf']) cli(['new', dir, '--lib'], 0, tree);
+  symlinkSync('packages/z-bridge', join(tree, 'bridge-alias'));
+  const appConfig = JSON.parse(readFileSync(config(app)));
+  appConfig.dependencies = ['../bridge-alias', '.././a-unused'];
+  manifest(app, appConfig);
+  cli(['add', '../../leaf'], 0, bridge);
+  source(bridge, 'lib', `module z_bridge.lib;
+import leaf.lib as leaf;
+pub let answer = fn(): int => leaf::answer();
+`);
+
+  // With the entry absent, a compiler invocation would fail for a different reason.
+  rmSync(join(app, 'src/main.l'));
+  for (const verb of verbs) lockFailure([verb, '--locked']);
+  assert.equal(existsSync(join(app, 'target')), false);
+  main(0);
+  cli(['fetch'], 0, app);
+  cli(['build'], 0, app);
+  assert.equal(existsSync(lock), false);
+  const initialArtifact = readFileSync(artifact);
+
+  cli(['lock', '--offline'], 0, join(app, 'src'));
+  const original = readFileSync(lock);
+  const { packages, ...header } = JSON.parse(original);
+  assert.deepEqual(header, { version: 1, root: 'app' });
+  assert.equal(Object.hasOwn(packages[0], 'sha256'), false);
+  assert.deepEqual(packages.map(({ sha256, ...pkg }, index) => {
+    if (index) assert.match(sha256, /^[0-9a-f]{64}$/);
+    return pkg;
+  }), [
+    { name: 'app', prefix: 'app', source: 'src', origin: { path: '.' },
+      dependencies: [{ path: '../bridge-alias', package: 'z-bridge' }, { path: '.././a-unused', package: 'a-unused' }] },
+    { name: 'z-bridge', prefix: 'z_bridge', source: 'src', origin: { path: '../packages/z-bridge' },
+      dependencies: [{ path: '../../leaf', package: 'leaf' }] },
+    { name: 'a-unused', prefix: 'a_unused', source: 'src', origin: { path: '../a-unused' }, dependencies: [] },
+    { name: 'leaf', prefix: 'leaf', source: 'src', origin: { path: '../leaf' }, dependencies: [] },
+  ]);
+  writeFileSync(join(unused, 'src/notes.txt'), 'not a module\n');
+  writeFileSync(join(unused, 'src/not-a-module.l'), 'not an addressable module\n');
+  cli(['lock'], 0, app);
+  assert.deepEqual(readFileSync(lock), original);
+
+  for (const verb of verbs) cli([verb, '--locked'], verb === 'run' ? 42 : 0, app);
+  main(1);
+  cli(['build'], 0, app); // Root sources are not pinned.
+  command(vm, ['run', artifact], 43);
+  const published = readFileSync(artifact);
+  assert.notDeepEqual(published, initialArtifact);
+  assert.deepEqual(readFileSync(lock), original);
+  main(2); // Without lock verification, build/run would replace the published artifact.
+
+  const stale = (verb = 'build') => {
+    const diagnostic = lockFailure([verb]);
+    assert.match(diagnostic, /lpkg\.lock is out of date/);
+    assert.match(diagnostic, /\blpkg lock\b/);
+    assert.deepEqual(readFileSync(lock), original);
+    assert.deepEqual(readFileSync(artifact), published);
+  };
+  const leafSource = readFileSync(join(leaf, 'src/lib.l'));
+  source(leaf, 'lib', 'module leaf.lib; pub let answer = fn(): int => 40;\n');
+  for (const verb of verbs) stale(verb);
+  rmSync(join(app, 'src/main.l'));
+  stale();
+  main(2);
+  source(leaf, 'lib', leafSource);
+
+  mkdirSync(join(unused, 'src/nested'));
+  source(unused, 'nested/extra', 'module a_unused.nested.extra;\n');
+  stale();
+  rmSync(join(unused, 'src/nested/extra.l'));
+  const unusedModule = join(unused, 'src/lib.l');
+  const movedModule = join(unused, 'src/nested/lib.l');
+  renameSync(unusedModule, movedModule); // Identical bytes at a different module path.
+  stale();
+  renameSync(movedModule, unusedModule);
+
+  const unusedConfig = JSON.parse(readFileSync(config(unused)));
+  manifest(unused, { ...unusedConfig, name: 'renamed-unused' });
+  stale();
+  manifest(unused, unusedConfig);
+  manifest(app, { ...appConfig, dependencies: appConfig.dependencies.toReversed() });
+  stale();
+  manifest(app, appConfig);
+
+  cli(['add', '../leaf'], 0, app); // Adds a direct edge, not a new package.
+  assert.deepEqual(JSON.parse(readFileSync(config(app))).dependencies, [...appConfig.dependencies, '../leaf']);
+  stale();
+  cli(['lock'], 0, app);
+  const updated = readFileSync(lock);
+  assert.deepEqual(JSON.parse(updated), {
+    ...header,
+    packages: [
+      { ...packages[0], dependencies: [...packages[0].dependencies, { path: '../leaf', package: 'leaf' }] },
+      ...packages.slice(1),
+    ],
+  });
+  cli(['run', '--locked'], 44, app);
+  assert.deepEqual(readFileSync(lock), updated);
+  const recoveredArtifact = readFileSync(artifact);
+
+  rmSync(join(app, 'src/main.l'));
+  const malformed = Buffer.from('{\n');
+  writeFileSync(lock, malformed);
+  lockFailure(['build']);
+  assert.deepEqual(readFileSync(lock), malformed);
+  assert.deepEqual(readFileSync(artifact), recoveredArtifact);
+  rmSync(lock);
+  const backingLock = join(tree, 'lpkg.lock');
+  writeFileSync(backingLock, updated);
+  symlinkSync(backingLock, lock);
+  lockFailure(['build', '--locked']);
+  assert.equal(lstatSync(lock).isSymbolicLink(), true);
+  assert.deepEqual(readFileSync(backingLock), updated);
+  assert.deepEqual(readFileSync(artifact), recoveredArtifact);
 }
 
 try {
@@ -136,6 +277,7 @@ pub let main = fn(): int => do {
   assert.match(graph([{ ...chain[0], edges: [1] }], 65).stderr.toString(), /invalid package dependency/);
   assert.match(graph([{ ...chain[0], prefix: 'pkg.', edges: [] }], 65).stderr.toString(), /invalid module prefix/);
 
+  checkLock();
   console.log(`lpkg: ${commands} CLI, resolver, compiler and VM checks passed`);
 } finally {
   rmSync(work, { recursive: true, force: true });

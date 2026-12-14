@@ -6,9 +6,11 @@ import {
   rmSync, statSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
-import { parseArgs } from 'node:util';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { gitDependency, gitSources, localDirectory, within } from './git.mjs';
+import { readLock, staleLock, verifyLock, writeLock } from './lock.mjs';
+import { hashSources } from './source-hash.mjs';
 
 const root = resolve(import.meta.dirname, '../..');
 const vm = join(root, 'build/l');
@@ -23,16 +25,18 @@ const reserved = new Set(('as auto bool break byte case const continue default d
 const usage = `Usage: lpkg new DIRECTORY [--lib]
        lpkg add DIRECTORY [--offline]
        lpkg add --git HTTPS_URL --rev COMMIT [--offline]
-       lpkg fetch [--offline]
-       lpkg check|build|run [--entry MODULE] [--offline]
+       lpkg lock [--offline]
+       lpkg fetch [--locked] [--offline]
+       lpkg check|build|run [--entry MODULE] [--locked] [--offline]
 
-Run add, fetch, check, build or run from inside a package.`;
+Run add, lock, fetch, check, build or run from inside a package.`;
 
 function fail(message) { throw new Error(message); }
 function json(value) { return `${JSON.stringify(value, null, 2)}\n`; }
 function localPath(value) {
   return typeof value === 'string' && value.length > 0 && !value.includes('\0') && !isAbsolute(value);
 }
+function relativePath(from, to) { return relative(from, to).split(sep).join('/') || '.'; }
 function directory(path) {
   const canonical = realpathSync(path);
   if (!statSync(canonical).isDirectory()) fail(`not a directory: ${path}`);
@@ -88,11 +92,20 @@ function launch(exe, args, options) {
   return result;
 }
 
-// Assign an ID per canonical directory and snapshot its direct links. No package
-// identity, graph, or module-prefix decisions are made by the filesystem adapter.
-function snapshot(project, selection, gitSource) {
-  const queue = [{ dir: project, checkout: null }];
+function sameRequests(edges, requests) {
+  return edges.length === requests.length && edges.every((edge, i) => {
+    const request = requests[i];
+    return typeof request === 'string' ? edge.path === request
+      : edge.git === request.git && edge.rev === request.rev;
+  });
+}
+
+// Assign an ID per canonical directory and snapshot its direct links. The L
+// resolver validates this graph before it can become a lock or compiler manifest.
+function snapshot(project, selection, gitSource, recordLock, expected) {
+  const queue = [{ dir: project, checkout: null, pin: null }];
   const ids = new Map([[project, 0]]);
+  const packages = [];
   const payload = [];
   let edgeCount = 0;
   let textBytes = 0;
@@ -101,7 +114,7 @@ function snapshot(project, selection, gitSource) {
     data.writeUInt16LE(value);
     return data;
   };
-  for (const { dir, checkout } of queue) {
+  for (const [index, { dir, checkout, pin }] of queue.entries()) {
     const config = dir === project ? selection : readPackage(dir);
     const source = directory(resolve(dir, config.source));
     if (!within(dir, source)) {
@@ -116,6 +129,21 @@ function snapshot(project, selection, gitSource) {
     edgeCount += config.dependencies.length;
     if (edgeCount > maxEdges) fail(`package snapshot exceeds ${maxEdges} dependencies`);
     payload.push(u16(config.dependencies.length));
+    let node;
+    if (recordLock) {
+      const path = relativePath(checkout ?? project, dir);
+      const origin = pin ? { ...pin, path } : { path };
+      node = { name: config.name, prefix: config.prefix, source: relativePath(dir, source), origin, dependencies: [] };
+      packages.push({ node, source });
+      if (expected) {
+        const locked = expected.packages[index];
+        // A stale manifest must not cause a fetch of a new pin. Always source
+        // dependencies from the manifest, not from data supplied by the lock.
+        if (!locked || locked.name !== node.name || locked.prefix !== node.prefix ||
+            locked.source !== node.source || !isDeepStrictEqual(locked.origin, origin) ||
+            !sameRequests(locked.dependencies, config.dependencies)) staleLock(node.name);
+      }
+    }
     for (const requested of config.dependencies) {
       const remote = typeof requested !== 'string';
       let target;
@@ -133,18 +161,29 @@ function snapshot(project, selection, gitSource) {
       if (!ids.has(target)) {
         if (queue.length === maxPackages) fail(`package snapshot exceeds ${maxPackages} packages`);
         ids.set(target, queue.length);
-        queue.push({ dir: target, checkout: remote ? target : checkout });
+        queue.push({ dir: target, checkout: remote ? target : checkout, pin: remote ? requested : pin });
       }
-      payload.push(u16(ids.get(target)));
+      const id = ids.get(target);
+      payload.push(u16(id));
+      if (node) node.dependencies.push({ ...(remote ? requested : { path: requested }), package: id });
     }
   }
-  return Buffer.concat([u16(queue.length), ...payload]);
+  return { input: Buffer.concat([u16(queue.length), ...payload]), packages };
 }
 
-function resolvePackages(project, config, gitSource) {
-  return launch(vm, ['run', resolver], {
-    input: snapshot(project, config, gitSource), stdio: ['pipe', 'pipe', 'inherit'],
-  });
+function resolvePackages(project, config, gitSource, { expected = null, createLock = false } = {}) {
+  const { input, packages } = snapshot(project, config, gitSource, createLock || expected !== null, expected);
+  const result = launch(vm, ['run', resolver], { input, stdio: ['pipe', 'pipe', 'inherit'] });
+  if (result.status !== 0 || !packages.length) return result;
+
+  const graph = { version: 1, root: config.name, packages: packages.map(({ node, source }, index) => {
+    for (const edge of node.dependencies) edge.package = packages[edge.package].node.name;
+    if (index !== 0) node.sha256 = hashSources(source);
+    return node;
+  }) };
+  if (expected) verifyLock(expected, graph);
+  if (createLock) writeLock(project, graph);
+  return result;
 }
 
 function scaffold(path, library) {
@@ -185,9 +224,7 @@ function add(project, config, requested, gitSource) {
   return 0;
 }
 
-function build(project, config, command, entry, workspace, gitSource) {
-  const manifest = resolvePackages(project, config, gitSource);
-  if (manifest.status !== 0) return manifest.status;
+function build(project, config, command, entry, workspace, manifest) {
   const manifestPath = join(workspace, 'package.json');
   const artifact = join(workspace, 'program.lbc');
   writeFileSync(manifestPath, manifest.stdout);
@@ -217,7 +254,7 @@ function main() {
   try {
     args = parseArgs({ allowPositionals: true, options: {
       lib: { type: 'boolean' }, entry: { type: 'string' }, help: { type: 'boolean', short: 'h' },
-      git: { type: 'string' }, rev: { type: 'string' }, offline: { type: 'boolean' },
+      git: { type: 'string' }, rev: { type: 'string' }, offline: { type: 'boolean' }, locked: { type: 'boolean' },
     } });
   } catch (error) {
     console.error(`lpkg: ${error.message}\n${usage}`);
@@ -231,9 +268,10 @@ function main() {
   const gitOption = values.git !== undefined || values.rev !== undefined;
   const entryOption = values.entry !== undefined;
   let valid = false;
-  if (command === 'new') valid = paths.length === 1 && !entryOption && !gitOption && !values.offline;
-  if (command === 'add') valid = !entryOption && !values.lib &&
+  if (command === 'new') valid = paths.length === 1 && !entryOption && !gitOption && !values.offline && !values.locked;
+  if (command === 'add') valid = !entryOption && !values.lib && !values.locked &&
     (gitOption ? paths.length === 0 && Boolean(values.git && values.rev) : paths.length === 1);
+  if (command === 'lock') valid = paths.length === 0 && !entryOption && !gitOption && !values.lib && !values.locked;
   if (command === 'fetch') valid = paths.length === 0 && !entryOption && !gitOption && !values.lib;
   if (['check', 'build', 'run'].includes(command)) valid = paths.length === 0 && !gitOption && !values.lib;
   if (!valid) {
@@ -247,8 +285,11 @@ function main() {
   return sandbox(join(tmpdir(), 'lpkg-'), workspace => {
     const gitSource = gitSources(project, workspace, values.offline);
     if (command === 'add') return add(project, config, requested, gitSource);
-    if (command === 'fetch') return resolvePackages(project, config, gitSource).status;
-    return build(project, config, command, values.entry ?? `${config.prefix}.main`, workspace, gitSource);
+    const createLock = command === 'lock';
+    const expected = createLock ? null : readLock(project, values.locked);
+    const resolved = resolvePackages(project, config, gitSource, { expected, createLock });
+    if (resolved.status !== 0 || command === 'fetch' || createLock) return resolved.status;
+    return build(project, config, command, values.entry ?? `${config.prefix}.main`, workspace, resolved);
   });
 }
 
