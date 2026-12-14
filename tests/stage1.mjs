@@ -33,7 +33,7 @@ const singles = Object.fromEntries([...('{}()[];:,.+-*/%!<>=')].map((value, inde
   'Bang', 'Less', 'Greater', 'Assign',
 ][index]]));
 const pairs = { '==': 'Equal', '!=': 'NotEqual', '<=': 'LessEqual', '>=': 'GreaterEqual',
-  '&&': 'And', '||': 'Or', '++': 'Increment', '--': 'Decrement', '::': 'Scope', '=>': 'Arrow' };
+  '&&': 'And', '||': 'Or', '++': 'Increment', '--': 'Decrement', '::': 'Scope', '=>': 'Arrow', '->': 'ThinArrow' };
 function position(source, start) {
   const prefix = source.subarray(0, start).toString('latin1');
   return { line: prefix.split('\n').length, column: start - prefix.lastIndexOf('\n') };

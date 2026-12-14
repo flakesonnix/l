@@ -109,6 +109,7 @@ static int used = 0;
 static int text_used = 0;
 static int depth = 0;
 static bool replacement_mode = false;
+static bool nix_calls = false;
 
 static lexer::Kind current_kind = lexer::Kind::End;
 static lexer::Kind scanned_kind = lexer::Kind::End;
@@ -428,7 +429,7 @@ int record_literal(int name, lexer::Token at) {
 int postfix(int result) {
     while (failure == Error::None) {
         lexer::Token at = look();
-        if (take(lexer::Kind::LeftParen)) {
+        if (!nix_calls && take(lexer::Kind::LeftParen)) {
             int first = arguments(lexer::Kind::RightParen, false);
             result = make_node(kind::Call, op::None, at, result, first);
         } else if (current_kind == lexer::Kind::LeftBrace) {
@@ -464,10 +465,50 @@ bool enter_at(lexer::Token at) {
 pub bool enter() { return enter_at(look()); }
 pub void leave() { depth--; }
 
+pub bool starts_do_block() {
+    return current_kind == lexer::Kind::Name && current_length == 2 &&
+        lexer::source_byte(current_start) == 100 && lexer::source_byte(current_start + 1) == 111 &&
+        lexer::followed_by(lexer::Kind::LeftBrace);
+}
+
+bool application_argument() {
+    switch (current_kind) {
+        case lexer::Kind::Name: return !starts_do_block();
+        case lexer::Kind::Integer: case lexer::Kind::Text:
+        case lexer::Kind::True: case lexer::Kind::False:
+        case lexer::Kind::LeftParen: case lexer::Kind::Int: case lexer::Kind::Byte: return true;
+        default: return false;
+    }
+}
+
+int application(int left, lexer::Token at) {
+    int call = make_node(kind::Call, op::None, at, left, -1);
+    if (call == -1) return -1;
+    if (at.kind == lexer::Kind::LeftParen && lexer::followed_by(lexer::Kind::RightParen)) {
+        advance();
+        expect(lexer::Kind::RightParen, Error::ExpectedClose);
+        return postfix(call);
+    }
+    int last = -1;
+    while (failure == Error::None && application_argument()) {
+        int argument = primary();
+        if (failure != Error::None) return -1;
+        if (last == -1) rights[call] = argument;
+        else nexts[last] = argument;
+        last = argument;
+    }
+    return call;
+}
+
 int continuation(int left, int minimum) {
-    while (failure == Error::None && precedence(current_kind) >= minimum) {
+    while (failure == Error::None) {
+        if (nix_calls && application_argument()) {
+            left = application(left, look());
+            continue;
+        }
+        int level = precedence(current_kind);
+        if (level < minimum) break;
         lexer::Token at = look();
-        int level = precedence(at.kind);
         int tag = kind::Binary;
         int next = level + 1;
         if (at.kind == lexer::Kind::Assign) { tag = kind::Assign; next = level; }
@@ -514,6 +555,7 @@ pub void begin() {
     text_used = 0;
     depth = 0;
     replacement_mode = false;
+    nix_calls = false;
     failure = Error::None;
     lexical_failure = lexer::Error::None;
     failure_start = 0;
@@ -526,6 +568,12 @@ pub void begin() {
 pub lexer::Token current() { return look(); }
 pub bool consume(lexer::Kind kind) { return take(kind); }
 pub int parse_next() { return expression(1); }
+pub int parse_nix_body() {
+    nix_calls = true;
+    int result = expression(1);
+    nix_calls = false;
+    return result;
+}
 // Migration-only entry point: the legacy bootstrap parsers stay in legacy mode.
 pub void replacement() { replacement_mode = true; current_kind = scanned_kind; }
 pub void discard() { used = 0; text_used = 0; }
