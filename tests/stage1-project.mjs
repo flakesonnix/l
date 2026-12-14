@@ -943,4 +943,37 @@ for (const [order, imports] of [
   });
 }
 
-console.log(`stage1 project: ${projects} projects compared against Stage 0, ${commands} commands passed`);
+function executableProject(name, manifest, entry, stdout = '') {
+  const compiled = run(process.execPath, [adapter, '--vm', vm, '--driver', driver, '--manifest', manifest, entry], 0);
+  assert.equal(compiled.stderr.length, 0, name);
+  const bytecode = resolve(work, `${name}.lbc`);
+  writeFileSync(bytecode, compiled.stdout);
+  assert.equal(run(vm, ['check', bytecode], 0).stderr.length, 0, name);
+  const result = run(vm, ['run', bytecode], 0);
+  assert.deepEqual(result.stdout, Buffer.from(stdout), name);
+  assert.equal(result.stderr.length, 0, name);
+}
+
+const stdlibManifest = writeProject(resolve(work, 'stdlib'), {
+  'src/main.l': `module app.main;
+import std.math as math;
+pub let main = fn(): int =>
+    if math::min(2147483647, -2147483648) != -2147483648 then 1
+    else if math::max(-2147483648, 2147483647) != 2147483647 then 2
+    else if math::sign(-2147483648) != -1 then 3
+    else if math::sign(0) != 0 then 4
+    else if math::sign(2147483647) != 1 then 5
+    else if math::clamp(-2147483648, 10, -10) != -10 then 6
+    else if math::clamp(2147483647, 10, -10) != 10 then 7
+    else if math::clamp(0, -10, 10) != 0 then 8
+    else if math::clamp(0, 3, 3) != 3 then 9
+    else 0;`,
+}, [...ownRoots, { package: 'stdlib', prefix: 'std', path: resolve(root, 'stdlib/stage1') }],
+[{ from: 'app', to: 'stdlib' }]);
+
+executableProject('stdlib-math', stdlibManifest, 'app.main');
+const exampleManifest = resolve(root, 'examples/new_project/package.json');
+executableProject('config', exampleManifest, 'app.config_demo');
+executableProject('cooperative', exampleManifest, 'app.cooperative', 'ABABA');
+
+console.log(`stage1 project: ${projects} projects compared against Stage 0, 3 standalone projects, ${commands} commands passed`);

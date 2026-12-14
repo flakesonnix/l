@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "package": "tests",
+  "module_roots": [
+    {"package": "tests", "prefix": "app", "path": "."},
+    {"package": "stdlib", "prefix": "std", "path": "../../stdlib"}
+  ],
+  "dependencies": [{"from": "tests", "to": "stdlib"}]
+}

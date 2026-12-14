@@ -13,8 +13,8 @@ GitHub review order and merge instructions: [review guide](docs/REVIEWING.md).
 | --- | --- |
 | [`bootstrap/stage0/`](bootstrap/stage0/) | C11 compiler, verifier, bytecode loader and VM. |
 | [`bootstrap/stage1/`](bootstrap/stage1/README.md) | L-written syntax drivers and a narrow bytecode compiler, built and run by Stage 0. |
-| [`examples/`](examples/) | Runnable legacy-syntax programs and their explicit package manifest. |
-| [`stdlib/io.l`](stdlib/io.l) | The four supported byte-oriented stream intrinsics. |
+| [`examples/`](examples/) | Runnable Stage 0 and Stage 1 programs with explicit package manifests. |
+| [`stdlib/`](stdlib/) | Stream intrinsics and small, explicitly imported standard modules. |
 | [`spec/`](spec/) | Normative module-system rules, not a claim of full language implementation. |
 | [`tests/`](tests/) | Integration, model, fault-injection, verifier, observer and coverage tests. |
 
@@ -181,6 +181,27 @@ Its [file bindings](bootstrap/stage1/README.md#provisional-file-bindings) reuse
 those expressions and annotations without changing legacy declaration syntax.
 [Type declarations](bootstrap/stage1/README.md#provisional-type-declarations)
 record recursive targets without resolving or expanding aliases.
+
+### Typed configs and cooperative tasks
+
+The [config example](examples/new_project/config.l) uses Nix-inspired `let/in`
+and typed records for application defaults and explicit profile overrides.
+The development profile enables verbose output and limits the requested worker
+count to 1–8 with `std.math::clamp`. This is ordinary L code:
+evaluation is eager and there is no Nix module merging or Nix dependency.
+
+The [cooperative tasks example](examples/new_project/cooperative.l) explicitly
+polls two state records, taking one step per unfinished task per pass.
+It prints `ABABA` so the interleaving and early completion of one task are
+visible. This is not `async`/`await`, and the stream output is synchronous.
+
+```sh
+make stage1
+node bootstrap/stage1/compile_project.mjs --manifest examples/new_project/package.json app.config_demo > build/config.lbc
+./build/l run build/config.lbc                          # Exit 0: defaults and overrides verified
+node bootstrap/stage1/compile_project.mjs --manifest examples/new_project/package.json app.cooperative > build/cooperative.lbc
+./build/l run build/cooperative.lbc                     # Prints ABABA
+```
 
 ## Supported subset
 
@@ -497,6 +518,23 @@ unevaluated operands. Different spellings of equal bytes share storage. String
 values occupy one opaque 32-bit pool-index cell; no address or index is exposed
 to L code. Literal storage remains valid for the lifetime of its `Program` and
 survives individual VM executions and trap cleanup.
+
+### Standard library modules
+
+Import modules explicitly, for example `import std.math as math;` and
+`math::clamp(value, 1, 16)`. Set the manifest's `std` root to `stdlib/`
+for Stage 0, or `stdlib/stage1/` for the new Stage 1 syntax. Both roots
+provide `std.math` and the four `std.io` intrinsics.
+
+| Module | Public API |
+| --- | --- |
+| [`std.math`](stdlib/math.l) (also [Stage 1](stdlib/stage1/math.l)) | `min`, `max`, `sign` (−1, 0 or 1), `clamp(value, lower, upper)` (inclusive; reversed bounds are swapped). All take and return `int`. |
+| [`std.ascii`](stdlib/ascii.l) (Stage 0) | `is_digit`, `is_alpha`, `is_alnum`, `is_space`, `to_lower`, `to_upper` on `byte` values. Space means ASCII 9–13 or 32. Case conversion preserves all non-matching bytes. |
+| [`std.strings`](stdlib/strings.l) (Stage 0) | `starts_with`, `ends_with`, `index_of`, `contains` on byte strings. `index_of` returns the first byte offset or −1; an empty pattern matches at 0. NUL and non-ASCII bytes are ordinary bytes. |
+| [`std.fmt`](stdlib/fmt.l) (Stage 0) | `write_int` and `write_int_line` write signed 32-bit decimal to stdout. Only `write_int_line` appends LF. |
+
+`std.strings` substring searches scan candidate offsets directly; long,
+repetitive inputs can hit the VM instruction limit.
 
 ### Standard stream I/O
 
