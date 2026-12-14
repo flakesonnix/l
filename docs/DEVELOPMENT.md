@@ -30,10 +30,12 @@ Stage 1 now follows Stage 0 on three smaller points. Its lexer skips
 strings unaffected). In `do` bodies its binding parser records
 `if cond then expr else expr;` as a discarded-result expression
 statement, decided by token-only lookahead with no speculative AST,
-and `consume values[i];` as a `Call` tree. A named array declaration
-there (`Name name[index];`) therefore parses as a call at syntax
-level until later semantic reinterpretation; named `=` declarations
-stay `Declaration` nodes. All three remain syntax-only in Stage 1:
+and `consume values[i];` as a `Call` tree. In `do` bodies (`nix_mode`),
+a non-`const` named array declaration (`Name name[index];`) therefore
+parses as a call whenever the second name is not followed by `=`, until
+later semantic reinterpretation; `Name name = expr;` — and any `const`
+named declaration — stays a `Declaration` node. All three remain
+syntax-only in Stage 1:
 no resolution, checking, evaluation or execution, and the C-style
 `if` is unchanged.
 
@@ -94,7 +96,7 @@ The main places to look when adding a regression test are:
 | `tests/replacement.mjs` | Real CLI checks, source/bytecode agreement, exact types, scopes, diagnostics, visibility, deterministic output and rejection without clobbering an existing file. |
 | `tests/modules.mjs` | Cross-package DAGs, import/root reordering, shared nominal/storage identity and independent BigInt models. |
 | `tests/fuzz.c` | Full-width value/effect models, lexical cells, selected branches, copies, traps, cleanup and successful retries. |
-| `tests/stage1-bindings.mjs` | Syntax-only L parser trees for `do` bodies, `var` locals, `RangeFor` and Nix `while`: fields, links, spans, replay and rollback, without executing input. |
+| `tests/stage1-bindings.mjs` | Syntax-only L parser trees for `do` bodies, `var` locals (the `for`-initializer fixture is inferred-only), `RangeFor`, Nix `while`, conditional-expression statements, indexed calls and `#` comments (a `{` after a grouped condition uses the first-matching-`}`/following-token gate): fields, links, spans, replay and rollback, without executing input. |
 
 Keep the oracle separate from the compiler. Constants use host-side arithmetic;
 scalar expressions track bytes, string content IDs and enum payloads; record
@@ -324,7 +326,7 @@ bytes, including NUL and values above 127; they do not perform text conversion.
 | Nix-style condition loops | 1.9 | `while cond: do { ... }` reuses the existing condition-loop AST and scope; C `while(cond)` remains valid in both body styles. |
 | Hash line comments | 1.9 | `#` to LF/CRLF/EOF is lexer trivia in Stage 0 and Stage 1; NUL invalid, strings unaffected; no token, runtime or artifact change. |
 | Conditional-expression statements | 1.9 | In Nix `do` bodies, `if cond then expr else expr;` reuses the conditional-expression tree as a discarded-result statement; token-only lookahead, no speculative AST; C-style `if` unchanged. |
-| Indexed-call statements | 1.9 | In Nix mode, `Name name[index];` is one shared `Call` tree later read as a declaration or a direct call; named `=` declarations unchanged; no new AST kind or artifact change. |
+| Indexed-call statements | 1.9 | In `do` bodies (`nix_mode`), a non-`const` `Name name[index];` whose second name is not followed by `=` is one shared `Call` tree later read as a declaration or a direct call; `Name name = expr;` and `const` named declarations unchanged; no new AST kind or artifact change. |
 
 The version table is history, not a list of formats the loader still accepts.
 Only the exact current version loads, even when a program does not use the newest

@@ -16,11 +16,12 @@ scalar `let`/conditional values now run through the existing C compiler.
 The L-written frontend still checks syntax; merging these features did not make
 it a self-hosted compiler.
 
-The docs refresh (#38) and aggregate-expression extension (#39) remain separate,
-open reviews. The Nix-function slice builds on #39 without merging either one.
-It moves the surface syntax toward Nix-style definitions/application, with
-imperative loops/mutation, while retaining direct calls and the existing backend.
-No merge authorization beyond the completed #32–#37 sequence is implied.
+The docs refresh (#38) and aggregate-expression extension (#39) are merged
+ancestors of current `main`, through the #57–#62 stack ending at `943811f`.
+PR #63 builds on that base and is not merged yet. It moves the surface syntax
+toward Nix-style definitions/application, with imperative loops/mutation,
+while retaining direct calls and the existing backend. No merge authorization
+beyond the completed #32–#37 sequence is implied.
 
 | Review | Preserved head branch | Original head | Merge / resulting-main CI |
 | --- | --- | --- | --- |
@@ -276,7 +277,8 @@ separately; passing a feature-head run does not prove that run passed.
   `#` source comments share the existing line-comment path: end at LF/EOF, retain
   byte-based positions and NUL rejection, and leave string data and C comments
   alone. Comments are whitespace, not token paste or preprocessor instructions;
-  manifests and older L-written tokenizers keep their existing contracts.
+  manifests keep their existing contracts; the shared Stage 1 lexer now
+  skips `#` comments too, so every Stage 1 driver accepts them as trivia.
   A separate Nix signature must not see parameter names from its later definition.
   Preserve body shadowing, duplicate-parameter/type/privacy checks and C-style
   parameter-list scope; the spelling flag is AST-only, never bytecode metadata.

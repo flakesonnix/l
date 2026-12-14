@@ -317,7 +317,9 @@ A `Declaration` node keeps the original fields and additionally records:
 - `expression`: the scalar initializer, or -1 for an array.
 - `array`: the length expression, or -1 for a scalar.
 
-Its associated token is the leading `const` or type token. Non-declaration nodes
+For legacy/C declarations its associated token is the leading `const` or
+type token; a `var` declaration uses the `var` token, and a `RangeFor`
+counter `Declaration` uses the counter name token. Non-declaration nodes
 have zero name metadata, false `immutable`, and absent `type_name`/`array` links.
 The `declaration` link is used by `For` nodes (including `var` initializers
 in replacement/`do`-body parsing) and by `RangeFor` counter declarations.
@@ -585,9 +587,10 @@ count = n: do {
 };
 ```
 
-`do` is recognized only in this definition-body position; it is not a
-general block expression. The block uses the existing statement grammar in
-replacement-expression mode, plus the `var` locals and Nix loops below. A
+`do` is recognized only as a definition body or after `:` in a Nix-loop
+body (`do_body`); it is not a general block expression. The block uses the
+existing statement grammar in replacement-expression mode, plus the `var`
+locals and Nix loops below. A
 `Function` node keeps `separate_signature` true and adds `imperative_body`
 true; its `body` link is then a **statement-arena** block. An expression-
 bodied Nix definition has `imperative_body` false and an expression-arena
@@ -639,17 +642,29 @@ as in `while (n + 1) < 4: do { ... }`.
 
 For an ungrouped condition, the parser reads one full expression and then
 requires `: do { ... }`. For a grouped condition, a `:` right after the
-group selects the Nix form; otherwise an infix, postfix or application
-continuation may extend the condition before that colon. Only the last
-two ambiguous cases are decided by a token-level colon scan, with no
-speculative AST allocation: the scanner looks ahead for a top-level `:`
-before the statement-ending `;`, EOF or an unmatched closing delimiter,
-tracking `()`/`[]`/`{}` nesting and `let`/`in` bindings, then restores
-the scanner state. With no continuation and no scanned colon, the legacy
-C form is unchanged: a parenthesized condition followed by any statement,
-so `while (condition) { ... }` stays a C-style block. C-style `while`
-remains valid in both body styles. This parser does not check that the
-condition is bool, re-evaluate it, or execute the body.
+group selects the Nix form. Otherwise a non-`+`/`-` infix or postfix token
+extends the condition unconditionally (no scan) and then requires that
+colon. The two remaining ambiguous openings are decided by token-only
+lookahead with no speculative AST allocation, restoring the scanner state
+including a snapshot of any pending decoded text:
+
+- `{` after the group: `lexer::while_brace_continues` skips the balanced
+  brace group to its first matching `}` and gates on the following token
+  (a colon, a field/index/postfix tail, or an operator including `=`).
+  Only then does it seek a top-level `:` before a top-level `;`, EOF, an
+  invalid token, or an unmatched closing delimiter, tracking
+  `()`/`[]`/`{}` nesting and `let`/`in` bindings. With no gate or no such
+  colon the brace group is a plain C block, so it cannot borrow a later
+  loop's colon.
+- An application argument or `+`/`-` after the group:
+  `lexer::colon_before_semicolon` seeks a top-level `:` under the same
+  tracking and stop rules.
+
+With no continuation and no scanned colon, the legacy C form is unchanged:
+a parenthesized condition followed by any statement, so
+`while (condition) { ... }` stays a C-style block. C-style `while` remains
+valid in both body styles. This parser does not check that the condition
+is bool, re-evaluate it, or execute the body.
 
 ### Conditional expression statements
 
@@ -662,9 +677,10 @@ required. The `else` branch is mandatory, unlike C-style `if`.
 Statement-start `if` is ambiguous with C-style `if (cond) stmt`, so
 in a `do` body the parser first asks the lexer token-only lookahead
 `lexer::if_expression_ahead` whether this is the expression form. The
-lookahead scans tokens only, restores the scanner state, and builds
-no speculative statement or expression nodes; the selected form is
-then parsed once. Outside a `do` body nothing changes:
+lookahead scans tokens only, restores the scanner state (including a
+snapshot of any pending decoded text), and builds no speculative statement
+or expression nodes; the selected form is then parsed once. Outside a
+`do` body nothing changes:
 statement-start `if` still selects C-style syntax there.
 
 Stage 0 supports and executes this form, evaluating the condition
@@ -684,18 +700,22 @@ expression `values[i]`. There is no parenthesis or comma form here;
 application syntax is the existing one.
 
 That exact single-argument shape is also how a named-type array
-declaration is written: `Name name[index];`. So, plainly, a
-non-`const` named array declaration in a Nix `do` body parses as a
-`Call` at syntax level, not as a `Declaration` node:
-`Buffer values[32];` is the same tree kind as the call above.
-Stage 0 parity: the later semantic phase reinterprets that shared
-shape, as a declaration when the first name resolves to a type or
-as a direct call when it resolves to a function. Stage 1 performs
-no such reinterpretation: no name resolution, arity check, array
-allocation, or length/type check. A named declaration with an `=`
-initializer is a different shape and remains a `Declaration` node,
-as before. Primitive-keyword arrays such as `int values[32];` are
-likewise unchanged `Declaration` nodes.
+declaration is written: `Name name[index];`. Plainly, the gate is wider
+than that shape: in a `do` body a non-`const` `Name name...` statement
+takes the Call path whenever the token after the second name is not
+`=`, with no index check. So `Buffer values[32];` parses as a `Call`
+at syntax level, not as a `Declaration` node, and so does a bare
+`Buffer values;`. Stage 0 parity: the later semantic phase reinterprets
+that shared shape, as a declaration when the first name resolves to a
+type or as a direct call when it resolves to a function. Stage 1
+performs no such reinterpretation: no name resolution, arity check,
+array allocation, or length/type check. An `=` immediately after the
+second name (`Name name = expr;`) is a different shape and remains a
+`Declaration` node, as before, as does a `const` named declaration (the
+immutable branch runs first). Primitive-keyword arrays such as
+`int values[32];` are likewise unchanged `Declaration` nodes. A named
+array with `=` after its bracket (`Buffer values[32] = expr;`) takes
+the Call path instead.
 
 Stage 1 implements none of the semantics of these forms: no name
 resolution (including no declaration-versus-call reinterpretation
@@ -1145,10 +1165,14 @@ budgets. Generated models assert all written storage/result/parameter types,
 both qualifier/visibility states, mutually exclusive scalar/array links and
 false/absent metadata on unrelated kinds. No input storage or calls are executed.
 Nix-body models check `imperative_body` against expression- and C-style
-bodies, inferred/annotated `var` declarations (statement and `for`
-initializer), `RangeFor` counter/bound/body links, grouped and ungrouped
-Nix `while` conditions, colon-scan disambiguation against C-style loops,
-spans, replay and all-four-arena rollback. No input body is executed.
+bodies, inferred/annotated `var` declarations as statements (the `for`
+initializer fixture is inferred-only), `RangeFor` counter/bound/body
+links, grouped and ungrouped Nix `while` conditions, colon-scan
+disambiguation against C-style loops, conditional-expression statements,
+indexed calls and hash comments, spans, replay and all-four-arena
+rollback. For a `{` opening the implementation uses
+`lexer::while_brace_continues`: it stops at the first matching `}` and
+gates on the following token before seeking `:`. No input body is executed.
 
 ## Limits and verification
 
