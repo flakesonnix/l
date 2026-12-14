@@ -370,6 +370,9 @@ for (let index = 0; index < 1023; ++index) {
   if (previous) previous.next = node; else declarations.body = node;
   previous = node;
 }
+// Replay is covered by smaller fixtures; two replay passes over the
+// maximum declaration arena exceed the VM's 10-million-instruction
+// budget, so this fixture parses once per VM invocation.
 good('maximum declaration arena', '{' + 'int x=0;'.repeat(1023) + '}', declarations, { passes: 1 });
 bad('{' + 'int x=0;'.repeat(1024) + '}', 'TooManyNodes', 8185, 3);
 bad('{' + 'ns::T x=0;'.repeat(683) + '}', 'Expression', 6829, 1, 'TooManyNodes');
@@ -529,7 +532,7 @@ function runBatch(batch) {
         statements::Diagnostic error = statements::diagnostic();
         if (error.kind != statements::Error::None || error.expression != expressions::Error::None || error.lexical != lexer::Error::None ||
             error.start != 0 || error.length != 0 || error.line != 1 || error.column != 1) return false;`;
-      statementChecks += s.nodes.length * 4; expressionChecks += e.nodes.length * 4;
+      statementChecks += s.nodes.length * 2 * (fixture.passes ?? 2); expressionChecks += e.nodes.length * 2 * (fixture.passes ?? 2);
     }
     functions.push(`bool case_${index}(){if (!load(${quote(fixture.input)})) return false;
       for (int pass = 0; pass < ${fixture.passes ?? 2}; pass++){${checks}}return !lexer::append(byte(32));}`);

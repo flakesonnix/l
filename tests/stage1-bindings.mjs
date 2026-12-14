@@ -215,7 +215,7 @@ function rendered(name, declarations, options = {}) {
         { declaredType: 'Int', nameStart, nameLength: tree.name.length });
       put(`${gap}in${gap}`);
       const bound = value => {
-        if (value.kind === 'Application') { put('('); const item = expression(value); put(')'); return item; }
+        if (value.kind === 'Application' && value.parenthesize) { put('('); const item = expression(value); put(')'); return item; }
         return expression(value);
       };
       const rangeStart = bound(tree.rangeStart); put('..');
@@ -1387,7 +1387,7 @@ rendered('do range loop literal bounds', [nixDo(block([
 ]))]);
 rendered('do range loop call bounds break and continue', [nixDo(block([
   varStmt('total', integer(0)),
-  rangeStmt('i', apply(named('start'), integer(5)), apply(named('calculate_limit'), integer(10)), block([
+  rangeStmt('i', { ...apply(named('start'), integer(5)), parenthesize: true }, { ...apply(named('calculate_limit'), integer(10)), parenthesize: true }, block([
     { kind: 'If', condition: { kind: 'Binary', operator: '==', left: named('i'), right: integer(7) }, body: { kind: 'Continue' } },
     { kind: 'If', condition: { kind: 'Binary', operator: '==', left: named('i'), right: integer(9) }, body: { kind: 'Break' } },
     assignStmt('total', plus(named('total'), named('i'))),
@@ -1514,6 +1514,58 @@ rendered('hash comment CRLF trivia', [nixDo(block([
 ]))], { gap: '# before CRLF\r\n' });
 rendered('hash comment at EOF without newline', [nix(integer(42))], { trailing: '# final comment without newline' });
 rendered('hash inside string data', [constant({ type: 'String', body: { kind: 'Text', text: '# not a comment' } })]);
+// Review regressions (PR #63 follow-up): the while colon scan must not
+// borrow a later loop's colon, and scanning lookaheads must not clobber
+// the pending string token's decoded bytes (D2).
+rendered('do C while block body containing range loop keeps While/Block', [nixDo(block([
+  varStmt('ready', truth),
+  { kind: 'While', condition: named('ready'), body: block([
+    rangeStmt('i', integer(0), integer(3), block([assignStmt('ready', lie)])),
+  ]) },
+  ret(integer(0)),
+]))]);
+rendered('do C while empty block then var declaration (D1)', [nixDo(block([
+  { kind: 'While', condition: lie, body: block([]) },
+  varStmt('value', integer(42), { type: 'Int' }),
+  ret(named('value')),
+]))]);
+rendered('do nix while grouped multi-string application keeps decoded text (D2)', [nixDo(block([
+  nixWhileStmt(apply({ kind: 'Group', left: truth }, { kind: 'Text', text: 'ORIG' }, { kind: 'Text', text: 'CLOBBER' }),
+    block([ret(integer(1))])),
+  ret(integer(0)),
+]))]);
+rendered('do nix while grouped application continuation', [nixDo(block([
+  nixWhileStmt(apply({ kind: 'Group', left: named('f') }, integer(1)), block([])),
+]))]);
+rendered('do nix while grouped field continuation', [nixDo(block([
+  nixWhileStmt({ kind: 'Field', left: { kind: 'Group', left: named('p') }, name: 'ready', bare: true }, block([])),
+]))]);
+rendered('do nix while grouped index continuation', [nixDo(block([
+  nixWhileStmt({ kind: 'Index', left: { kind: 'Group', left: named('values') }, right: integer(0), bare: true }, block([])),
+]))]);
+rendered('do C if with block bodies', [nixDo(block([
+  varStmt('ready', truth),
+  varStmt('count', integer(0)),
+  { kind: 'If', condition: named('ready'), body: block([assignStmt('count', integer(1))]), other: block([assignStmt('count', integer(0))]) },
+  ret(named('count')),
+]))]);
+rendered('do range loop unparenthesized application bounds', [nixDo(block([
+  varStmt('total', integer(0)),
+  rangeStmt('i', apply(named('start'), integer(5)), apply(named('limit'), integer(10)), block([
+    assignStmt('total', plus(named('total'), named('i'))),
+  ])),
+  ret(named('total')),
+]))]);
+rendered('do range loop binary bounds', [nixDo(block([
+  rangeStmt('i', plus(named('lo'), integer(1)), plus(named('hi'), integer(2)), block([
+    assignStmt('total', named('i')),
+  ])),
+]))]);
+rendered('pub imperative do body', [nixDo(block([ret(named('x'))]),
+  { name: 'f', exported: true, parameters: [{ name: 'x', type: 'Int' }] })]);
+rendered('namespace imperative do body', [namespace('n', [
+  nixDo(block([ret(named('x'))]), { name: 'g', exported: true, parameters: [{ name: 'x', type: 'Int' }] }),
+])]);
 let deepDo = empty();
 for (let n = 0; n < 47; n++) deepDo = block([deepDo]);
 rendered('maximum imperative do block depth', [nixDo(deepDo)]);
@@ -1685,6 +1737,10 @@ for (const [input, status, error] of [
   ['module m; f:()->int;f=do {};', 0, ''],
   ['module m; main:()->int;main=do{var x=40;var y:int=2;for i in 0..2:do{x=x+i;}while x<42:do{x++;}return x;};', 0, ''],
   ['module m; main:()->int;main=do{var ready=true;var total=0;while (ready) total=total+1;return total;};', 0, ''],
+  ['module m; pub f:int->int;f=x:do{return x;};', 0, ''],
+  ['module m; n=namespace{pub f:int->int;f=x:do{return x;};};', 0, ''],
+  ['module m; main:()->int;main=do{var ready=true;while (ready) { for i in 0..3: do { ready=false; } } return 0;};', 0, ''],
+  ['module m; main:()->int;main=do{while (true) "ORIG" "CLOBBER" : do { return 1; } return 0;};', 0, ''],
   ['# before module\nmodule m;main:()->int;main=42;', 0, ''],
   ['module m;main:()->int;main=do{var x=40;# between tokens\nx=x+2;return x;};', 0, ''],
   ['# before module\r\nmodule m;main:()->int;main=42;', 0, ''],
@@ -1763,12 +1819,15 @@ for (const [index, program] of [
   'main:()->int;main=do{var ready=true;var n=40;while (ready):do{n=n+2;ready=false;}return n;};',
   'main:()->int;main=do{var count=41;if true then count=count+1 else count=0;return count;};',
   'Count=alias int;static int seen=0;consume:int->void;consume=value:do{seen=seen+value;return;};main:()->int;main=do{Count values[1];values[0]=42;consume values[0];return seen;};',
+  'main:()->int;main=do{var n=0;var ready=true;while (ready) { for i in 0..3: do { n=n+1;ready=false; } }return n+39;};',
 ].entries()) {
   const input = `module tests.main; ${program}`;
   writeFileSync(source, input);
   command(0, ['run', output], { input });
   command(0, ['check', source, '--manifest', manifest]);
-  command(0, ['compile', source, '--manifest', manifest, '-o', resolve(work, `stage0-${index}.lbc`)]);
+  const artifact = resolve(work, `stage0-${index}.lbc`);
+  command(0, ['compile', source, '--manifest', manifest, '-o', artifact]);
   command(42, ['run', source, '--manifest', manifest]);
+  command(42, ['run', artifact]);
 }
 console.log(`stage1 bindings: ${fixtures.length} fixtures, ${JSON.stringify(checks)} modeled node checks, ${batches} batches, ${commands} commands passed`);

@@ -33,7 +33,7 @@ const singles = Object.fromEntries([...('{}()[];:,.+-*/%!<>=')].map((value, inde
   'Bang', 'Less', 'Greater', 'Assign',
 ][index]]));
 const pairs = { '==': 'Equal', '!=': 'NotEqual', '<=': 'LessEqual', '>=': 'GreaterEqual',
-  '&&': 'And', '||': 'Or', '++': 'Increment', '--': 'Decrement', '::': 'Scope', '=>': 'Arrow', '->': 'ThinArrow' };
+  '&&': 'And', '||': 'Or', '++': 'Increment', '--': 'Decrement', '::': 'Scope', '=>': 'Arrow', '->': 'ThinArrow', '..': 'Range' };
 function position(source, start) {
   const prefix = source.subarray(0, start).toString('latin1');
   return { line: prefix.split('\n').length, column: start - prefix.lastIndexOf('\n') };
@@ -103,6 +103,11 @@ good('hash comment CRLF', '# comment\r\nname');
 good('hash comment at EOF', 'name # tail');
 good('hash comment empty at EOF', '#');
 good('hash inside string', '"# not a comment"');
+good('range operator', 'a..b');
+good('range integers', '1..3');
+good('range then dot', 'a...b');
+good('spaced dots', 'a. .b');
+good('range at EOF', '..');
 bad('hash comment NUL', '#\0\nname', 'Nul', 2);
 bad('hash comment NUL after name', 'name #\0', 'Nul', 2, 5, [token(bytes('name #\0'), 'Name', 0, 4)]);
 for (const [input, error, length] of [
