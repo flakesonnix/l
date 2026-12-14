@@ -7,10 +7,10 @@ remains unchanged and reachable. Current IR/bytecode is **1.9**.
 
 ## Review status
 
-The initial stack and Stage 1 PRs through **#18 are merged**. The latest reviewed
+The initial stack and Stage 1 PRs through #18 are merged. The latest reviewed
 feature merge is `20881dc`, integrating global-storage parser head `4dd9e68`.
-GitHub COMMENT self-reviews are recorded as such; they are **not independent
-approvals**. Later documentation or syntax changes need their own review.
+GitHub COMMENT reviews in this history are self-reviews, not independent
+approvals. Later changes need their own review.
 
 This is a historical review record, not a live report of GitHub checks or branch
 heads. The validation snapshots below apply to their named commits; verify fresh
@@ -121,18 +121,15 @@ silently change normative rules to match the bootstrap subset. The
 [targeted checks](DEVELOPMENT.md#targeted-checks) identify relevant local suites;
 documentation changes do not waive the merge gates above.
 
-## Approved syntax replacement
+## Syntax replacement
 
-The user approved a **typed, Nix-inspired replacement**, not a permanent parallel
-grammar. Declarative bindings, `let/in`, records and expression-oriented functions
-are the direction; the complete grammar is not finalized or implemented. Stage 1
-has provisional syntax-only `let/in`, record, conditional and typed function
-expression slices. The compiler and other parser contracts still use legacy
-bootstrap syntax.
-Expanding that grammar with Stage 1 enum/struct declarations is deferred behind
-replacement.
+A typed replacement syntax (declarative bindings, `let`/`in`, records,
+expression-oriented functions) is planned; the grammar is not finalized yet.
+Stage 1 has syntax-only slices for these forms, and one narrow executable
+slice. The compiler and parser contracts still use legacy bootstrap syntax.
 
-Review source migration separately from the completed parser slices. Preserve
-static types, eager left-to-right evaluation and the normative module semantics;
-do not silently add laziness, dynamic typing, implicit module discovery or change
-IR/bytecode **1.9**. See [source syntax status](../README.md#source-syntax-status).
+Review the eventual source migration separately from the parser slices. Keep
+static typing, eager left-to-right evaluation and the module semantics; do not
+add laziness, dynamic typing or implicit module discovery, and do not change
+IR/bytecode 1.9 semantics without a version bump. See
+[source syntax status](../README.md#source-syntax-status).

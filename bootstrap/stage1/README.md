@@ -1,48 +1,41 @@
 # Stage 1: L-written frontend slices
 
-These are the first L-written implementation slices. Stage 0 compiles them to
-existing **1.9 bytecode**, and the Stage 0 VM executes them. The file parser accepts
-headers, functions, aliases, module constants, static storage, provisional
-`let`/`type` declarations and namespaces; struct/enum declarations remain unimplemented.
-The syntax drivers do not perform semantic checks or emit code; a separate
-compiler driver does both for a narrow executable subset. The statement parser
-includes local declarations; the separate header driver handles module/import
-prefixes only. Running a
-lexer over its own source is **not self-hosting**.
+Stage 0 compiles these sources to 1.9 bytecode and the VM executes them. The
+file parser accepts headers, functions, aliases, module constants, static
+storage, provisional `let`/`type` declarations and namespaces; struct/enum
+declarations are not implemented here. The syntax drivers only parse; a
+separate compiler driver checks semantics and emits code for a narrow
+executable subset. The statement parser includes local declarations; the
+header driver handles module/import prefixes only. This is not self-hosting:
+Stage 0 builds every driver.
 
 ## Source syntax status
 
-The implementation sources and legacy examples below use **legacy bootstrap
-syntax**, the C-like grammar still compiled by Stage 0. Stage 1 input additionally
-accepts the provisional [let/in](#letin-expressions), [record](#record-expressions),
-[list](#list-expressions) and [conditional](#conditional-expressions) expressions,
-plus provisional typed [function expressions](#function-expressions), including nested
-[function](#function-types), [record](#record-types) and [list](#list-types) type
-annotations.
-Module/namespace files also support provisional
-[file bindings](#provisional-file-bindings) and
-[type declarations](#provisional-type-declarations). A narrow
+The implementation sources and legacy examples use legacy bootstrap syntax,
+the C-like grammar Stage 0 compiles. Stage 1 input additionally accepts the
+provisional [let/in](#letin-expressions), [record](#record-expressions),
+[list](#list-expressions) and [conditional](#conditional-expressions)
+expressions, typed [function expressions](#function-expressions) with nested
+[function](#function-types), [record](#record-types) and [list](#list-types)
+annotations, and provisional [file bindings](#provisional-file-bindings) and
+[type declarations](#provisional-type-declarations) in module/namespace files.
+Most of these forms are syntax-checked only. The
 [executable slice](#executable-slice) compiles `pub let main = fn(): int => …;`
 and calls to local or imported functions with `int`, `bool`, `byte` or `string`
-signatures to existing 1.9 bytecode. It also folds immutable module-level
-values of those types and supports nominal records and
-[transparent type aliases](#transparent-type-aliases).
-The approved replacement is typed and Nix-inspired: declarative bindings,
-`let/in`, records and expression-oriented functions, with explicit modules.
-It is a breaking source migration, not a permanent dual grammar. The complete
-replacement grammar is not finalized or implemented; these expression and
-file-binding/type-declaration slices are syntax-checked, with the narrow executable
-slice below producing bytecode.
-`let`/`in`/`then`/`fn`/`type`/`do`/`var` are reserved in Stage 1 input, including in identifier
-positions; Stage 0 still accepts them as ordinary identifiers.
+signatures to 1.9 bytecode, folds immutable module-level values, and supports
+nominal records and [transparent type aliases](#transparent-type-aliases).
+Which of this is guaranteed is listed in the root
+[README](../../README.md#supported-stage-1-subset).
 
-Static typing, eager left-to-right evaluation and the normative
-[module-system semantics](../../spec/module-system-v0.1.1.md) are preserved.
-Nix laziness and dynamic typing are not implied. These provisional AST contracts
-are not a source-compatibility promise or serialized format; IR/bytecode remains
-**1.9**. Extending the legacy file parser with enum/struct declarations is deferred
-behind syntax replacement. This does not remove Stage 0's existing enum/struct
-support or add Stage 1 semantic analysis.
+A replacement syntax is planned but not finalized; switching to it will be a
+breaking source change, so there is no permanent dual grammar.
+`let`/`in`/`then`/`fn`/`type`/`do`/`var` are reserved in Stage 1 input;
+Stage 0 accepts them as ordinary identifiers. Static typing, eager
+left-to-right evaluation and the
+[module-system semantics](../../spec/module-system-v0.1.1.md) are unchanged.
+The provisional ASTs are not a compatibility promise or a serialized format.
+Enum/struct declarations are deferred until after the syntax replacement;
+Stage 0's own enum/struct support is unaffected.
 
 ## Build and run
 

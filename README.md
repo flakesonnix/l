@@ -1,11 +1,12 @@
-# Language L — Stage 0
+# Language L
 
-C11 bootstrap for the first end-to-end slice of the L 0.1.0 specification.
-**Not yet L 0.1 conformant, and not yet a complete L-Core implementation.**
-No LLVM or external library dependencies.
+A small statically typed language. This repository contains a C11 bootstrap
+compiler, a verified bytecode VM (format 1.9), an L-written frontend in
+`bootstrap/stage1/`, and the `lpkg` package manager. It is not yet a complete
+L 0.1 implementation. There are no LLVM or external library dependencies.
 
-Build, Nix and CI instructions: [development guide](docs/DEVELOPMENT.md).
-GitHub review order and merge instructions: [review guide](docs/REVIEWING.md).
+Building and testing: [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
+Review order for the stacked PRs: [docs/REVIEWING.md](docs/REVIEWING.md).
 
 ## Repository map
 
@@ -21,51 +22,54 @@ GitHub review order and merge instructions: [review guide](docs/REVIEWING.md).
 
 ## Source syntax status
 
-The compiler, L-written frontend, examples and tests currently use **legacy
-bootstrap syntax**, the C-like grammar documented below. These examples remain
-runnable; the complete replacement grammar is not implemented yet.
+The compiler, frontend, examples and tests use the legacy bootstrap syntax
+documented below. A replacement syntax (typed, with `let`/`in`, records and
+expression-oriented functions) is planned but not finalized; switching to it
+will be a breaking source change. Until then there is one grammar, not two.
 
-The approved direction is a **typed, Nix-inspired replacement**: declarative
-bindings, `let/in`, records and expression-oriented functions, with explicit
-modules. This is a breaking source migration, not a permanent second grammar.
-The complete replacement grammar is not finalized. Stage 1 syntax-checks
-provisional `let … in`, record, list, conditional and typed `fn(x: int): int => x`
-expression slices, including nested values, optional binding annotations and
-higher-order function types such as `fn(int): int`, record type annotations
-such as `{ answer: int; }` and list type annotations such as `[int]`.
-A narrow executable slice compiles `pub let main = fn(): int => …;` and
-direct calls to functions with `int`, `bool`, `byte` or `string` signatures in the same
-file or imported modules to existing 1.9 bytecode. It also checks and folds
-immutable module-level values of those types, including imported values and
-forward references. Conversions between `int` and `byte` are explicit. Strings
-reuse the bytecode literal pool and support equality, byte length and indexing.
-Stage 1 projects can also explicitly import `std.io` for binary-safe stream I/O.
-Imperative `fn` bodies support local `var`, `while`, half-open integer ranges
-and scoped `break`/`continue`. Stage 0's source grammar is unchanged.
-Stage 1 also lowers nominal records with scalar fields to the existing struct
-table. It supports named construction, field reads and by-value calls.
-Local `var` bindings can hold records, replace whole values and update fields
-without changing other copies.
-[Transparent type aliases](bootstrap/stage1/README.md#transparent-type-aliases)
-such as `type Count = int;` and `pub type Position = Point;` name existing
-scalar or nominal record types without creating new identities. An inline record
-declaration still creates a new nominal type.
-Module/namespace files also accept provisional `[pub] let name: Type = value;`
-bindings, with optional annotations and no `in` body.
-Provisional `[pub] type Name = Type;` declarations accept the same recursive type
-syntax, including record, list and function targets.
-The syntax drivers do not resolve, type-check or evaluate these declarations.
-Stage 0 still uses the legacy grammar and treats `let`/`in`/`then`/`fn`/`type` as
-identifiers. The replacement grammar, record/list runtime and first-class
-function execution remain incomplete.
+Stage 1 syntax-checks provisional `let … in`, record, list, conditional and
+typed-function expressions, and a narrow executable slice compiles
+`pub let main = fn(): int => …;` to the existing 1.9 bytecode. That slice
+covers direct calls (same file or imported), `int`/`bool`/`byte`/literal
+`string` values, explicit `int`/`byte` conversions, `std.io` when imported,
+`var`, `while`, half-open ranges and `break`/`continue`, plus nominal records
+with scalar fields (construction, field reads, by-value calls, mutable `var`
+copies) and [transparent type aliases](bootstrap/stage1/README.md#transparent-type-aliases)
+such as `type Count = int;`. Provisional `[pub] let`/`[pub] type` file
+declarations are syntax-checked only; the drivers do not resolve, type-check
+or evaluate them. Stage 0 treats `let`/`in`/`then`/`fn`/`type` as ordinary
+identifiers.
 
 Static typing, eager left-to-right evaluation and the
-[module-system semantics](spec/module-system-v0.1.1.md) stay intact. Nix-style lazy
-evaluation, dynamic typing and implicit module discovery are not part of the
-change. IR/bytecode remains **1.9**. Syntax replacement takes precedence over
-expanding the legacy Stage 1 grammar with enum/struct declarations.
+[module-system semantics](spec/module-system-v0.1.1.md) are unchanged. Bytecode
+stays at 1.9.
 
-## Build and run the current bootstrap
+### Supported Stage 1 subset
+
+What 0.1.0 supports, in project (`lpkg`) builds:
+
+- Explicit modules; qualified, aliased and selective imports; no wildcards.
+  The single-file stdin compiler accepts no imports.
+- Scalars: `int`, `bool`, `byte`, literal `string` (equality, `.length`,
+  indexing); `void` only as a function result.
+- Nominal records with 1–64 scalar fields, transparent aliases.
+- Module scalar constants; `fn`/`let`/`var`/`do`; `if`/`for`/`while`;
+  `break`/`continue`/`return`; checked `byte`/`int` conversions.
+- `std.io`, `std.fmt`, `std.ascii`, `std.math`, `std.strings` (see
+  [standard library modules](#standard-library-modules)).
+- Stdin/stdout filters `examples/cli/rot13`, `examples/cli/wc`.
+
+Not supported: dynamic strings/lists as values, runtime `&&`/`||` (they work
+in constant expressions only), nested/array-field records, closures,
+functions as values, file/network I/O, `argv`, generics, self-hosting.
+
+Additive changes are fine. Removing or renaming anything above, changing
+`lpkg.l`/`lpkg.lock` v1 fields, or changing bytecode 1.9 semantics needs a
+new version and migration notes. (`lpkg` exits 64 on usage errors and 65 on
+compile/package errors; `l run` returns the program status, including 70 on
+a VM trap.)
+
+## Building
 
 Run from the repository root with a C11 compiler and GNU Make. Node.js 22+ is
 needed for tests, not for building or running the compiler. The package manager's

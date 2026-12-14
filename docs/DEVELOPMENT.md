@@ -1,30 +1,17 @@
 # Building and testing Stage 0
 
 Stage 0 is the C11 compiler and verified bytecode VM described in the
-[README](../README.md). It is not yet a self-hosted compiler or a complete
-implementation of L 0.1. The module rules follow
-[module-system specification 0.1.1](../spec/module-system-v0.1.1.md).
+[README](../README.md). It is not a self-hosted compiler and not a complete
+L 0.1 implementation. Module rules: [module-system specification
+0.1.1](../spec/module-system-v0.1.1.md).
 
-The current compiler, Stage 1 sources, examples and test fixtures use **legacy
-bootstrap syntax**. A breaking, typed Nix-inspired replacement is approved but its
-complete grammar is not finalized or implemented. See
-[source syntax status](../README.md#source-syntax-status). Static typing, eager
-left-to-right evaluation, explicit module semantics and IR/bytecode **1.9** remain
-unchanged. Stage 1 additionally syntax-checks provisional `let … in`, record, list,
-`if … then … else …` and typed `fn(x: int): int => x` expressions, including binding
-annotations, recursive `fn(int): int` function types, `{ answer: int; }` record
-types and `[int]` list types, without resolving, typing or evaluating them. Stage 0
-still treats `let`/`in`/`then`/`fn`/`type` as identifiers and cannot compile these
-provisional expressions.
-Module/namespace files additionally accept provisional `[pub] let name: Type = value;`
-bindings, with optional annotations and no `in` body. They share the same syntax-only
-parsers and resource limits. Provisional `[pub] type Name = Type;` declarations
-record recursive targets at the same scopes in the syntax driver. The
-executable compiler resolves supported `type` aliases, not legacy `using`
-declarations. The `type` keyword is reserved only in Stage 1 input.
-A narrow executable slice additionally compiles a single `pub let main =
-fn(): int => …;` to existing 1.9 bytecode for Stage 0's `check`/`inspect`/`run`.
-The commands below exercise the implemented grammar, not a complete replacement.
+Everything in the tree uses the legacy bootstrap syntax for now. Stage 1
+syntax-checks provisional `let`/`fn`/record/list/`if` expressions without
+evaluating them, and its executable slice compiles `pub let main =
+fn(): int => …;` to 1.9 bytecode. Stage 0 treats `let`/`in`/`then`/`fn`/`type`
+as identifiers. See [source syntax status](../README.md#source-syntax-status)
+and the [supported Stage 1 subset](../README.md#supported-stage-1-subset) for
+what is guaranteed in 0.1.0. The commands below cover the implemented grammar.
 
 ## Checkout and prerequisites
 
@@ -81,6 +68,7 @@ Stage 1 suite checks both source execution and serialized bytecode;
 | Stage 1 function files, namespaces, aliases and globals | `node tests/stage1-functions.mjs ./build/l` |
 | Stage 1 single-file compiler | `node tests/stage1-compiler.mjs ./build/l` |
 | Stage 0 vs. Stage 1 differential tests | `node tests/stage1-project.mjs ./build/l` |
+| Stage 1 subset (`rot13`, `wc`) | `node tests/cli-examples.mjs ./build/lpkg ./build/l` |
 | Package manager and pinned downloads | `make lpkg`, then `node tests/lpkg.mjs ./build/lpkg ./build/l` and `node tests/lpkg-git.mjs ./build/lpkg` |
 | C frontend, faults, verifier and observer | `make test` builds and runs the C harnesses. |
 | Deterministic mutation and semantic models | `make fuzz` |

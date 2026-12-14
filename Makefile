@@ -70,6 +70,7 @@ test: build/l lpkg
 	node tests/stage1-project.mjs ./build/l
 	node tests/lpkg.mjs ./build/lpkg ./build/l
 	node tests/lpkg-git.mjs ./build/lpkg
+	node tests/cli-examples.mjs ./build/lpkg ./build/l
 	node tests/unit-lexer.mjs ./build/l
 	node tests/unit-expressions.mjs ./build/l
 	node tests/unit-statements.mjs ./build/l
