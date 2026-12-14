@@ -23,11 +23,11 @@ function command(status, args, options = {}) {
 const e = (kind, start, length, fields = {}) => ({ kind, start, length, op: 'None', value: 0, text: '', left: null, right: null, next: null, ...fields });
 const d = (kind, start, length, fields = {}) => ({ kind, start, length, nameStart: 0, nameLength: 0, exported: false,
   header: null, type: null, items: null, body: null, next: null, immutable: false, external: false, array: null,
-  separateSignature: false, ...fields });
+  separateSignature: false, imperative: false, ...fields });
 const h = (kind, start, length, fields = {}) => ({ kind, start, length, path: null, alias: null, items: null, next: null, ...fields });
 const s = (kind, start, length, fields = {}) => ({ kind, start, length, expression: null, init: null, condition: null,
   step: null, body: null, other: null, next: null, declaredType: 'Invalid', typeName: null, nameStart: 0,
-  nameLength: 0, immutable: false, array: null, declaration: null, ...fields });
+  nameLength: 0, immutable: false, array: null, declaration: null, rangeStart: null, rangeEnd: null, ...fields });
 const integer = value => ({ kind: 'Integer', number: String(value) });
 const named = name => ({ kind: 'Name', name });
 const local = (name, value = integer(1), fields = {}) => ({ name, value, ...fields });
@@ -72,6 +72,7 @@ function rendered(name, declarations, options = {}) {
     return e('Type', start, text.length, { value: types.indexOf(tag) + 1, left });
   }
   function expression(tree) {
+    if (tree.kind === 'Group') { put('('); const value = expression(tree.left); put(')'); return value; }
     if (tree.kind === 'Application') {
       const left = expression(tree.left); put(gap);
       const start = input.length;
@@ -147,7 +148,7 @@ function rendered(name, declarations, options = {}) {
       const item = e('Convert', put(tree.operator), tree.operator.length, { op: operators[tree.operator] });
       put('('); item.left = expression(tree.left); put(')'); return item;
     }
-    put('('); const left = expression(tree.left); put(')');
+    if (!tree.bare) put('('); const left = expression(tree.left); if (!tree.bare) put(')');
     if (tree.kind === 'Field') { put('.'); return e('Field', put(tree.name), tree.name.length, { left }); }
     if (tree.kind === 'Postfix') return e('Postfix', put(tree.operator), tree.operator.length, { op: operators[tree.operator], left });
     if (tree.kind === 'Index') {
@@ -186,6 +187,14 @@ function rendered(name, declarations, options = {}) {
       }
       const node = s('Expression', put('('), 1); node.expression = expression(tree.value); put(');'); return node;
     }
+    if (tree.kind === 'Var') {
+      const start = input.length; put('var'); put(gap);
+      const node = s('Declaration', start, 3, { declaredType: tree.type ?? 'Auto', immutable: false });
+      node.nameStart = put(tree.name); node.nameLength = tree.name.length;
+      if (tree.type === 'Named') { put(':'); node.typeName = chain(tree.typeName ?? 'pkg::T', '::', e); }
+      else if (tree.type) { put(':'); put(tree.type.toLowerCase()); }
+      put('='); node.expression = expression(tree.value); put(';'); return node;
+    }
     if (tree.kind === 'Declaration') {
       const start = input.length;
       if (tree.immutable) put(`const${gap}`);
@@ -198,6 +207,26 @@ function rendered(name, declarations, options = {}) {
       if (tree.array) { put('['); node.array = expression(tree.array); put(']'); }
       else { put('='); node.expression = expression(tree.value); }
       put(';'); return node;
+    }
+    if (tree.kind === 'RangeFor') {
+      const start = input.length; put('for'); put(gap);
+      const nameStart = put(tree.name);
+      const counter = s('Declaration', nameStart, tree.name.length,
+        { declaredType: 'Int', nameStart, nameLength: tree.name.length });
+      put(`${gap}in${gap}`);
+      const bound = value => {
+        if (value.kind === 'Application' && value.parenthesize) { put('('); const item = expression(value); put(')'); return item; }
+        return expression(value);
+      };
+      const rangeStart = bound(tree.rangeStart); put('..');
+      const rangeEnd = bound(tree.rangeEnd); put(`:${gap}do${gap}`);
+      const body = statement(tree.body);
+      return s('RangeFor', start, 3, { declaration: counter, rangeStart, rangeEnd, body });
+    }
+    if (tree.kind === 'While' && tree.nix) {
+      const node = s('While', put('while'), 5); put(gap);
+      node.condition = expression(tree.condition); put(`:${gap}do${gap}`);
+      node.body = statement(tree.body); return node;
     }
     const keyword = tree.kind.toLowerCase(), node = s(tree.kind, put(keyword), keyword.length); put('(');
     if (tree.kind === 'For') {
@@ -250,7 +279,7 @@ function rendered(name, declarations, options = {}) {
       if (declaration.separateSignature) {
         const nameStart = put(declaration.name);
         const item = d('Function', start, declaration.exported ? 3 : declaration.name.length,
-          { nameStart, nameLength: declaration.name.length, exported: !!declaration.exported, separateSignature: true });
+          { nameStart, nameLength: declaration.name.length, exported: !!declaration.exported, separateSignature: true, imperative: !!declaration.imperative });
         put(`:${gap}`);
         const parameters = declaration.parameters.map(param => {
           const declared = type(param.type, param.typeName); put(`${gap}->${gap}`);
@@ -265,7 +294,9 @@ function rendered(name, declarations, options = {}) {
           put(`:${gap}`);
           if (index) parameters[index - 1].next = current; else item.items = current;
         }
-        item.body = expression(declaration.body); put(`;${gap}`);
+        if (declaration.imperative) { put(`do${gap}`); item.body = statement(declaration.body); }
+        else item.body = expression(declaration.body);
+        put(`;${gap}`);
         if (last) last.next = item; else first = item; last = item;
         continue;
       }
@@ -415,7 +446,6 @@ for (const [tail, error, marker, nested] of [
   ['f:()->int;f=g(1,2);', 'Expression', ',', { expression: 'ExpectedClose' }],
   ['f:()->int;f=g 1 ();', 'Expression', ');', { expression: 'ExpectedExpression' }],
   ['f:()->int;f=g (/*\0*/);', 'Expression', '/*', { expression: 'Lexical', lexical: 'Nul', length: 3 }],
-  ['f:()->int;f=do /*gap*/ {x=42;};', 'UnsupportedDoBody', 'do'],
   ['f:()->int;f=g do {x=42;};', 'ExpectedSemicolon', 'do'],
   ['f:()->int;f=g 42; int c(){return g 42;}', 'Statement', '42;}', { statement: 'ExpectedSemicolon' }],
   ['f:()->int;f=g 42; x:int=g 42;', 'ExpectedSemicolon', '42'],
@@ -1041,6 +1071,7 @@ for (const [tail, error, marker, nested] of [
   ['int f(const const int p){}', 'Expression', 'const int', { expression: 'ExpectedType' }],
   ['int f(const ns::){}', 'Expression', ')', { expression: 'ExpectedName' }],
   ['int f(const int p,int){}', 'ExpectedName', ')', {}],
+  ['int take(var value: int) { return value; }', 'Expression', 'var value', { expression: 'ExpectedType' }],
   ['int f(){return "kept";} int g(const @ p){}', 'Expression', '@', { expression: 'Lexical', lexical: 'UnsupportedCharacter' }],
 ]) bad(`module m; ${tail}`, error, marker, nested);
 rendered('const parameter declaration arena', [fn(integer(0), { parameters: Array.from({ length: 1022 }, () => ({ name: 'p', type: 'Int', immutable: true })) })], { passes: 1 });
@@ -1231,10 +1262,10 @@ function flatten(roots, links) {
 function arenas(tree) {
   const d = flatten([tree], ['items', 'next']);
   const h = flatten(d.nodes.map(n => n.header).filter(Boolean), ['path', 'alias', 'items', 'next']);
-  const cFunction = n => n.kind === 'Function' && !n.separateSignature;
+  const cFunction = n => n.kind === 'Function' && (!n.separateSignature || n.imperative);
   const s = flatten(d.nodes.filter(cFunction).map(n => n.body), ['body', 'other', 'next', 'declaration']);
   const e = flatten([...d.nodes.flatMap(n => [n.type, cFunction(n) ? null : n.body, n.array]),
-    ...s.nodes.flatMap(n => [n.expression, n.init, n.condition, n.step, n.typeName, n.array])].filter(Boolean), ['left', 'right', 'next']);
+    ...s.nodes.flatMap(n => [n.expression, n.init, n.condition, n.step, n.typeName, n.array, n.rangeStart, n.rangeEnd])].filter(Boolean), ['left', 'right', 'next']);
   return { d, h, s, e };
 }
 const generatedNodes = fixtures.slice(generatedStart).flatMap(f => arenas(f.tree).e.nodes);
@@ -1318,20 +1349,275 @@ assert.ok(generatedStorageNodes.filter(n => n.kind !== 'Static').every(n => !n.a
 assert.ok(generatedStorageNodes.filter(n => n.kind === 'Function' && n.external).every(n => !n.body), 'externs have no statement body');
 assert.ok(generatedStorageNodes.filter(n => n.kind === 'Static').every(n => !!n.body !== !!n.array), 'static scalar/array links are mutually exclusive');
 
+// Imperative Nix do bodies. A bare top-level `do;` is a name expression body
+// (do is contextual), so missing-brace cases use ': do' loop bodies, where
+// the parser requires a block after do.
+const nixDo = (body, fields = {}) => fn(undefined, { body, separateSignature: true, imperative: true, ...fields });
+const assignStmt = (name, value) => ({ kind: 'Expression',
+  value: { kind: 'Assign', operator: '=', bare: true, left: named(name), right: value }, bare: true, headLength: name.length });
+const varStmt = (name, value, fields = {}) => ({ kind: 'Var', name, value, ...fields });
+const rangeStmt = (name, rangeStart, rangeEnd, body) => ({ kind: 'RangeFor', name, rangeStart, rangeEnd, body });
+const nixWhileStmt = (condition, body) => ({ kind: 'While', nix: true, condition, body });
+const plus = (left, right) => ({ kind: 'Binary', operator: '+', bare: true, left, right });
+rendered('imperative do body assignment (converted UnsupportedDoBody)', [nixDo(block([
+  { kind: 'Expression', value: { kind: 'Assign', operator: '=', bare: true, left: named('x'), right: integer(42) }, bare: true, headLength: 1 },
+]), { name: 'f' })], { gap: '/*gap*/' });
+rendered('empty imperative do body', [nixDo(block([]))]);
+rendered('do var inferred annotated and named', [nixDo(block([
+  varStmt('total', integer(0)),
+  varStmt('limit', integer(10), { type: 'Int' }),
+  varStmt('pair', named('unknown'), { type: 'Named', typeName: 'pkg::Pair' }),
+  ret(named('total')),
+]))]);
+rendered('do var shadowing initializer same block is syntax only', [nixDo(block([
+  varStmt('x', integer(1)),
+  varStmt('x', plus(named('x'), integer(1))),
+  ret(named('x')),
+]))]);
+rendered('do var shadowing initializer nested block', [nixDo(block([
+  varStmt('x', integer(1)),
+  block([varStmt('x', plus(named('x'), integer(1))), ret(named('x'))]),
+]))]);
+rendered('do range loop literal bounds', [nixDo(block([
+  varStmt('total', integer(0)),
+  rangeStmt('i', integer(0), integer(3), block([
+    assignStmt('total', plus(named('total'), named('i'))),
+  ])),
+  ret(named('total')),
+]))]);
+rendered('do range loop call bounds break and continue', [nixDo(block([
+  varStmt('total', integer(0)),
+  rangeStmt('i', { ...apply(named('start'), integer(5)), parenthesize: true }, { ...apply(named('calculate_limit'), integer(10)), parenthesize: true }, block([
+    { kind: 'If', condition: { kind: 'Binary', operator: '==', left: named('i'), right: integer(7) }, body: { kind: 'Continue' } },
+    { kind: 'If', condition: { kind: 'Binary', operator: '==', left: named('i'), right: integer(9) }, body: { kind: 'Break' } },
+    assignStmt('total', plus(named('total'), named('i'))),
+  ])),
+  ret(named('total')),
+]))]);
+rendered('do nested range loops', [nixDo(block([
+  varStmt('total', integer(0)),
+  rangeStmt('i', integer(0), integer(2), block([
+    rangeStmt('j', integer(0), integer(3), block([
+      assignStmt('total', plus(named('total'), named('j'))),
+    ])),
+  ])),
+  ret(named('total')),
+]))]);
+rendered('do nix while simple', [nixDo(block([
+  varStmt('count', integer(0)),
+  nixWhileStmt({ kind: 'Binary', operator: '<', bare: true, left: named('count'), right: apply(named('limit'), integer(10)) },
+    block([assignStmt('count', plus(named('count'), integer(1)))])),
+  ret(named('count')),
+]))]);
+rendered('do nix while grouped infix', [nixDo(block([
+  varStmt('count', integer(0)),
+  nixWhileStmt({ kind: 'Binary', operator: '<', bare: true,
+    left: { kind: 'Binary', operator: '+', left: named('count'), right: integer(1) },
+    right: apply(named('limit'), integer(10)) },
+    block([assignStmt('count', plus(named('count'), integer(1)))])),
+  ret(named('count')),
+]))]);
+rendered('do nix while grouped plain', [nixDo(block([
+  varStmt('ready', truth),
+  varStmt('count', integer(0)),
+  nixWhileStmt({ kind: 'Group', left: named('ready') }, block([
+    assignStmt('count', plus(named('count'), integer(1))),
+    assignStmt('ready', lie),
+  ])),
+  ret(named('count')),
+]))]);
+rendered('do C while grouped condition keeps statement body', [nixDo(block([
+  varStmt('ready', truth),
+  varStmt('total', integer(0)),
+  { kind: 'While', condition: named('ready'), body: assignStmt('total', plus(named('total'), integer(1))) },
+  ret(named('total')),
+]))]);
+rendered('do C for with var initializer', [nixDo(block([
+  varStmt('total', integer(0)),
+  { kind: 'For', declaration: varStmt('i', integer(0)),
+    condition: { kind: 'Binary', operator: '<', bare: true, left: named('i'), right: integer(3) },
+    step: increment('i'), body: block([assignStmt('total', plus(named('total'), named('i')))]) },
+  ret(named('total')),
+]))]);
+rendered('mixed expression imperative and C functions', [
+  nix(apply(named('add'), integer(20), integer(22))),
+  nixDo(block([
+    varStmt('value', apply(named('add'), integer(20), integer(22))),
+    ret(named('value')),
+  ]), { name: 'twice', parameters: [{ name: 'value', type: 'Int' }] }),
+  fn(integer(42), { name: 'legacy' }),
+  nixDo(block([]), { name: 'empty' }),
+]);
+rendered('do nested blocks', [nixDo(block([
+  block([varStmt('x', integer(1)), block([assignStmt('x', plus(named('x'), integer(1)))])]),
+  ret(named('x')),
+]))]);
+const exprStmt = (value, headLength) => ({ kind: 'Expression', value, bare: true, headLength });
+const bareIndex = (left, right) => ({ kind: 'Index', left, right, bare: true });
+const conditionalStmt = (condition, positive, negative) =>
+  exprStmt(conditional(condition, positive, negative, { bare: true }), 2);
+const assignExpr = (name, value) => ({ kind: 'Assign', operator: '=', bare: true, left: named(name), right: value });
+rendered('do conditional expression statement', [nixDo(block([
+  varStmt('ready', truth),
+  varStmt('count', integer(0)),
+  conditionalStmt(named('ready'), assignExpr('count', plus(named('count'), integer(1))), assignExpr('count', integer(0))),
+  ret(named('count')),
+]))]);
+rendered('do conditional expression statement grouped condition', [nixDo(block([
+  varStmt('ready', truth),
+  varStmt('count', integer(0)),
+  conditionalStmt({ kind: 'Group', left: named('ready') }, assignExpr('count', integer(1)), assignExpr('count', integer(0))),
+  ret(named('count')),
+]))]);
+rendered('do grouped conditional expression statement control', [nixDo(block([
+  varStmt('ready', truth),
+  varStmt('count', integer(0)),
+  { kind: 'Expression', value: conditional(named('ready'), assignExpr('count', integer(1)), assignExpr('count', integer(0)), { bare: true }) },
+  ret(named('count')),
+]))]);
+rendered('do C if statement remains If', [nixDo(block([
+  varStmt('ready', truth),
+  varStmt('count', integer(0)),
+  { kind: 'If', condition: named('ready'), body: assignStmt('count', integer(1)), other: assignStmt('count', integer(0)) },
+  ret(named('count')),
+]))]);
+rendered('do indexed call statement', [nixDo(block([
+  exprStmt(apply(named('consume'), bareIndex(named('values'), named('i'))), 7),
+]))]);
+rendered('do qualified indexed call statement', [nixDo(block([
+  exprStmt(apply(named('io::write_byte'), bareIndex(named('text'), named('i'))), 2),
+]))], { imports: [{ path: 'std.io', alias: 'io' }] });
+rendered('do multi-argument call statement control', [nixDo(block([
+  exprStmt(apply(named('consume'), named('value'), named('other')), 7),
+]))]);
+rendered('do named indexed shape is Call expression', [nixDo(block([
+  exprStmt(apply(named('Count'), bareIndex(named('values'), integer(3))), 5),
+]))]);
+rendered('do named declaration with initializer remains Declaration', [nixDo(block([
+  cLocal('Named', 'value', integer(3), { typeName: 'Count' }),
+  ret(named('value')),
+]))]);
+rendered('separate signature parameter shadows type name only in body', [
+  alias('Int'),
+  nix({ kind: 'Binary', operator: '+', bare: true, left: named('Count'), right: named('b') },
+    { name: 'sum', type: 'Int', parameters: [{ name: 'Count', type: 'Named', typeName: 'Count' }, { name: 'b', type: 'Named', typeName: 'Count' }] }),
+]);
+rendered('hash comment before module', [nix(integer(42))], { leading: '# before module\n' });
+rendered('hash comments between do tokens', [nixDo(block([
+  varStmt('x', integer(40)),
+  assignStmt('x', plus(named('x'), integer(2))),
+  ret(named('x')),
+]))], { gap: '# between tokens\n' });
+rendered('hash comment CRLF trivia', [nixDo(block([
+  varStmt('x', integer(42)),
+  ret(named('x')),
+]))], { gap: '# before CRLF\r\n' });
+rendered('hash comment at EOF without newline', [nix(integer(42))], { trailing: '# final comment without newline' });
+rendered('hash inside string data', [constant({ type: 'String', body: { kind: 'Text', text: '# not a comment' } })]);
+// Review regressions (PR #63 follow-up): the while colon scan must not
+// borrow a later loop's colon, and scanning lookaheads must not clobber
+// the pending string token's decoded bytes (D2).
+rendered('do C while block body containing range loop keeps While/Block', [nixDo(block([
+  varStmt('ready', truth),
+  { kind: 'While', condition: named('ready'), body: block([
+    rangeStmt('i', integer(0), integer(3), block([assignStmt('ready', lie)])),
+  ]) },
+  ret(integer(0)),
+]))]);
+rendered('do C while empty block then var declaration (D1)', [nixDo(block([
+  { kind: 'While', condition: lie, body: block([]) },
+  varStmt('value', integer(42), { type: 'Int' }),
+  ret(named('value')),
+]))]);
+rendered('do nix while grouped multi-string application keeps decoded text (D2)', [nixDo(block([
+  nixWhileStmt(apply({ kind: 'Group', left: truth }, { kind: 'Text', text: 'ORIG' }, { kind: 'Text', text: 'CLOBBER' }),
+    block([ret(integer(1))])),
+  ret(integer(0)),
+]))]);
+rendered('do nix while grouped application continuation', [nixDo(block([
+  nixWhileStmt(apply({ kind: 'Group', left: named('f') }, integer(1)), block([])),
+]))]);
+rendered('do nix while grouped field continuation', [nixDo(block([
+  nixWhileStmt({ kind: 'Field', left: { kind: 'Group', left: named('p') }, name: 'ready', bare: true }, block([])),
+]))]);
+rendered('do nix while grouped index continuation', [nixDo(block([
+  nixWhileStmt({ kind: 'Index', left: { kind: 'Group', left: named('values') }, right: integer(0), bare: true }, block([])),
+]))]);
+rendered('do C if with block bodies', [nixDo(block([
+  varStmt('ready', truth),
+  varStmt('count', integer(0)),
+  { kind: 'If', condition: named('ready'), body: block([assignStmt('count', integer(1))]), other: block([assignStmt('count', integer(0))]) },
+  ret(named('count')),
+]))]);
+rendered('do range loop unparenthesized application bounds', [nixDo(block([
+  varStmt('total', integer(0)),
+  rangeStmt('i', apply(named('start'), integer(5)), apply(named('limit'), integer(10)), block([
+    assignStmt('total', plus(named('total'), named('i'))),
+  ])),
+  ret(named('total')),
+]))]);
+rendered('do range loop binary bounds', [nixDo(block([
+  rangeStmt('i', plus(named('lo'), integer(1)), plus(named('hi'), integer(2)), block([
+    assignStmt('total', named('i')),
+  ])),
+]))]);
+rendered('pub imperative do body', [nixDo(block([ret(named('x'))]),
+  { name: 'f', exported: true, parameters: [{ name: 'x', type: 'Int' }] })]);
+rendered('namespace imperative do body', [namespace('n', [
+  nixDo(block([ret(named('x'))]), { name: 'g', exported: true, parameters: [{ name: 'x', type: 'Int' }] }),
+])]);
+let deepDo = empty();
+for (let n = 0; n < 47; n++) deepDo = block([deepDo]);
+rendered('maximum imperative do block depth', [nixDo(deepDo)]);
+let rangeBody = empty();
+for (let n = 0; n < 23; n++) rangeBody = rangeStmt('i', integer(0), integer(1), block([rangeBody]));
+rendered('maximum nested range depth', [nixDo(block([rangeBody]))]);
+for (const [tail, error, marker, nested] of [
+  ['main:()->int;main=do{for i in 0..3:do;return 0;};', 'Statement', ';return', { statement: 'ExpectedOpen' }],
+  ['main:()->int;main=do{for i in 0..3:do return 0;};', 'Statement', 'return', { statement: 'ExpectedOpen' }],
+  ['main:()->int;main=do{while ready:do;return 0;};', 'Statement', ';return', { statement: 'ExpectedOpen' }],
+  ['main:()->int;main=do{x=1;', 'Statement', '', { statement: 'ExpectedClose' }],
+  ['main:()->int;main=do{for i in 0..3:do{x=1;', 'Statement', '', { statement: 'ExpectedClose' }],
+  ['main:()->int;main=do{}', 'ExpectedSemicolon', ''],
+  ['main:()->int;main=do{x=1;}int f(){return 0;}', 'ExpectedSemicolon', 'int f'],
+  ['main:()->int;main=do{var x;};', 'Statement', ';}', { statement: 'ExpectedInitializer' }],
+  ['main:()->int;main=do{var =1;return 0;};', 'Statement', '=1', { statement: 'ExpectedName' }],
+  ['main:()->int;main=do{var x: =1;return 0;};', 'Statement', '=1', { statement: 'ExpectedType' }],
+  ['main:()->int;main=do{var x[1];return 0;};', 'Statement', '[1]', { statement: 'ExpectedInitializer' }],
+  ['main:()->int;main=do{for i in 0 3:do{}return 0;};', 'Statement', ':do{}', { statement: 'ExpectedRange' }],
+  ['main:()->int;main=do{for i in 0..3 do{}return 0;};', 'Statement', 'do{}', { statement: 'ExpectedColon' }],
+  ['main:()->int;main=do{for i in 0..3:return 0;};', 'Statement', 'return', { statement: 'ExpectedDo' }],
+  ['main:()->int;main=do{while ready do{}return 0;};', 'Statement', 'do{}', { statement: 'ExpectedColon' }],
+  ['main:()->int;main=do{var n=0;while (n+1)<4 do{n=n+1;}return n;};', 'Statement', 'do{', { statement: 'ExpectedColon' }],
+  ['main:()->int;main=do{while ready:return 0;};', 'Statement', 'return', { statement: 'ExpectedDo' }],
+  ['int main(){var x=42;return x;}', 'Statement', 'var x', { statement: 'Expression', expression: 'ExpectedExpression' }],
+  ['int main(){for(var i=0;i<3;i++);return 0;}', 'Statement', 'var i', { statement: 'Expression', expression: 'ExpectedExpression' }],
+  ['main:()->int;main=do{if ready then count=1;return count;};', 'Statement', ';return', { statement: 'Expression', expression: 'ExpectedElse' }],
+  ['main:()->int;main=do{if ready then count=1 else count=0 return count;};', 'Statement', 'return count', { statement: 'ExpectedSemicolon' }],
+]) bad(`module m; ${tail}`, error, marker, nested);
+bad(`module m; main:()->int;main=do{${'{'.repeat(47)};`, 'Statement', ';', { statement: 'TooDeep', expression: 'TooDeep' });
+bad(`module m; main:()->int;main=do{${'for i in 0..1:do{'.repeat(24)};`, 'Statement', '0..1', { statement: 'TooDeep', expression: 'TooDeep' });
+const doArenaOverflow = rendered('imperative do statement arena overflow', [nixDo(block(Array.from({ length: 1024 }, empty)))]);
+fixtures.pop();
+let doArenaLeaf = doArenaOverflow.tree.items.body.body;
+while (doArenaLeaf.next) doArenaLeaf = doArenaLeaf.next;
+bad(doArenaOverflow.input, 'Statement', doArenaLeaf.start, { statement: 'TooManyNodes' });
+bad('#\0\nmodule m;main:()->int;main=42;', 'Header', '#', { header: 'Lexical', lexical: 'Nul', length: 2 });
+
 const helpers = `
 static int dids[parser::max_nodes]; static bool dseen[parser::max_nodes];
 static int hids[headers::max_nodes]; static bool hseen[headers::max_nodes];
 static int sids[statements::max_nodes]; static bool sseen[statements::max_nodes];
 static int eids[expressions::max_nodes]; static bool eseen[expressions::max_nodes];
 bool load(string input){lexer::reset();for(int i=0;i<input.length;i++)if(!lexer::append(input[i]))return false;return true;}
-bool invalid(int id){parser::Node n=parser::node(id);return n.kind==parser::kind::Invalid&&n.start==0&&n.length==0&&n.line==0&&n.column==0&&n.name_start==0&&n.name_length==0&&!n.exported&&n.header==-1&&n.type==-1&&n.items==-1&&n.body==-1&&n.next==-1&&!n.immutable&&!n.external&&n.array==-1&&!n.separate_signature;}
-bool check_d(int index,int kind,int start,int length,int line,int column,int ns,int nl,bool exported,int header,int type,int items,int body,int next,bool immutable,bool external,int array,bool separate){
+bool invalid(int id){parser::Node n=parser::node(id);return n.kind==parser::kind::Invalid&&n.start==0&&n.length==0&&n.line==0&&n.column==0&&n.name_start==0&&n.name_length==0&&!n.exported&&n.header==-1&&n.type==-1&&n.items==-1&&n.body==-1&&n.next==-1&&!n.immutable&&!n.external&&n.array==-1&&!n.separate_signature&&!n.imperative_body;}
+bool check_d(int index,int kind,int start,int length,int line,int column,int ns,int nl,bool exported,int header,int type,int items,int body,int next,bool immutable,bool external,int array,bool separate,bool imperative){
  int id=dids[index];if(id<0||id>=parser::node_count()||dseen[id])return false;dseen[id]=true;parser::Node n=parser::node(id);
-   if(n.kind!=kind||n.start!=start||n.length!=length||n.line!=line||n.column!=column||n.name_start!=ns||n.name_length!=nl||n.exported!=exported||n.immutable!=immutable||n.external!=external||n.separate_signature!=separate)return false;
+   if(n.kind!=kind||n.start!=start||n.length!=length||n.line!=line||n.column!=column||n.name_start!=ns||n.name_length!=nl||n.exported!=exported||n.immutable!=immutable||n.external!=external||n.separate_signature!=separate||n.imperative_body!=imperative)return false;
  if(header==-1){if(n.header!=-1)return false;}else hids[header]=n.header;
  if(type==-1){if(n.type!=-1)return false;}else eids[type]=n.type;
  if(items==-1){if(n.items!=-1)return false;}else dids[items]=n.items;
-   if(body==-1){if(n.body!=-1)return false;}else if(n.kind==parser::kind::Function&&!n.separate_signature)sids[body]=n.body;else eids[body]=n.body;
+   if(body==-1){if(n.body!=-1)return false;}else if(n.kind==parser::kind::Function&&(!n.separate_signature||n.imperative_body))sids[body]=n.body;else eids[body]=n.body;
   if(next==-1){if(n.next!=-1)return false;}else dids[next]=n.next;
   if(array==-1){if(n.array!=-1)return false;}else eids[array]=n.array;return true;
 }
@@ -1352,7 +1638,7 @@ bool check_e(int index,int kind,int op,int start,int length,int line,int column,
  for(int i=0;i<text.length;i++)if(expressions::text_byte(id,i)!=int(text[i]))return false;
  return expressions::text_byte(id,-1)==-1&&expressions::text_byte(id,text.length)==-1;
  }
-bool check_s(int index,int kind,int start,int length,int line,int column,int expression,int init,int condition,int step,int body,int other,int next,int type,int tn,int ns,int nl,bool immutable,int array,int declaration){
+bool check_s(int index,int kind,int start,int length,int line,int column,int expression,int init,int condition,int step,int body,int other,int next,int type,int tn,int ns,int nl,bool immutable,int array,int declaration,int range_start,int range_end){
  int id=sids[index];if(id<0||id>=statements::node_count()||sseen[id])return false;sseen[id]=true;statements::Node n=statements::node(id);
  if(n.kind!=kind||n.start!=start||n.length!=length||n.line!=line||n.column!=column||n.declared_type!=type||n.name_start!=ns||n.name_length!=nl||n.immutable!=immutable)return false;
  if(expression==-1){if(n.expression!=-1)return false;}else eids[expression]=n.expression;
@@ -1364,7 +1650,9 @@ bool check_s(int index,int kind,int start,int length,int line,int column,int exp
  if(next==-1){if(n.next!=-1)return false;}else sids[next]=n.next;
  if(tn==-1){if(n.type_name!=-1)return false;}else eids[tn]=n.type_name;
  if(array==-1){if(n.array!=-1)return false;}else eids[array]=n.array;
- if(declaration==-1){if(n.declaration!=-1)return false;}else sids[declaration]=n.declaration;return true;
+ if(declaration==-1){if(n.declaration!=-1)return false;}else sids[declaration]=n.declaration;
+ if(range_start==-1){if(n.range_start!=-1)return false;}else eids[range_start]=n.range_start;
+ if(range_end==-1){if(n.range_end!=-1)return false;}else eids[range_end]=n.range_end;return true;
  }`;
 function runBatch(batch) {
   const functions = [], cases = [];
@@ -1384,10 +1672,10 @@ function runBatch(batch) {
           const at = position(fixture.input, node.start), prefix = `${id},${{ d: 'parser', h: 'headers', s: 'statements', e: 'expressions' }[arena]}::kind::${node.kind}`;
           const metadata = `${node.start},${node.length},${at.line},${at.column}`;
           let args;
-          if (arena === 'd') args = `${prefix},${metadata},${node.nameStart},${node.nameLength},${node.exported},${ref('h', node.header)},${ref('e', node.type)},${ref('d', node.items)},${ref(node.kind === 'Function' && !node.separateSignature ? 's' : 'e', node.body)},${ref('d', node.next)},${node.immutable},${node.external},${ref('e', node.array)},${node.separateSignature}`;
+          if (arena === 'd') args = `${prefix},${metadata},${node.nameStart},${node.nameLength},${node.exported},${ref('h', node.header)},${ref('e', node.type)},${ref('d', node.items)},${ref(node.kind === 'Function' && (!node.separateSignature || node.imperative) ? 's' : 'e', node.body)},${ref('d', node.next)},${node.immutable},${node.external},${ref('e', node.array)},${node.separateSignature},${node.imperative}`;
           if (arena === 'h') args = `${prefix},${metadata},${[node.path, node.alias, node.items, node.next].map(n => ref('h', n)).join(',')}`;
           if (arena === 'e') args = `${prefix},expressions::op::${node.op},${metadata},${node.value},${quote(node.text)},${[node.left, node.right, node.next].map(n => ref('e', n)).join(',')}`;
-          if (arena === 's') args = `${prefix},${metadata},${[node.expression, node.init, node.condition, node.step].map(n => ref('e', n)).join(',')},${[node.body, node.other, node.next].map(n => ref('s', n)).join(',')},statements::type_kind::${node.declaredType},${ref('e', node.typeName)},${node.nameStart},${node.nameLength},${node.immutable},${ref('e', node.array)},${ref('s', node.declaration)}`;
+          if (arena === 's') args = `${prefix},${metadata},${[node.expression, node.init, node.condition, node.step].map(n => ref('e', n)).join(',')},${[node.body, node.other, node.next].map(n => ref('s', n)).join(',')},statements::type_kind::${node.declaredType},${ref('e', node.typeName)},${node.nameStart},${node.nameLength},${node.immutable},${ref('e', node.array)},${ref('s', node.declaration)},${ref('e', node.rangeStart)},${ref('e', node.rangeEnd)}`;
           tests.push(`if(!check_${arena}(${args}))return false;`);
         }
         checks[arena] += nodes.length * 2 * (fixture.passes ?? 2);
@@ -1446,7 +1734,18 @@ for (const [input, status, error] of [
   ['module m; pub int add(int a,int b){return a+b;} int main(){return let value:int=add(20,22); in value;}', 0, ''],
   ['module m; add:int->int->int;add=a:b:a+b; main:()->int;main=add 20 22;', 0, ''],
   driverBad('module m; f:()->int;g=0;', 'g=', 'function definition must match preceding signature'),
-  driverBad('module m; f:()->int;f=do {};', 'do', "'do' function bodies are not supported by this parser yet"),
+  ['module m; f:()->int;f=do {};', 0, ''],
+  ['module m; main:()->int;main=do{var x=40;var y:int=2;for i in 0..2:do{x=x+i;}while x<42:do{x++;}return x;};', 0, ''],
+  ['module m; main:()->int;main=do{var ready=true;var total=0;while (ready) total=total+1;return total;};', 0, ''],
+  ['module m; pub f:int->int;f=x:do{return x;};', 0, ''],
+  ['module m; n=namespace{pub f:int->int;f=x:do{return x;};};', 0, ''],
+  ['module m; main:()->int;main=do{var ready=true;while (ready) { for i in 0..3: do { ready=false; } } return 0;};', 0, ''],
+  ['module m; main:()->int;main=do{while (true) "ORIG" "CLOBBER" : do { return 1; } return 0;};', 0, ''],
+  ['# before module\nmodule m;main:()->int;main=42;', 0, ''],
+  ['module m;main:()->int;main=do{var x=40;# between tokens\nx=x+2;return x;};', 0, ''],
+  ['# before module\r\nmodule m;main:()->int;main=42;', 0, ''],
+  ['module m;main:()->int;main=42;# EOF without newline', 0, ''],
+  ['module m;s:string="# not a comment";', 0, ''],
   ['module m; int main(){return let var x=0; in x=unknown();}', 0, ''],
   ['module m; void main(){unknown(2147483648);}', 0, ''],
   ['module m; int main(){return if true then 42 else unknown(1/0);}', 0, ''],
@@ -1484,6 +1783,20 @@ for (const [input, status, error] of [
   driverBad('module m; int f(){return if true 1 else 0;}', '1 else', "expected 'then' after condition"),
   driverBad('module m; int f(){return if true then 1;}', ';}', "expected 'else' after conditional branch"),
   driverBad('module m; int f(){int x;}', ';}', 'local scalar declarations require an initializer'),
+  driverBad('module m; main:()->int;main=do{for i in 0..3:do;return 0;};', ';return', 'expected opening delimiter'),
+  driverBad('module m; main:()->int;main=do{x=1;', '', 'expected closing delimiter'),
+  driverBad('module m; main:()->int;main=do{}', '', "expected ';' after binding"),
+  driverBad('module m; main:()->int;main=do{var x;};', ';}', 'local scalar declarations require an initializer'),
+  driverBad('module m; main:()->int;main=do{var =1;return 0;};', '=1', 'expected variable name'),
+  driverBad('module m; main:()->int;main=do{for i in 0 3:do{}return 0;};', ':do{}', "expected '..' between range bounds"),
+  driverBad('module m; main:()->int;main=do{for i in 0..3 do{}return 0;};', 'do{}', "expected ':' after switch label"),
+  driverBad('module m; main:()->int;main=do{for i in 0..3:return 0;};', 'return', "expected 'do' after ':'"),
+  driverBad('module m; main:()->int;main=do{while ready:return 0;};', 'return', "expected 'do' after ':'"),
+  driverBad('module m; int main(){var x=42;return x;}', 'var x', 'expected expression'),
+  driverBad('module m; main:()->int;main=do{if ready then count=1;return count;};', ';return', "expected 'else' after conditional branch"),
+  driverBad('module m; main:()->int;main=do{if ready then count=1 else count=0 return count;};', 'return count', "expected ';' after statement"),
+  driverBad('#\0\nmodule m;main:()->int;main=42;', '#', 'NUL byte in source'),
+  driverBad('module m; int take(var value: int) { return value; }', 'var value', 'expected primitive or qualified type'),
   driverBad('module m; int f(const const int p){}', 'const int', 'expected primitive or qualified type'),
   driverBad('module m; int f(const int){}', ')', 'expected binding or parameter name'),
   ['module m; n=namespace{', 65, "binding:1:23: error: expected '}' after namespace declarations\n"],
@@ -1494,15 +1807,27 @@ for (const [input, status, error] of [
 
 // Stage 0 checks the same valid programs. Execution here is by Stage 0 only;
 // successful Stage 1 syntax parsing does not imply semantic acceptance.
-for (const program of [
+for (const [index, program] of [
   'add:int->int->int;add=x:y:x+y;main:()->int;main=add 20 22;',
   'n=namespace{pub add:int->int->int;add=x:y:x+y;}; int two(){return 2;} main:()->int;main=n::add (two ()) 40;',
   'text:()->string;text="*";main:()->int;main=int(text (/* trivia */)[0]);',
-]) {
+  'add:int->int->int;add=a:b:a+b;sum:int->int;sum=count:do{var total=0;for i in 0..count:do{total=total+i;}return total;};main:()->int;main=do{var total=sum 7;return add total 21;};',
+  'main:()->int;main=do{var x:int=40;x=x+2;return x;};',
+  'main:()->int;main=do{var x=40;{var x=x+2;return x;}};',
+  'main:()->int;main=do{var n=0;while n<3:do{n++;}return n+39;};',
+  'main:()->int;main=do{var n=0;while (n+1)<4:do{n++;}return n+39;};',
+  'main:()->int;main=do{var ready=true;var n=40;while (ready):do{n=n+2;ready=false;}return n;};',
+  'main:()->int;main=do{var count=41;if true then count=count+1 else count=0;return count;};',
+  'Count=alias int;static int seen=0;consume:int->void;consume=value:do{seen=seen+value;return;};main:()->int;main=do{Count values[1];values[0]=42;consume values[0];return seen;};',
+  'main:()->int;main=do{var n=0;var ready=true;while (ready) { for i in 0..3: do { n=n+1;ready=false; } }return n+39;};',
+].entries()) {
   const input = `module tests.main; ${program}`;
   writeFileSync(source, input);
   command(0, ['run', output], { input });
   command(0, ['check', source, '--manifest', manifest]);
+  const artifact = resolve(work, `stage0-${index}.lbc`);
+  command(0, ['compile', source, '--manifest', manifest, '-o', artifact]);
   command(42, ['run', source, '--manifest', manifest]);
+  command(42, ['run', artifact]);
 }
 console.log(`stage1 bindings: ${fixtures.length} fixtures, ${JSON.stringify(checks)} modeled node checks, ${batches} batches, ${commands} commands passed`);

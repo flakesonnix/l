@@ -33,7 +33,7 @@ const singles = Object.fromEntries([...('{}()[];:,.+-*/%!<>=')].map((value, inde
   'Bang', 'Less', 'Greater', 'Assign',
 ][index]]));
 const pairs = { '==': 'Equal', '!=': 'NotEqual', '<=': 'LessEqual', '>=': 'GreaterEqual',
-  '&&': 'And', '||': 'Or', '++': 'Increment', '--': 'Decrement', '::': 'Scope', '=>': 'Arrow', '->': 'ThinArrow' };
+  '&&': 'And', '||': 'Or', '++': 'Increment', '--': 'Decrement', '::': 'Scope', '=>': 'Arrow', '->': 'ThinArrow', '..': 'Range' };
 function position(source, start) {
   const prefix = source.subarray(0, start).toString('latin1');
   return { line: prefix.split('\n').length, column: start - prefix.lastIndexOf('\n') };
@@ -48,7 +48,7 @@ function model(input) {
   let at = 0;
   while (at < text.length) {
     const tail = text.slice(at);
-    const trivia = /^(?:[ \t\r\n]+|\/\/[^\n\0]*|\/\*(?:(?!\*\/|\0)[\s\S])*\*\/)/.exec(tail);
+    const trivia = /^(?:[ \t\r\n]+|\/\/[^\n\0]*|#[^\n\0]*|\/\*(?:(?!\*\/|\0)[\s\S])*\*\/)/.exec(tail);
     if (trivia) { at += trivia[0].length; continue; }
     const name = /^[A-Za-z_][A-Za-z_0-9]*/.exec(tail);
     const integer = /^[0-9]+/.exec(tail);
@@ -98,6 +98,18 @@ good('numbers', '0 00 00017 2147483647 2147483648 -2147483648 0002147483648 12.3
 good('strings', '"" "hello" "\\n\\r\\t\\0\\\\\\\"" "\\x00\\x7f\\x80\\xFF\\xAa\\xaA"');
 good('all decoded byte values', `"${Array.from({ length: 256 }, (_, value) => `\\x${value.toString(16).padStart(2, '0')}`).join('')}"`);
 good('comments', '/* outer /* not nested */name //tail\r\n/*\n\r\t*/ int');
+good('hash comment', '# comment\nname');
+good('hash comment CRLF', '# comment\r\nname');
+good('hash comment at EOF', 'name # tail');
+good('hash comment empty at EOF', '#');
+good('hash inside string', '"# not a comment"');
+good('range operator', 'a..b');
+good('range integers', '1..3');
+good('range then dot', 'a...b');
+good('spaced dots', 'a. .b');
+good('range at EOF', '..');
+bad('hash comment NUL', '#\0\nname', 'Nul', 2);
+bad('hash comment NUL after name', 'name #\0', 'Nul', 2, 5, [token(bytes('name #\0'), 'Name', 0, 4)]);
 for (const [input, error, length] of [
   ['2147483649', 'IntegerRange', 10], ['999999999999999999', 'IntegerRange', 10],
   ['21474836480', 'IntegerRange', 11], ['12name', 'IntegerSuffix', 2],
@@ -115,7 +127,7 @@ bad('multiline location', ' \r\n\t/*missing', 'UnterminatedComment', 9, 4);
 for (let value = 0; value < 256; ++value) {
   const one = Buffer.from([value]);
   if (value === 34) bad('lone quote', one, 'UnterminatedString', 1);
-  else if (/[A-Za-z_0-9 \t\r\n]/.test(one.toString('latin1')) || singles[String.fromCharCode(value)]) good(`byte ${value}`, one);
+  else if (/[A-Za-z_0-9 \t\r\n]/.test(one.toString('latin1')) || singles[String.fromCharCode(value)] || value === 35) good(`byte ${value}`, one);
   else bad(`byte ${value}`, one, value === 0 ? 'Nul' : 'UnsupportedCharacter', 1);
   const string = Buffer.from([34, value, 34]);
   if (value === 34) bad('quote ends string', string, 'UnterminatedString', 1, 2, [token(string, 'Text', 0, 2)]);

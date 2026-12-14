@@ -20,6 +20,7 @@ namespace kind {
     pub const int Case = 11;
     pub const int Default = 12;
     pub const int Declaration = 13;
+    pub const int RangeFor = 14;
 }
 namespace type_kind {
     pub const int Invalid = 0;
@@ -33,7 +34,8 @@ namespace type_kind {
 }
 pub enum Error { None, Expression, ExpectedOpen, ExpectedClose, ExpectedSemicolon,
                  ExpectedColon, ExpectedLabel, UnexpectedLabel, TrailingInput, TooDeep, TooManyNodes,
-                 ExpectedType, ExpectedName, ExpectedInitializer, ArrayInitializer };
+                 ExpectedType, ExpectedName, ExpectedInitializer, ArrayInitializer,
+                 ExpectedDo, ExpectedRange, ExpectedIn };
 pub struct Diagnostic {
     Error kind;
     expressions::Error expression;
@@ -63,6 +65,8 @@ pub struct Node {
     bool immutable;
     int array;
     int declaration;
+    int range_start;
+    int range_end;
 };
 struct Head { int expression; int declaration; };
 
@@ -85,6 +89,9 @@ static int name_lengths[max_nodes];
 static bool immutables[max_nodes];
 static int arrays[max_nodes];
 static int declarations[max_nodes];
+static int range_starts[max_nodes];
+static int range_ends[max_nodes];
+static bool nix_mode = false;
 static int used = 0;
 static Error failure = Error::None;
 static expressions::Error expression_failure = expressions::Error::None;
@@ -161,6 +168,8 @@ int make_node(int kind, lexer::Token token) {
     immutables[id] = false;
     arrays[id] = -1;
     declarations[id] = -1;
+    range_starts[id] = -1;
+    range_ends[id] = -1;
     return id;
 }
 int condition() {
@@ -209,10 +218,44 @@ int declaration(lexer::Token start, bool immutable, int type, int type_name) {
     return result;
 }
 
+int var_declaration(lexer::Token start) {
+    take(lexer::Kind::Var);
+    lexer::Token name = current();
+    expect(lexer::Kind::Name, Error::ExpectedName);
+    int declared_type = type_kind::Auto;
+    int type_name = -1;
+    if (take(lexer::Kind::Colon)) {
+        lexer::Token type_token = current();
+        int primitive_type = primitive(type_token.kind);
+        if (primitive_type != type_kind::Invalid) {
+            declared_type = primitive_type;
+            take(type_token.kind);
+        } else if (type_token.kind == lexer::Kind::Name) {
+            type_name = expressions::parse_name();
+            ok();
+            declared_type = type_kind::Named;
+        } else reject(Error::ExpectedType, current());
+    }
+    expect(lexer::Kind::Assign, Error::ExpectedInitializer);
+    int initial = value();
+    expect(lexer::Kind::Semicolon, Error::ExpectedSemicolon);
+    int result = make_node(kind::Declaration, start);
+    if (result != -1) {
+        declared_types[result] = declared_type;
+        type_names[result] = type_name;
+        name_starts[result] = name.start;
+        name_lengths[result] = name.length;
+        immutables[result] = false;
+        values[result] = initial;
+    }
+    return result;
+}
+
 // Consume one semicolon-terminated declaration or expression without backtracking.
 Head simple() {
     if (!ok()) return Head{-1, -1};
     lexer::Token start = current();
+    if (nix_mode && at(lexer::Kind::Var)) return Head{-1, var_declaration(start)};
     bool immutable = take(lexer::Kind::Const);
     lexer::Token type_token = current();
     int type = primitive(type_token.kind);
@@ -229,7 +272,17 @@ Head simple() {
     if (type_token.kind == lexer::Kind::Name) {
         int name = expressions::parse_name();
         if (!ok()) return Head{-1, -1};
-        if (immutable || at(lexer::Kind::Name)) {
+        if (immutable) {
+            return Head{-1, declaration(start, immutable, type_kind::Named, name)};
+        }
+        if (at(lexer::Kind::Name)) {
+            // exact `Name name[index];` shape is represented as a Call tree; semantic phase reinterprets it as an array declaration when the head names a type (Stage0 indexed_statement parity).
+            if (nix_mode && !lexer::followed_by_kind(lexer::Kind::Assign)) {
+                int result = expressions::parse_from_name(name, type_token);
+                ok();
+                expect(lexer::Kind::Semicolon, Error::ExpectedSemicolon);
+                return Head{result, -1};
+            }
             return Head{-1, declaration(start, immutable, type_kind::Named, name)};
         }
         int result = expressions::parse_from_name(name, type_token);
@@ -241,6 +294,22 @@ Head simple() {
     int result = value();
     expect(lexer::Kind::Semicolon, Error::ExpectedSemicolon);
     return Head{result, -1};
+}
+
+int do_body() {
+    if (expressions::starts_do_block()) {
+        take(lexer::Kind::Name);
+        return statement();
+    }
+    lexer::Token token = current();
+    if (token.kind == lexer::Kind::Name && token.length == 2 &&
+        lexer::source_byte(token.start) == 100 && lexer::source_byte(token.start + 1) == 111) {
+        take(lexer::Kind::Name);
+        expect(lexer::Kind::LeftBrace, Error::ExpectedOpen);
+        return -1;
+    }
+    reject(Error::ExpectedDo, current());
+    return -1;
 }
 
 int statement() {
@@ -259,6 +328,10 @@ int statement() {
             else nexts[last] = child;
             last = child;
         }
+    } else if (nix_mode && at(lexer::Kind::If) && lexer::if_expression_ahead()) {
+        Head head = simple();
+        result = make_node(kind::Expression, token);
+        if (result != -1) values[result] = head.expression;
     } else if (take(lexer::Kind::If)) {
         int test = condition();
         int yes = statement();
@@ -267,26 +340,77 @@ int statement() {
         result = make_node(kind::If, token);
         if (result != -1) { conditions[result] = test; bodies[result] = yes; others[result] = no; }
     } else if (take(lexer::Kind::While)) {
-        int test = condition();
-        int body = statement();
+        int test = -1;
+        int body = -1;
+        if (nix_mode && at(lexer::Kind::LeftParen)) {
+            test = condition();
+            if (at(lexer::Kind::Colon)) {
+                take(lexer::Kind::Colon);
+                body = do_body();
+            } else if ((expressions::has_infix_or_postfix() &&
+                        !at(lexer::Kind::Plus) && !at(lexer::Kind::Minus)) ||
+                       (at(lexer::Kind::LeftBrace) && lexer::while_brace_continues())) {
+                test = expressions::parse_continuation(test);
+                expect(lexer::Kind::Colon, Error::ExpectedColon);
+                body = do_body();
+            } else if ((expressions::starts_application_argument() ||
+                        at(lexer::Kind::Plus) || at(lexer::Kind::Minus)) &&
+                       lexer::colon_before_semicolon()) {
+                test = expressions::parse_continuation(test);
+                expect(lexer::Kind::Colon, Error::ExpectedColon);
+                body = do_body();
+            } else body = statement();
+        } else if (nix_mode) {
+            test = value();
+            expect(lexer::Kind::Colon, Error::ExpectedColon);
+            body = do_body();
+        } else {
+            test = condition();
+            body = statement();
+        }
         result = make_node(kind::While, token);
         if (result != -1) { conditions[result] = test; bodies[result] = body; }
     } else if (take(lexer::Kind::For)) {
-        expect(lexer::Kind::LeftParen, Error::ExpectedOpen);
-        Head init = Head{-1, -1};
-        int test = -1;
-        int step = -1;
-        if (!take(lexer::Kind::Semicolon)) init = simple();
-        if (!take(lexer::Kind::Semicolon)) { test = value(); expect(lexer::Kind::Semicolon, Error::ExpectedSemicolon); }
-        if (!take(lexer::Kind::RightParen)) { step = value(); expect(lexer::Kind::RightParen, Error::ExpectedClose); }
-        int body = statement();
-        result = make_node(kind::For, token);
-        if (result != -1) {
-            inits[result] = init.expression;
-            declarations[result] = init.declaration;
-            conditions[result] = test;
-            steps[result] = step;
-            bodies[result] = body;
+        if (nix_mode && at(lexer::Kind::Name) && lexer::followed_by_kind(lexer::Kind::In)) {
+            lexer::Token var_token = current();
+            expect(lexer::Kind::Name, Error::ExpectedName);
+            expect(lexer::Kind::In, Error::ExpectedIn);
+            int range_start = value();
+            expect(lexer::Kind::Range, Error::ExpectedRange);
+            int range_end = value();
+            expect(lexer::Kind::Colon, Error::ExpectedColon);
+            int range_body = do_body();
+            int counter = make_node(kind::Declaration, var_token);
+            if (counter != -1) {
+                declared_types[counter] = type_kind::Int;
+                name_starts[counter] = var_token.start;
+                name_lengths[counter] = var_token.length;
+                values[counter] = -1;
+            }
+            result = make_node(kind::RangeFor, token);
+            if (result != -1) {
+                declarations[result] = counter;
+                range_starts[result] = range_start;
+                range_ends[result] = range_end;
+                bodies[result] = range_body;
+            }
+        } else {
+            expect(lexer::Kind::LeftParen, Error::ExpectedOpen);
+            Head init = Head{-1, -1};
+            int test = -1;
+            int step = -1;
+            if (!take(lexer::Kind::Semicolon)) init = simple();
+            if (!take(lexer::Kind::Semicolon)) { test = value(); expect(lexer::Kind::Semicolon, Error::ExpectedSemicolon); }
+            if (!take(lexer::Kind::RightParen)) { step = value(); expect(lexer::Kind::RightParen, Error::ExpectedClose); }
+            int body = statement();
+            result = make_node(kind::For, token);
+            if (result != -1) {
+                inits[result] = init.expression;
+                declarations[result] = init.declaration;
+                conditions[result] = test;
+                steps[result] = step;
+                bodies[result] = body;
+            }
         }
     } else if (take(lexer::Kind::Return)) {
         int expression = -1;
@@ -347,6 +471,7 @@ int statement() {
 // Streaming callers own rollback and must retain the shared expression cursor.
 pub void begin() {
     used = 0;
+    nix_mode = false;
     failure = Error::None;
     expression_failure = expressions::Error::None;
     lexical_failure = lexer::Error::None;
@@ -357,7 +482,16 @@ pub void begin() {
     expressions::begin();
 }
 pub int parse_next() { return statement(); }
-pub void discard() { used = 0; expressions::discard(); }
+pub int parse_nix_do() {
+    nix_mode = true;
+    expressions::set_nix_calls(true);
+    take(lexer::Kind::Name);
+    int result = statement();
+    nix_mode = false;
+    expressions::set_nix_calls(false);
+    return result;
+}
+pub void discard() { used = 0; nix_mode = false; expressions::discard(); }
 pub int parse() {
     begin();
     int root = parse_next();
@@ -368,10 +502,10 @@ pub int parse() {
 pub int node_count() { return used; }
 pub Node node(int id) {
     if (id < 0 || id >= used) return Node{kind::Invalid, 0, 0, 0, 0, -1, -1, -1, -1, -1, -1, -1,
-        type_kind::Invalid, -1, 0, 0, false, -1, -1};
+        type_kind::Invalid, -1, 0, 0, false, -1, -1, -1, -1};
     return Node{kinds[id], starts[id], lengths[id], lines[id], columns[id], values[id],
                 inits[id], conditions[id], steps[id], bodies[id], others[id], nexts[id],
-                declared_types[id], type_names[id], name_starts[id], name_lengths[id], immutables[id], arrays[id], declarations[id]};
+                declared_types[id], type_names[id], name_starts[id], name_lengths[id], immutables[id], arrays[id], declarations[id], range_starts[id], range_ends[id]};
 }
 pub Diagnostic diagnostic() {
     return Diagnostic{failure, expression_failure, lexical_failure, failure_start, failure_length, failure_line, failure_column};
@@ -393,6 +527,9 @@ pub string error_message(Error error) {
         case Error::ExpectedName: return "expected variable name";
         case Error::ExpectedInitializer: return "local scalar declarations require an initializer";
         case Error::ArrayInitializer: return "arrays initialize to zero and cannot have an initializer";
+        case Error::ExpectedDo: return "expected 'do' after ':'";
+        case Error::ExpectedRange: return "expected '..' between range bounds";
+        case Error::ExpectedIn: return "expected 'in' after range loop variable";
         default: return "unknown statement error";
     }
 }

@@ -165,6 +165,13 @@ Type type() {
         return Type{primitive, -1};
     }
     if (at.kind == lexer::Kind::Name) {
+        // Legacy token mapping also surfaces the keyword `var` here; Stage 0
+        // rejects it as a type/parameter name (PR #56 isolation).
+        if (at.length == 3 && lexer::source_byte(at.start) == 118 &&
+            lexer::source_byte(at.start + 1) == 97 && lexer::source_byte(at.start + 2) == 114) {
+            reject(Error::ExpectedType, at);
+            return Type{statements::type_kind::Invalid, -1};
+        }
         int name = expressions::parse_name();
         ok();
         return Type{statements::type_kind::Named, name};

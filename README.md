@@ -302,13 +302,15 @@ a Nix-style helper with a bounded `for` loop and returns 42:
 ./build/l run build/functions.lbc                # Exit code 42
 ```
 
-The L-written Stage 1 drivers do **not** parse these new signatures, colon
-parameters, application, `do` bodies, name-first local declarations, range loops
-or Nix-style `while` yet. Their older C-style contracts below
-are unchanged. This extension builds on the aggregate-expression slice, not on a
-new backend or a self-hosted compiler.
-Their older L-written tokenizers still use C comments; this Stage 0 extension
-does not add `#` comments to those standalone drivers.
+The L-written Stage 1 binding driver now records these signatures, colon
+parameters, application, `do` bodies, name-first `var` locals, range loops,
+Nix-style `while`, hash comments, conditional-expression statements and
+indexed calls syntactically. It still does not resolve names, check types,
+evaluate or generate code for them, and the older L-written drivers keep
+their C-style contracts apart from comments. This extension builds on the
+aggregate-expression slice, not on a new backend or a self-hosted compiler.
+The shared Stage 1 lexer now also skips `#` line comments as trivia for
+all drivers; their other contracts are unchanged.
 
 #### Local values and conditionals
 
@@ -549,8 +551,10 @@ still does not check condition or branch types, select a branch, or execute
 either branch. Parentheses delimit a
 conditional when an operator should apply outside its full `else` expression.
 C statement `if (condition) statement else statement` is separate and may omit
-`else`. At statement start, `if` selects that C form; parenthesize a Nix conditional
-used as a discarded expression statement.
+`else`. Outside a `do` body, statement-start `if` selects that C form, so
+parenthesize a Nix conditional used as a discarded expression statement
+there; inside a `do` body the binding driver also accepts the bare
+conditional-expression statement.
 
 Records use name-first declarations and explicitly named literals:
 

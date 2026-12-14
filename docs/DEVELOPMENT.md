@@ -18,10 +18,26 @@ functions keep their original grammar; new bodies use Nix-style calls to either
 kind. Inside `do`, `var name[: Type] = expr;` and `for (var ...)` are name-first
 spellings of the existing mutable local declaration. `for i in a..b: do { ... }`
 is a half-open int range desugared into the same counting-loop AST, and
-`while cond: do { ... }` is the Nix spelling of the existing condition loop. The semantic checker,
-backend and L-written parser sources are unchanged. The goal is Nix-based
-surface syntax with loops/mutation, not lazy evaluation, currying or a second
-compiler.
+`while cond: do { ... }` is the Nix spelling of the existing condition loop. The
+semantic checker and backend are unchanged by that slice. The L-written
+binding parser now records the same forms syntax-only, with no name
+resolution, type checking, lowering or code generation. The goal is
+Nix-based surface syntax with loops/mutation, not lazy evaluation,
+currying or a second compiler.
+
+Stage 1 now follows Stage 0 on three smaller points. Its lexer skips
+`#` line comments as trivia (LF/CRLF/EOF-terminated, NUL invalid,
+strings unaffected). In `do` bodies its binding parser records
+`if cond then expr else expr;` as a discarded-result expression
+statement, decided by token-only lookahead with no speculative AST,
+and `consume values[i];` as a `Call` tree. In `do` bodies (`nix_mode`),
+a non-`const` named array declaration (`Name name[index];`) therefore
+parses as a call whenever the second name is not followed by `=`, until
+later semantic reinterpretation; `Name name = expr;` — and any `const`
+named declaration — stays a `Declaration` node. All three remain
+syntax-only in Stage 1:
+no resolution, checking, evaluation or execution, and the C-style
+`if` is unchanged.
 
 The important bits have not changed: static types, eager left-to-right evaluation,
 explicit manifests, [module rules](../spec/module-system-v0.1.1.md), and bytecode
@@ -73,13 +89,14 @@ fuzz diagnostics and generated inputs go to `build/fuzz.log`. Arbitrary bytecode
 mutants and possibly cyclic verifier graphs are checked, never executed. Programs
 that do run have independently known results, traps or resource-limit expectations.
 
-The three main places to look when adding a regression test are:
+The main places to look when adding a regression test are:
 
 | Suite | What it gives you |
 | --- | --- |
 | `tests/replacement.mjs` | Real CLI checks, source/bytecode agreement, exact types, scopes, diagnostics, visibility, deterministic output and rejection without clobbering an existing file. |
 | `tests/modules.mjs` | Cross-package DAGs, import/root reordering, shared nominal/storage identity and independent BigInt models. |
 | `tests/fuzz.c` | Full-width value/effect models, lexical cells, selected branches, copies, traps, cleanup and successful retries. |
+| `tests/stage1-bindings.mjs` | Syntax-only L parser trees for `do` bodies, `var` locals (the `for`-initializer fixture is inferred-only), `RangeFor`, Nix `while`, conditional-expression statements, indexed calls and `#` comments (a `{` after a grouped condition uses the first-matching-`}`/following-token gate): fields, links, spans, replay and rollback, without executing input. |
 
 Keep the oracle separate from the compiler. Constants use host-side arithmetic;
 scalar expressions track bytes, string content IDs and enum payloads; record
@@ -165,8 +182,9 @@ They cover both body styles, LF/CRLF, string hashes, misleading punctuation and
 comment payload bytes. Sixteen rejection/cleanup/recompile cycles and trap recovery
 retain lexer safety and fresh execution state. Typed-function DAGs also run with
 comments before headers, between qualified names/calls and at EOF in both orders,
-without changing the independent oracle or adding storage/types. The L-written
-tokenizers keep their older comment contract; coverage remains Stage 0 C only.
+without changing the independent oracle or adding storage/types. The
+L-written lexer now skips hash comments the same way; coverage
+remains Stage 0 C only.
 Signature-scope models add 128 bounded alias/namespace/record/enum/string/byte/bool
 programs, 16 rejection/cleanup/recompile cycles and source/serialized trap recovery.
 Separate Nix signatures resolve without the later definition's parameter names;
@@ -306,6 +324,9 @@ bytes, including NUL and values above 127; they do not perform text conversion.
 | Name-first local `var` bindings | 1.9 | Contextual `var name[: Type] = expr;` locals and `for` initializers in Nix bodies reuse existing mutable declaration slots/scopes; no new readonly statement or runtime behavior. |
 | Half-open range loops | 1.9 | `for i in a..b: do { ... }` desugars to two evaluated int bounds plus the existing counting loop; no iterator, lazy sequence, step expression or new runtime type. |
 | Nix-style condition loops | 1.9 | `while cond: do { ... }` reuses the existing condition-loop AST and scope; C `while(cond)` remains valid in both body styles. |
+| Hash line comments | 1.9 | `#` to LF/CRLF/EOF is lexer trivia in Stage 0 and Stage 1; NUL invalid, strings unaffected; no token, runtime or artifact change. |
+| Conditional-expression statements | 1.9 | In Nix `do` bodies, `if cond then expr else expr;` reuses the conditional-expression tree as a discarded-result statement; token-only lookahead, no speculative AST; C-style `if` unchanged. |
+| Indexed-call statements | 1.9 | In `do` bodies (`nix_mode`), a non-`const` `Name name[index];` whose second name is not followed by `=` is one shared `Call` tree later read as a declaration or a direct call; `Name name = expr;` and `const` named declarations unchanged; no new AST kind or artifact change. |
 
 The version table is history, not a list of formats the loader still accepts.
 Only the exact current version loads, even when a program does not use the newest

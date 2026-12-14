@@ -14,17 +14,26 @@ semantic checker, code generator or complete compiler.
 Unless a section says replacement syntax, it describes **legacy bootstrap syntax**.
 The implementation sources still use that spelling. The L replacement driver
 keeps C-style functions/control flow and adds selected Nix-inspired bindings and
-expressions. The superseded `=>` definitions are out; name-first records, aliases,
+expressions, including syntax-only `do` bodies with `var` locals and Nix loops.
+The superseded `=>` definitions are out; name-first records, aliases,
 namespaces and enums are in. C-style structs remain the second aggregate spelling.
 This is a source migration in progress, not two permanent user grammars.
 
 The C compiler and the replacement binding driver accept typed Nix-style
 expression-bodied functions and application:
 `add : int -> int -> int; add = a: b: a + b;`, called as `add 20 22`.
-These are complete direct calls, not curried functions or closures. The C
-compiler also supports `do { ... }` function bodies, name-first `var` locals,
-half-open `for i in a..b: do { ... }` ranges and `while cond: do { ... }` loops.
-Those imperative forms are not yet supported by the L-written driver.
+These are complete direct calls, not curried functions or closures. Keep
+three categories separate for the imperative forms below:
+
+- **Stage 0-supported:** the C compiler executes `do { ... }` bodies,
+  name-first `var` locals, half-open `for i in a..b: do { ... }` ranges and
+  `while cond: do { ... }` loops.
+- **Stage 1-recognized:** the binding driver records those forms
+  syntactically, under the contracts below.
+- **Not implemented by Stage 1:** name resolution, type checking,
+  evaluation, lowering and code generation for them. The range bounds are
+  intended to be evaluated once, left to right, and iterated half-open;
+  that is future lowering/semantics, not parser behavior.
 
 The executable stack through **#37 is already merged** at `e2ca42a3`, but that work
 is in the **C frontend**, not these L modules:
@@ -42,7 +51,9 @@ nominal enums and named-field value records. Record values run in written field
 order. Value expressions accept int/bool/byte/string/enums and records/structs, not void or
 whole-array results, and remain runtime-only. Aggregates use existing by-value
 slots and branch temporaries, not references to lexical cells. This extends the
-merged #37 snapshot; it does not change the L parser contracts below.
+merged #37 snapshot. The L parser contracts below were later extended by
+PR #62 (separate-signature expression bodies) and by this slice (`do`
+bodies, `var` locals, range loops and Nix-style `while`).
 Aggregate globals, aggregate arrays and nested aggregate fields are still
 unsupported. The [executable contract](../../README.md#first-executable-replacement-subset)
 has the details; this file documents how the parsers record syntax.
@@ -180,9 +191,16 @@ for signatures. `=>` remains lexable for diagnostics/models, but is not part of
 replacement syntax. Legacy parser cursors temporarily expose those six keywords as names
 to keep existing bootstrap inputs usable; the replacement parser reserves them
 in both headers and bodies. This compatibility is migration scaffolding, not a
-permanent second source grammar. Comments are non-nesting and may contain high bytes, but not NUL.
-Raw string contents must be printable ASCII; escapes preserve all 256 byte values.
-Error kinds are internal diagnostics, not a serialized token or compiler-artifact
+permanent second source grammar. Comments are non-nesting and may
+contain high bytes, but not NUL. A `#` line comment is trivia like
+`//`: it runs to the next LF (in CRLF, the CR is consumed as comment
+content before that LF) or to EOF, and a NUL inside it is invalid,
+as in the other comment forms. `#` inside a string literal is string
+content, not the start of a comment: trivia is skipped only between
+tokens. This matches Stage 0's spelling; Stage 1 now skips the same
+trivia and emits no token for it. Raw string contents must be
+printable ASCII; escapes preserve all 256 byte values. Error kinds
+are internal diagnostics, not a serialized token or compiler-artifact
 format.
 
 ## Current expression parser contract
@@ -259,6 +277,10 @@ enough to tell you which one to index; follow the field's contract:
   switch's first label, or a label's first child. `other` is an if's else branch.
 - `next` links block/label-body siblings or switch labels. Empty case chaining
   and fallthrough structure are preserved, without executing dispatch.
+- Replacement/`do`-body parsing additionally produces `RangeFor` nodes (see
+  the binding-file contract below): `declaration` is its counter
+  `Declaration`, `range_start`/`range_end` are expression-arena bound IDs, and
+  `body` is its block. Legacy statement parsing does not produce them.
 
 Nodes have an integer `kind` tag and the associated opening/keyword token's
 start/length/line/column; expression statements refer to their first token.
@@ -295,10 +317,14 @@ A `Declaration` node keeps the original fields and additionally records:
 - `expression`: the scalar initializer, or -1 for an array.
 - `array`: the length expression, or -1 for a scalar.
 
-Its associated token is the leading `const` or type token. Non-declaration nodes
+For legacy/C declarations its associated token is the leading `const` or
+type token; a `var` declaration uses the `var` token, and a `RangeFor`
+counter `Declaration` uses the counter name token. Non-declaration nodes
 have zero name metadata, false `immutable`, and absent `type_name`/`array` links.
-The `declaration` link is only used by a `For` node. Type references and array
-lengths also consume expression-arena nodes and participate in whole-parse rollback.
+The `declaration` link is used by `For` nodes (including `var` initializers
+in replacement/`do`-body parsing) and by `RangeFor` counter declarations.
+Type references and array lengths also consume expression-arena nodes and
+participate in whole-parse rollback.
 
 Types, inference, visibility, duplicate bindings, constant array lengths, element
 restrictions and readonly writes are **not checked**. For example,
@@ -544,6 +570,159 @@ the application is grouped or was a zero-argument call. There is no comma
 separator in application. C-style bodies and initializers keep `f(...)`.
 Arity at call sites, name resolution and types are not checked by this driver.
 
+### Imperative `do` bodies and name-first `var` locals
+
+A separate-signature definition may use an imperative body instead of an
+expression body. Its colon parameters are followed by `do` and a block, and
+the definition ends with `;`:
+
+```text
+pub count: int -> int;
+count = n: do {
+  var total: int = 0;
+  for (var i = 0; i < n; i++) {
+    total = total + i;
+  }
+  return total;
+};
+```
+
+`do` is recognized only as a definition body or after `:` in a Nix-loop
+body (`do_body`); it is not a general block expression. The block uses the
+existing statement grammar in replacement-expression mode, plus the `var`
+locals and Nix loops below. A
+`Function` node keeps `separate_signature` true and adds `imperative_body`
+true; its `body` link is then a **statement-arena** block. An expression-
+bodied Nix definition has `imperative_body` false and an expression-arena
+`body`. C-style definitions have both flags false and a statement-arena
+`body`. Stage 0 executes these bodies; this parser does not.
+
+Inside a `do` body, a statement (or `for` initializer) may use the
+name-first local form `var name = expression;` (inferred) or
+`var name: Type = expression;` (annotated). It is recorded as the existing
+`Declaration` node: `declared_type` is `Auto` when no type is written, or
+the written type's tag (with a `type_name` chain for a named type);
+`expression` holds the required initializer, `array` is -1, and
+`immutable` is false. Only the scalar form is added: no array-length form.
+In a C-style header, `for (var i = 0; condition; step)`, the `For` node's
+`declaration` link holds that node and `init` stays -1, as for other
+declaration initializers. This is distinct from `var` in a `let` binding.
+The form is not added to C-style bodies or parameter lists, and inference,
+scope and mutability are not checked here.
+
+### Range loops
+
+Inside a `do` body, `for name in start..end: do { statements }` is recorded
+as the new statement kind `RangeFor` in the statement arena. The counter is
+a single identifier; there is no written type or step expression in this
+form. The `do` block is required, even when empty. Its node fields are:
+
+- `declaration`: the statement-arena `Declaration` node for the counter,
+  recording its name span with `declared_type` `Int` and no initializer.
+  The bounds are not stored on that node.
+- `range_start` / `range_end`: expression-arena IDs of the start and end
+  expressions, split by the `..` token.
+- `body`: the **statement-arena** block after `do`.
+
+Other links are absent (-1), apart from the usual sibling `next` link. The
+associated token is `for`. Stage 1 does not lower or run the loop: bounds
+are not evaluated (once, left to right, before the counter is bound),
+half-open iteration `start <= counter < end` is not performed, and the
+counter's scope, mutation, `break` and `continue` are not implemented.
+Those remain future lowering/semantics matching Stage 0.
+
+### Nix-style `while` loops
+
+Inside a `do` body, `while condition: do { statements }` and the grouped
+spelling `while (condition): do { statements }` reuse the existing
+`While` node: `condition` holds the condition expression ID and `body`
+holds the statement-arena block after `do`. The block is required, even
+when empty. A group may also be the left operand of a longer condition,
+as in `while (n + 1) < 4: do { ... }`.
+
+For an ungrouped condition, the parser reads one full expression and then
+requires `: do { ... }`. For a grouped condition, a `:` right after the
+group selects the Nix form. Otherwise a non-`+`/`-` infix or postfix token
+extends the condition unconditionally (no scan) and then requires that
+colon. The two remaining ambiguous openings are decided by token-only
+lookahead with no speculative AST allocation, restoring the scanner state
+including a snapshot of any pending decoded text:
+
+- `{` after the group: `lexer::while_brace_continues` skips the balanced
+  brace group to its first matching `}` and gates on the following token
+  (a colon, a field/index/postfix tail, or an operator including `=`).
+  Only then does it seek a top-level `:` before a top-level `;`, EOF, an
+  invalid token, or an unmatched closing delimiter, tracking
+  `()`/`[]`/`{}` nesting and `let`/`in` bindings. With no gate or no such
+  colon the brace group is a plain C block, so it cannot borrow a later
+  loop's colon.
+- An application argument or `+`/`-` after the group:
+  `lexer::colon_before_semicolon` seeks a top-level `:` under the same
+  tracking and stop rules.
+
+With no continuation and no scanned colon, the legacy C form is unchanged:
+a parenthesized condition followed by any statement, so
+`while (condition) { ... }` stays a C-style block. C-style `while` remains
+valid in both body styles. This parser does not check that the condition
+is bool, re-evaluate it, or execute the body.
+
+### Conditional expression statements
+
+Inside a `do` body, `if cond then expr else expr;` may be used as a
+statement. It is recorded as an ordinary `Expression` statement whose
+expression is the conditional-expression tree (`Conditional` over
+`Branches`); the result is discarded, and the trailing `;` is
+required. The `else` branch is mandatory, unlike C-style `if`.
+
+Statement-start `if` is ambiguous with C-style `if (cond) stmt`, so
+in a `do` body the parser first asks the lexer token-only lookahead
+`lexer::if_expression_ahead` whether this is the expression form. The
+lookahead scans tokens only, restores the scanner state (including a
+snapshot of any pending decoded text), and builds no speculative statement
+or expression nodes; the selected form is then parsed once. Outside a
+`do` body nothing changes:
+statement-start `if` still selects C-style syntax there.
+
+Stage 0 supports and executes this form, evaluating the condition
+once, running only the selected branch, and discarding its result.
+Stage 1 does none of that: it does not check that the condition is
+bool or that the branches match, does not evaluate either branch,
+and does not implement the discard. Both branch trees are retained,
+so `if 1 then "wrong" else false;` is syntax-valid here, as with
+conditional expressions in other positions.
+
+### Indexed call statements and named arrays
+
+In a `do` body, `consume values[i];` is an `Expression` statement
+holding an ordinary Nix-mode application `Call` tree: `left` is the
+callee `consume`, and `right` is its single argument, the index
+expression `values[i]`. There is no parenthesis or comma form here;
+application syntax is the existing one.
+
+That exact single-argument shape is also how a named-type array
+declaration is written: `Name name[index];`. Plainly, the gate is wider
+than that shape: in a `do` body a non-`const` `Name name...` statement
+takes the Call path whenever the token after the second name is not
+`=`, with no index check. So `Buffer values[32];` parses as a `Call`
+at syntax level, not as a `Declaration` node, and so does a bare
+`Buffer values;`. Stage 0 parity: the later semantic phase reinterprets
+that shared shape, as a declaration when the first name resolves to a
+type or as a direct call when it resolves to a function. Stage 1
+performs no such reinterpretation: no name resolution, arity check,
+array allocation, or length/type check. An `=` immediately after the
+second name (`Name name = expr;`) is a different shape and remains a
+`Declaration` node, as before, as does a `const` named declaration (the
+immutable branch runs first). Primitive-keyword arrays such as
+`int values[32];` are likewise unchanged `Declaration` nodes. A named
+array with `=` after its bracket (`Buffer values[32] = expr;`) takes
+the Call path instead.
+
+Stage 1 implements none of the semantics of these forms: no name
+resolution (including no declaration-versus-call reinterpretation
+of the indexed shape), type/inference checks, evaluation, loop
+lowering or code generation. Expression-bodied functions and all
+legacy C-style syntax above are unchanged.
+
 C-style bodies compose the existing statement parser in replacement-expression
 mode: blocks, `if`/optional `else`, `while`, `for`, `switch`/`case`/`default`,
 `break`, `continue`, bare/value `return`, expression statements and C-style local
@@ -553,10 +732,13 @@ zero-initialized syntax and reject explicit initializers. Types, lengths, readon
 writes, return flow and control-flow contexts are not checked. This is not full C,
 and does not introduce pointers, implicit conversions or unspecified argument order.
 
-`let/in`, Nix conditional expressions and named record literals can occur in return
-values, conditions, loop headers, calls and initializers. Statement-start `if`
-selects C statement syntax; a discarded Nix conditional must be parenthesized.
-`return if ready then 1 else 0;` needs no such grouping. The superseded
+`let/in`, Nix conditional expressions and named record literals can
+occur in return values, conditions, loop headers, calls and
+initializers. Outside a `do` body, statement-start `if` selects
+C statement syntax, so a discarded Nix conditional there must be
+parenthesized; inside a `do` body the bare conditional-expression
+statement above is also available. `return if ready then 1 else 0;`
+needs no such grouping. The superseded
 `name = (arg: Type): Result => expression;` form is rejected, not retained as a
 second function-definition grammar.
 
@@ -843,7 +1025,7 @@ absent links; IDs expire at source replacement or any shared-parser restart.
 
 Declaration nodes expose token start/length/line/column, identifier
 `name_start`/`name_length`, `exported`, parameter-only `immutable`, function-only
-`external` and `separate_signature`, and six links:
+`external`, `separate_signature` and `imperative_body`, and six links:
 
 - `Module.header` is a header-arena ID; `items` is its first declaration.
 - `Constant.type` is an expression-arena `Type`; `body` is its initializer.
@@ -853,7 +1035,9 @@ Declaration nodes expose token start/length/line/column, identifier
 - `Function.type` is its written result `Type`; `items` is the first declaration-
   arena `Parameter`. C-style definitions have a statement-arena block in `body`;
   externs have `external` true and absent `body`. Nix-style definitions have
-  `separate_signature` true and an expression-arena ID in `body`.
+  `separate_signature` true and an expression-arena ID in `body`, unless the
+  body is imperative: then `imperative_body` is true and `body` is a
+  statement-arena block instead. Other kinds expose both flags as false.
 - `Parameter.type` is its written `Type`; `immutable` records leading `const`.
   Parameters have no initializer. Other declaration kinds keep `immutable` false,
   including constants whose kind already records their separate intended meaning.
@@ -980,6 +1164,15 @@ definition/extern function counts, namespace depth and independent aggregate/enu
 budgets. Generated models assert all written storage/result/parameter types,
 both qualifier/visibility states, mutually exclusive scalar/array links and
 false/absent metadata on unrelated kinds. No input storage or calls are executed.
+Nix-body models check `imperative_body` against expression- and C-style
+bodies, inferred/annotated `var` declarations as statements (the `for`
+initializer fixture is inferred-only), `RangeFor` counter/bound/body
+links, grouped and ungrouped Nix `while` conditions, colon-scan
+disambiguation against C-style loops, conditional-expression statements,
+indexed calls and hash comments, spans, replay and all-four-arena
+rollback. For a `{` opening the implementation uses
+`lexer::while_brace_continues`: it stops at the first matching `}` and
+gates on the following token before seeking `:`. No input body is executed.
 
 ## Limits and verification
 
@@ -1067,15 +1260,19 @@ under `make test`, `make sanitize`, `make coverage` and the Nix checks. The exis
 a coverage gate for L source. No arbitrary mutant bytecode or cyclic verifier
 graphs are executed by these tests.
 
-The replacement suite has **1043 fixtures / 366266 modeled node checks** across
-its declaration, header, statement and expression arenas, in **324 batches / 1389
-commands**. The scanner has **1184 fixtures / 121540 token checks**. Those are
-assertions about parsed nodes and tokens, not percentages of L source executed.
+At the snapshot below, the replacement suite had **1043 fixtures / 366266
+modeled node checks** across its declaration, header, statement and
+expression arenas, in **324 batches / 1389 commands**. The scanner had
+**1184 fixtures / 121540 token checks**. Those are assertions about parsed
+nodes and tokens, not percentages of L source executed.
 
 ### Validation snapshot
 
 At merged compiler snapshot **`e2ca42a3`**, these independent parser suites pass
-through source and serialized execution:
+through source and serialized execution. The table is a historical record:
+it predates PR #62 (Stage 1 separate-signature expression bodies) and this
+slice (`do` bodies, `var` locals, range loops and Nix-style `while`), and
+its counts do not include the new binding-suite cases for those forms:
 
 | Suite | Fixtures | Modeled checks |
 | --- | --- | --- |
@@ -1086,10 +1283,11 @@ through source and serialized execution:
 | Function files/globals | 478 | 135036 checks across all four arenas |
 | Replacement bindings | 1043 | 366266 checks across all four arenas |
 
-The legacy file suite uses 185 batches and 805 commands. All expression,
-statement, header and file suites still pass. The executable C-frontend tests
-are a different set: 620 replacement fixtures / 3458 CLI checks, plus the module
-and bounded semantic models described in the root README.
+The legacy file suite uses 185 batches and 805 commands. At that snapshot,
+all expression, statement, header and file suites passed. The executable
+C-frontend tests are a different set: 620 replacement fixtures / 3458 CLI
+checks, plus the module and bounded semantic models described in the root
+README.
 
 For that merged snapshot, **Stage 0 C** coverage is **2722/2722 lines,
 165/165 functions and 2804/2804 branches**, all 100%, across 11 files. The

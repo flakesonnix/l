@@ -33,7 +33,7 @@ build/stage1-header.lbc: build/l bootstrap/stage1/lexer.l bootstrap/stage1/expre
 build/stage1-function.lbc: build/l bootstrap/stage1/lexer.l bootstrap/stage1/expressions.l bootstrap/stage1/statements.l bootstrap/stage1/headers.l bootstrap/stage1/functions.l bootstrap/stage1/function_main.l bootstrap/stage1/package.json stdlib/io.l
 	./build/l compile bootstrap/stage1/function_main.l --manifest bootstrap/stage1/package.json -o $@
 
-build/stage1-binding.lbc: build/l bootstrap/stage1/lexer.l bootstrap/stage1/expressions.l bootstrap/stage1/headers.l bootstrap/stage1/bindings.l bootstrap/stage1/binding_main.l bootstrap/stage1/package.json stdlib/io.l
+build/stage1-binding.lbc: build/l bootstrap/stage1/lexer.l bootstrap/stage1/expressions.l bootstrap/stage1/headers.l bootstrap/stage1/statements.l bootstrap/stage1/bindings.l bootstrap/stage1/binding_main.l bootstrap/stage1/package.json stdlib/io.l
 	./build/l compile bootstrap/stage1/binding_main.l --manifest bootstrap/stage1/package.json -o $@
 
 test: build/l

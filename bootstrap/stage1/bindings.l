@@ -36,7 +36,7 @@ pub enum Error { None, Header, Statement, Expression, ExpectedName, ExpectedAssi
                  ExpectedStaticName, ExpectedStaticInitializer, ExpectedStaticSemicolon,
                  ExpectedArrayClose, ArrayInitializer, ExpectedExternSemicolon,
                  ExpectedSignatureUnit, ExpectedSignatureArrow, ExpectedSignatureEnd,
-                 ExpectedDefinition, MismatchedDefinition, ExpectedLambdaColon, UnsupportedDoBody };
+                 ExpectedDefinition, MismatchedDefinition, ExpectedLambdaColon };
 pub struct Diagnostic {
     Error kind;
     headers::Error header;
@@ -60,12 +60,13 @@ pub struct Node {
     int header;
     int type;
     int items;
-    int body; // Statement-arena body for C functions; expression-arena body for Nix functions and initializers.
+    int body; // Statement-arena body for C functions and imperative Nix do bodies; expression-arena body for Nix functions and initializers.
     int next;
     bool immutable; // Written const on a parameter; false for other declarations.
     bool external; // Written extern on a function; false for other declarations.
     int array; // Expression-arena length for a static array; absent otherwise.
     bool separate_signature; // Written Nix-style function signature and definition.
+    bool imperative_body;
 };
 
 static int kinds[max_nodes];
@@ -85,6 +86,7 @@ static bool immutables[max_nodes];
 static bool externals[max_nodes];
 static int arrays[max_nodes];
 static bool separate_signatures[max_nodes];
+static bool imperative_bodies[max_nodes];
 static int used = 0;
 static int function_count = 0;
 static int record_count = 0;
@@ -164,6 +166,7 @@ int make_node(int kind, lexer::Token at) {
     externals[id] = false;
     arrays[id] = -1;
     separate_signatures[id] = false;
+    imperative_bodies[id] = false;
     return id;
 }
 int type() {
@@ -275,14 +278,13 @@ int nix_function(lexer::Token start, lexer::Token name, lexer::Token type_start,
         name_lengths[item] = parameter.length;
     }
     if (!ok()) return -1;
-    if (expressions::starts_do_block()) {
-        reject(Error::UnsupportedDoBody, current());
-        return -1;
-    }
-    int body = expressions::parse_nix_body();
+    bool imperative = expressions::starts_do_block();
+    int body = -1;
+    if (imperative) { body = statements::parse_nix_do(); ok(); } else body = expressions::parse_nix_body();
     expect(lexer::Kind::Semicolon, Error::ExpectedSemicolon);
     if (!ok()) return -1;
     separate_signatures[result] = true;
+    imperative_bodies[result] = imperative;
     types[result] = declared;
     bodies[result] = body;
     return result;
@@ -542,9 +544,9 @@ pub int parse() {
 }
 pub int node_count() { return used; }
 pub Node node(int id) {
-    if (id < 0 || id >= used) return Node{kind::Invalid, 0, 0, 0, 0, 0, 0, false, -1, -1, -1, -1, -1, false, false, -1, false};
+    if (id < 0 || id >= used) return Node{kind::Invalid, 0, 0, 0, 0, 0, 0, false, -1, -1, -1, -1, -1, false, false, -1, false, false};
     return Node{kinds[id], starts[id], lengths[id], lines[id], columns[id], name_starts[id], name_lengths[id],
-        exports[id], header_ids[id], types[id], items[id], bodies[id], nexts[id], immutables[id], externals[id], arrays[id], separate_signatures[id]};
+        exports[id], header_ids[id], types[id], items[id], bodies[id], nexts[id], immutables[id], externals[id], arrays[id], separate_signatures[id], imperative_bodies[id]};
 }
 pub Diagnostic diagnostic() {
     return Diagnostic{failure, header_failure, statement_failure, expression_failure, lexical_failure,
@@ -596,7 +598,6 @@ pub string error_message(Error error) {
         case Error::ExpectedDefinition: return "expected matching function definition after signature";
         case Error::MismatchedDefinition: return "function definition must match preceding signature";
         case Error::ExpectedLambdaColon: return "expected ':' after lambda parameter";
-        case Error::UnsupportedDoBody: return "'do' function bodies are not supported by this parser yet";
         default: return "unknown binding-file error";
     }
 }
