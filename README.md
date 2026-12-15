@@ -1107,10 +1107,15 @@ explicitly. They provide the same public APIs in different source spellings:
 | Module | API |
 | --- | --- |
 | `std.io` | Byte input; byte and string output. See [standard stream I/O](#standard-stream-io). |
-| `std.math` | `min`, `max`, `sign` and inclusive `clamp` on integers. |
-| `std.ascii` | `is_digit`, `is_alpha`, `is_alnum`, `is_space`, `to_lower` and `to_upper` on bytes. |
-| `std.strings` | `starts_with`, `ends_with`, `index_of` (first byte offset, or −1) and `contains` on byte strings. |
-| `std.fmt` | `write_int` and `write_int_line` write signed decimal to stdout; only the latter adds LF. |
+| [`std.math`](stdlib/stage1/math.l) | `min`, `max`, `sign` (−1, 0 or 1), `clamp(value, lower, upper)` (inclusive; swaps reversed bounds). All take and return `int`. |
+| [`std.ascii`](stdlib/stage1/ascii.l) | `is_digit`, `is_alpha`, `is_alnum`, `is_space`, `is_upper`, `is_lower`, `is_print` (32–126), `is_graph` (33–126), `is_punct` (graphic, not alphanumeric), `is_control` (0–31, 127) and `is_hex_digit` classify bytes; `digit_value` returns 0–15 for a hexadecimal digit, else −1. `to_lower` and `to_upper` convert case and leave other bytes alone. Space means ASCII 9–13 or 32. |
+| [`std.strings`](stdlib/stage1/strings.l) | `starts_with`, `ends_with`, `index_of`, `contains`, `last_index_of`, `count`, `compare`, `index_of_byte`, `last_index_of_byte` and `count_byte` on byte strings. `index_of` returns the first byte offset or −1; an empty pattern matches at 0, and at the text length for `last_index_of`. `count` counts non-overlapping matches from the left and returns 0 for an empty needle. `compare` returns −1, 0 or 1 by unsigned byte value, with a shorter prefix first. NUL and non-ASCII bytes are ordinary bytes. |
+| [`std.fmt`](stdlib/stage1/fmt.l) | `write_int` and `write_int_line` write signed 32-bit decimal to stdout; `write_int_padded(value, width)` right-aligns it with spaces. `write_hex_byte` and `write_hex_byte_line` write two lowercase hexadecimal digits; `write_hex_int` and `write_hex_int_line` write the eight digits of the 32-bit two's-complement bit pattern. Only the `_line` functions append LF. |
+
+`std.strings` scans candidate offsets directly. Long, repetitive inputs may
+hit the VM instruction limit. `last_index_of` scans backwards from the last
+possible offset, and `count` resumes after each match. For a Stage 1 example
+with a registered standard library, see [`examples/new_project/`](examples/new_project/).
 
 [`examples/new_project/`](examples/new_project/) shows an explicit registration
 for the experimental stdlib; [`lpkg`](docs/LPKG.md) can generate the manifest.
