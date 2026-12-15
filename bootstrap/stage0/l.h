@@ -94,7 +94,7 @@ struct ExprList {
     uint32_t field; /* Resolved declaration index, without reordering evaluation. */
 };
 struct SwitchCase { Token token; int32_t value; bool is_default; Expr *expr; Stmt *body; SwitchCase *next; };
-typedef enum { EX_INT, EX_BOOL, EX_NAME, EX_UNARY, EX_BINARY, EX_ASSIGN, EX_CALL, EX_POSTFIX, EX_INDEX, EX_GLOBAL, EX_STRUCT, EX_FIELD, EX_CONVERT, EX_STRING, EX_LENGTH, EX_STRING_INDEX, EX_LET, EX_CONDITIONAL } ExprKind;
+typedef enum { EX_INT, EX_BOOL, EX_NAME, EX_UNARY, EX_BINARY, EX_ASSIGN, EX_CALL, EX_POSTFIX, EX_INDEX, EX_GLOBAL, EX_STRUCT, EX_FIELD, EX_CONVERT, EX_STRING, EX_LENGTH, EX_STRING_INDEX, EX_LET, EX_CONDITIONAL, EX_SPAWN, EX_JOIN } ExprKind;
 struct Expr {
     ExprKind kind;
     Token token;
@@ -112,7 +112,7 @@ struct Expr {
 };
 struct Decl { Token name, type_name; Type type; bool immutable; uint32_t slot; uint32_t array; Expr *value, *length; Decl *next; };
 typedef enum { IN_NONE, IN_READ_BYTE, IN_WRITE_BYTE, IN_WRITE_STRING, IN_WRITE_ERROR, IN_HOST } Intrinsic;
-typedef enum { ST_BLOCK, ST_DECL, ST_EXPR, ST_IF, ST_WHILE, ST_FOR, ST_RETURN, ST_EMPTY, ST_BREAK, ST_CONTINUE, ST_SWITCH } StmtKind;
+typedef enum { ST_BLOCK, ST_DECL, ST_EXPR, ST_IF, ST_WHILE, ST_FOR, ST_RETURN, ST_EMPTY, ST_BREAK, ST_CONTINUE, ST_SWITCH, ST_YIELD } StmtKind;
 struct Stmt {
     StmtKind kind;
     Token token;

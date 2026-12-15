@@ -255,14 +255,51 @@ static Global *resolve_global(Semantic *s, Token name) {
     if (!constant) token_fail(s->ctx, name, "declaration is not a scalar constant");
     return constant;
 }
-static Function *resolve_call(Semantic *s, Token name, const Type *types, uint32_t count) {
+static ResolvedName resolve_callee(Semantic *s, Token name) {
     ResolvedName resolved = resolve_name(s, name, true);
     Global *global = visible_global(s, resolved);
     if (global) token_fail(s->ctx, name, global->is_static ? "static storage is not callable" : "module constant is not callable");
     if (visible_alias(s, resolved)) token_fail(s->ctx, name, "type alias is not callable");
     if (visible_struct(s, resolved)) token_fail(s->ctx, name, "struct type is not callable; use a struct literal");
     if (visible_enum(s, resolved)) token_fail(s->ctx, name, "enum type is not callable");
+    return resolved;
+}
+static Function *resolve_call(Semantic *s, Token name, const Type *types, uint32_t count) {
+    ResolvedName resolved = resolve_callee(s, name);
     return overload(s, resolved.module, resolved.path, types, count);
+}
+/* The task id is not an argument, so a join names one function and cannot select an overload. */
+static Function *resolve_join(Semantic *s, Token name) {
+    ResolvedName resolved = resolve_callee(s, name);
+    Function *found = NULL;
+    bool inaccessible = false;
+    for (Function *fn = s->ast->functions; fn; fn = fn->next) {
+        if (!function_named(fn, resolved.module, resolved.path)) continue;
+        if (resolved.module != s->fn->module && !fn->exported) { inaccessible = true; continue; }
+        if (found) token_fail(s->ctx, name, "join cannot select an overloaded function");
+        found = fn;
+    }
+    if (!found) token_fail(s->ctx, name, inaccessible ? "inaccessible symbol: declaration is private to its module" :
+        "unknown function or qualified declaration");
+    return found;
+}
+static uint32_t function_index(Semantic *s, Function *fn) {
+    uint32_t index = 0;
+    for (Function *other = s->ast->functions; other != fn; other = other->next) ++index;
+    return index;
+}
+/* Intrinsics have VM-supplied bodies and no task frame. */
+static void check_task_function(Semantic *s, Expr *e, Function *fn) {
+    if (fn->is_extern) token_fail(s->ctx, e->token, e->kind == EX_SPAWN ? "cannot spawn an extern function" : "cannot join a task from an extern function");
+    e->symbol = function_index(s, fn);
+}
+static uint32_t call_arguments(Semantic *s, Expr *e, Type *types) {
+    uint32_t count = 0;
+    for (ExprList *arg = e->args; arg; arg = arg->next) {
+        if (count == L_MAX_SLOTS) token_fail(s->ctx, e->token, "too many function arguments");
+        types[count++] = analyze_expr(s, arg->value);
+    }
+    return count;
 }
 static Decl *resolve_index(Semantic *s, Expr *e) {
     if (e->left->kind != EX_NAME) token_fail(s->ctx, e->left->token, "arrays must be indexed through a variable name");
@@ -472,14 +509,24 @@ static Type analyze_expr(Semantic *s, Expr *e) {
     case EX_CALL: {
         if (s->constant_expression) token_fail(s->ctx, e->token, "function call is not a constant expression");
         if (e->left->kind != EX_NAME) token_fail(s->ctx, e->token, "Stage 0 supports direct function calls only");
-        Type types[L_MAX_SLOTS]; uint32_t count = 0;
-        for (ExprList *arg = e->args; arg; arg = arg->next) {
-            if (count == L_MAX_SLOTS) token_fail(s->ctx, e->token, "too many function arguments");
-            types[count++] = analyze_expr(s, arg->value);
-        }
-        Function *fn = resolve_call(s, e->left->token, types, count);
-        uint32_t index = 0; for (Function *other = s->ast->functions; other != fn; other = other->next) ++index;
-        e->symbol = index;
+        Type types[L_MAX_SLOTS];
+        Function *fn = resolve_call(s, e->left->token, types, call_arguments(s, e, types));
+        e->symbol = function_index(s, fn);
+        e->type = fn->result; break;
+    }
+    case EX_SPAWN: {
+        if (s->constant_expression) token_fail(s->ctx, e->token, "spawn is not a constant expression");
+        Type types[L_MAX_SLOTS];
+        check_task_function(s, e, resolve_call(s, e->left->token, types, call_arguments(s, e, types)));
+        e->type = TY_INT; break;
+    }
+    case EX_JOIN: {
+        if (s->constant_expression) token_fail(s->ctx, e->token, "join is not a constant expression");
+        if (!e->args || e->args->next) token_fail(s->ctx, e->token, "join takes exactly one argument: the task id");
+        Type type = analyze_expr(s, e->args->value);
+        require(s, e->args->value->token, type, TY_INT);
+        Function *fn = resolve_join(s, e->left->token);
+        check_task_function(s, e, fn);
         e->type = fn->result; break;
     }
     default: token_fail(s->ctx, e->token, "invalid AST expression");
@@ -625,7 +672,7 @@ static bool analyze_stmt(Semantic *s, Stmt *stmt) {
         falls = sw.breaks > 0 || !has_default || tail_falls;
         break;
     }
-    case ST_EMPTY: break;
+    case ST_EMPTY: case ST_YIELD: break;
     default: token_fail(s->ctx, stmt->token, "invalid AST statement");
     }
     leave(s->ctx);

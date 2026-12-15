@@ -202,3 +202,38 @@ do not affect the signature. Private, namespaced, unknown or incorrectly
 typed externs fail even when unused. A matching name without `extern`
 is an ordinary function. Externs are not constant expressions. They use
 normal argument order and call and instruction budgets.
+
+## Tasks
+
+`spawn f(args)` starts a task running `f` and yields its `int` id. `join f(id)`
+waits for task `id` and evaluates to the result of `f`. A `void` join is a
+statement; any other result may be discarded as an expression statement,
+like a call result. `yield;` passes control to the next task. `spawn`,
+`yield` and `join` are reserved words, and none of the three forms is a
+constant expression.
+
+
+> Status: the frontier, lowering and verifier accept these forms, but the VM
+> scheduler is not implemented yet — executing a task program currently
+> traps with `invalid opcode`. The scheduling rules below are the specified
+> target semantics for that follow-up.
+
+`f` resolves as a call callee does: qualified names, imports, visibility
+and shadowing apply, and `spawn` selects an overload from its arguments.
+Both forms require a defined, non-extern function. As the id is not an
+argument of `f`, `join` names one function and cannot select an overload;
+its single argument must be an `int`. `yield` requires a function body.
+
+The program starts with the main task, id 0. Tasks run one at a time in
+first-in, first-out order. A spawned task first waits until the current
+task yields or blocks in a join; `yield` moves the current task to the
+back of the queue. Ids start at 1 and are never reused. At most 256 tasks
+may exist at once. The instruction budget is shared by all tasks; the
+call-depth limit applies to each task separately. When `main` returns,
+remaining tasks are discarded.
+
+These trap (status 70): joining an unknown or already joined id, joining
+a task spawned from a different function than the one named, a deadlock
+in which every task is blocked, and creating a 257th task. A blocking
+stdin read blocks every task: blocking I/O is not multiplexed. See
+[tasks.l](../examples/tasks.l).

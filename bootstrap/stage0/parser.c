@@ -107,6 +107,15 @@ static Expr *let_expression(Parser *p, Token token) {
     e->right = expression(p, 1);
     return e;
 }
+static void arguments(Parser *p, Expr *call) {
+    ExprList **tail = &call->args;
+    if (take(p, ')')) return;
+    do {
+        ExprList *arg = allocate(p->ctx, sizeof(*arg));
+        arg->value = expression(p, 1); *tail = arg; tail = &arg->next;
+    } while (take(p, ','));
+    expect(p, ')', "expected ')' after arguments");
+}
 static Expr *primary(Parser *p) {
     Token token = peek(p);
     Expr *e;
@@ -133,6 +142,13 @@ static Expr *primary(Parser *p) {
         expect(p, ')', "expected ')' after conversion operand");
     } else if (token.kind == TK_NAME) {
         e = new_expr(p, EX_NAME, name_path(p, TK_SCOPE));
+    } else if (token.kind == TK_SPAWN || token.kind == TK_JOIN) {
+        /* Task forms name their function directly, like a call callee. */
+        ++p->at;
+        e = new_expr(p, token.kind == TK_SPAWN ? EX_SPAWN : EX_JOIN, token);
+        e->left = new_expr(p, EX_NAME, name_path(p, TK_SCOPE));
+        expect(p, '(', "expected '(' after task function name");
+        arguments(p, e);
     } else if (take(p, '(')) {
         e = expression(p, 1);
         expect(p, ')', "expected ')' after expression");
@@ -151,14 +167,7 @@ static Expr *postfix_tail(Parser *p, Expr *e) {
     for (;;) {
         if (!p->nix_calls && take(p, '(')) {
             Expr *call = new_expr(p, EX_CALL, e->token); call->left = e;
-            ExprList **tail = &call->args;
-            if (!take(p, ')')) {
-                do {
-                    ExprList *arg = allocate(p->ctx, sizeof(*arg));
-                    arg->value = expression(p, 1); *tail = arg; tail = &arg->next;
-                } while (take(p, ','));
-                expect(p, ')', "expected ')' after arguments");
-            }
+            arguments(p, call);
             e = call;
         } else if (take(p, '{')) {
             Expr *value = new_expr(p, EX_STRUCT, e->token); value->left = e;
@@ -489,6 +498,9 @@ static Stmt *statement(Parser *p) {
     } else if (take(p, TK_RETURN)) {
         s = new_stmt(p, ST_RETURN, token);
         if (!take(p, ';')) { s->expr = expression(p, 1); expect(p, ';', "expected ';' after return"); }
+    } else if (take(p, TK_YIELD)) {
+        s = new_stmt(p, ST_YIELD, token);
+        expect(p, ';', "expected ';' after yield");
     } else if (token.kind == TK_BREAK || token.kind == TK_CONTINUE) {
         ++p->at;
         s = new_stmt(p, token.kind == TK_BREAK ? ST_BREAK : ST_CONTINUE, token);
@@ -609,6 +621,7 @@ static void declarations(Parser *p, Ast *ast, Token scope, bool nested) {
         }
         if (peek(p).kind == TK_MODULE || peek(p).kind == TK_IMPORT)
             token_fail(p->ctx, peek(p), "module and import declarations must precede other declarations");
+        if (peek(p).kind == TK_YIELD) token_fail(p->ctx, peek(p), "yield is a statement and requires a function body");
         bool name_enum = peek(p).kind == TK_NAME && p->tokens[p->at + 1].kind == '=' &&
             p->tokens[p->at + 2].kind == TK_ENUM;
         if (name_enum || take(p, TK_ENUM)) {

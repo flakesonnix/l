@@ -53,6 +53,24 @@ function program(files, value = 42, settings = config()) {
   assert.deepEqual(readFileSync(output), readFileSync(again));
   return f;
 }
+/* Task opcodes are checked through their IR; running them needs a VM that schedules tasks. */
+function lowered(files) {
+  const f = fixture(files), output = resolve(f.directory, 'program.lbc');
+  const ir = source(f, 0, 'inspect').stdout;
+  source(f, 0, 'compile', ['-o', output]);
+  command(0, ['check', output]);
+  assert.equal(command(0, ['inspect', output]).stdout, ir);
+  return ir;
+}
+function instructions(ir, index) {
+  const lines = ir.split('\n'), body = [];
+  const start = lines.findIndex(line => line.startsWith(`f${index} `));
+  for (const line of lines.slice(start + 1)) {
+    if (/^f\d+ /.test(line)) break;
+    if (/^  \d{4} /.test(line)) body.push(line.replace(/ @\d+:\d+$/, '').replace(/ +/g, ' ').trim());
+  }
+  return body;
+}
 const library = 'module std.math; int hidden(){return 40;} pub int answer(){return hidden()+2;}';
 const files = main => ({ 'app/main.l': `module app.main; ${main}`, 'std/math.l': library });
 const ioLibrary = readFileSync(resolve('stdlib/io.l'), 'utf8');
@@ -317,6 +335,130 @@ try {
   const demoResult = command(0, ['run', demo, '--manifest', demoManifest], { encoding: null, input: ioBytes });
   assert.deepEqual(demoResult.stdout, Buffer.concat([Buffer.from('Echo: '), ioBytes]));
   assert.deepEqual(demoResult.stderr, Buffer.from('Input copied.\n'));
+
+  // Cooperative tasks lower exactly like calls: spawn reuses the call argument vector, and a
+  // value-producing join defines a register even when its result is discarded as a statement.
+  const taskIR = lowered(ga('int work(int n){yield;return n+1;}void quiet(){}'
+    + 'int main(){int id=spawn work(41);int other=spawn quiet();yield;join quiet(other);return join work(id);}'));
+  assert.deepEqual(instructions(taskIR, 2), [
+    '0000 const dst=0 a=41 b=0 c=0',
+    '0001 task.spawn dst=1 a=0 b=0 c=1',
+    '0002 store dst=0 a=1 b=0 c=0',
+    '0003 task.spawn dst=2 a=1 b=1 c=0',
+    '0004 store dst=1 a=2 b=0 c=0',
+    '0005 task.yield dst=4294967295 a=4294967295 b=4294967295 c=4294967295',
+    '0006 load dst=3 a=1 b=0 c=0',
+    '0007 task.join dst=4294967295 a=3 b=1 c=0',
+    '0008 load dst=4 a=0 b=0 c=0',
+    '0009 task.join dst=5 a=4 b=0 c=0',
+    '0010 return dst=0 a=5 b=0 c=0',
+  ]);
+  assert.deepEqual(instructions(taskIR, 0).map(line => line.split(' ')[1]), ['task.yield', 'load', 'const', 'add.checked', 'return']);
+  assert.deepEqual(instructions(taskIR, 1), ['0000 return dst=0 a=4294967295 b=0 c=0']);
+  // A nested spawn evaluates first so that it cannot split the outer argument vector.
+  assert.deepEqual(instructions(lowered(ga('int work(int n){return n;}int main(){return spawn work(spawn work(1));}')), 1), [
+    '0000 const dst=0 a=1 b=0 c=0',
+    '0001 task.spawn dst=1 a=0 b=0 c=1',
+    '0002 task.spawn dst=2 a=0 b=1 c=1',
+    '0003 return dst=0 a=2 b=0 c=0',
+  ]);
+  assert.deepEqual(instructions(lowered(ga('int work(int n){return n;}int main(){join work(1);join work(2);return 0;}')), 1), [
+    '0000 const dst=0 a=1 b=0 c=0',
+    '0001 task.join dst=1 a=0 b=0 c=0',
+    '0002 const dst=2 a=2 b=0 c=0',
+    '0003 task.join dst=3 a=2 b=0 c=0',
+    '0004 const dst=4 a=0 b=0 c=0',
+    '0005 return dst=0 a=4 b=0 c=0',
+  ]);
+  // Spawn resolves overloads from its arguments; join names one function through the same imports.
+  const taskLibrary = 'module std.math;int hidden(){return 1;}pub int value(int n){return n;}pub int value(bool b){if(b)return 2;return 3;}'
+    + 'pub void quiet(){}namespace deep{pub int leaf(int n){yield;return n;}}';
+  const taskProject = main => ({ ...files(main), 'std/math.l': taskLibrary });
+  for (const [main, spawns, joins] of [
+    ['import std.math as m;int main(){int a=spawn m::value(1);int b=spawn m::value(true);int c=spawn m::quiet();'
+      + 'int d=spawn m::deep::leaf(4);yield;join m::quiet(c);return join m::deep::leaf(d);}', 4, 2],
+    ['import std.math::{value,deep::leaf as leaf,quiet};int main(){int id=spawn leaf(4);yield;return join leaf(id);}', 1, 1],
+    ['import std.math::{value,deep::leaf as leaf};int twice(int value){return value*2;}int main(){int id=spawn leaf(21);yield;return twice(join leaf(id));}', 1, 1],
+    ['import std.math as m;int main(){return spawn m::value(spawn m::deep::leaf(1))+m::value(2)-3;}', 2, 0],
+  ]) {
+    const ir = lowered(taskProject(main));
+    const entry = instructions(ir, Number(ir.match(/entry f(\d+)/)[1]));
+    assert.equal(entry.filter(line => line.includes('task.spawn')).length, spawns, main);
+    assert.equal(entry.filter(line => line.includes('task.join')).length, joins, main);
+  }
+  for (const [main, message] of [
+    ['import std.math;int main(){return spawn std::math::hidden();}', /inaccessible symbol/],
+    ['import std.math;int main(){return join std::math::hidden(1);}', /inaccessible symbol/],
+    ['import std.math;int main(){return join std::math::value(1);}', /join cannot select an overloaded function/],
+    ['import std.math;int main(){return join std::math::missing(1);}', /unknown function or qualified/],
+    ['import std.math::{leaf};int main(){return join leaf(1);}', /unknown selectively imported/],
+    ['import std.math;int main(){return join std::missing(1);}', /no unqualified fallback/],
+    ['import std.math as m;int main(){int m=1;return spawn m::value(1);}', /local binding/],
+  ]) rejected(taskProject(main), message);
+  for (const [body, message] of [
+    ['void f(){}int main(){join f();return 0;}', /join takes exactly one argument: the task id/],
+    ['void f(){}int main(){join f(1,2);return 0;}', /join takes exactly one argument: the task id/],
+    ['int main(){return join main(1,2);}', /join takes exactly one argument: the task id/],
+    ['void f(){}int main(){join f(true);return 0;}', /expected int, got bool/],
+    ['void f(){}int main(){join f("x");return 0;}', /expected int, got string/],
+    ['int f(){return 1;}int f(int n){return n;}int main(){return join f(1);}', /join cannot select an overloaded function/],
+    ['int f(){return 1;}int main(){int f=1;return spawn f();}', /local binding is not callable/],
+    ['int f(){return 1;}int main(){int id=1;{int f=id;join f(id);}return 0;}', /local binding is not callable/],
+    ['const int f=1;int main(){return join f(1);}', /module constant is not callable/],
+    ['static int f=1;int main(){return spawn f();}', /static storage is not callable/],
+    ['struct S{int x;};int main(){return spawn S();}', /struct type is not callable/],
+    ['enum E{A};int main(){return join E(1);}', /enum type is not callable/],
+    ['using T=int;int main(){return spawn T();}', /type alias is not callable/],
+    ['int f(){return 1;}int main(){return spawn f(1)();}', /direct function calls only/],
+    ['int main(){return spawn missing();}', /unknown function/],
+    ['int main(){return join missing(1);}', /unknown function/],
+    ['int f(int n){return n;}int main(){return spawn f(true);}', /no matching function overload/],
+    ['int f(int n){return n;}int main(){return spawn f();}', /no matching function overload/],
+    ['int f(){return 1;}const int n=spawn f();int main(){return 0;}', /spawn is not a constant expression/],
+    ['int f(){return 1;}const int n=join f(1);int main(){return 0;}', /join is not a constant expression/],
+    ['int f(){return 1;}static int n=spawn f();int main(){return 0;}', /spawn is not a constant expression/],
+    ['int f(){return 1;}int main(){int a[join f(1)];return 0;}', /join is not a constant expression/],
+    ['int f(){return 1;}int main(){switch(1){case spawn f():return 1;default:return 0;}}', /spawn is not a constant expression/],
+    ['int f(){return 1;}enum E{A=join f(1)};int main(){return 0;}', /join is not a constant expression/],
+    ['int f(){return 1;}const bool b=false&&spawn f()==1;int main(){return 0;}', /spawn is not a constant expression/],
+    ['yield;int main(){return 0;}', /yield is a statement and requires a function body/],
+    ['namespace n{yield;}int main(){return 0;}', /yield is a statement and requires a function body/],
+    ['int main(){yield return 0;}', /expected ';' after yield/],
+    ['int main(){int n=yield;return 0;}', /expected expression/],
+    ['int main(){for(yield;;)break;return 0;}', /expected expression/],
+    ['int main(){return spawn;}', /expected identifier/],
+    ['int main(){return spawn 1;}', /expected identifier/],
+    ['int main(){return spawn yield();}', /expected identifier/],
+    ['int main(){return join f;}', /expected '\(' after task function name/],
+    ['int main(){return spawn f(1;}', /expected '\)' after arguments/],
+  ]) rejected(ga(body), message);
+  // spawn, yield and join are reserved; longer spellings stay ordinary identifiers.
+  for (const word of ['spawn', 'yield', 'join']) {
+    rejected(ga(`int ${word}(){return 0;}int main(){return 0;}`), /expected function name/);
+    rejected(ga(`int main(){int ${word}=1;return ${word};}`), /expected variable name/);
+  }
+  rejected(ga('int main(){return spawn(1);}'), /expected identifier/);
+  rejected(ga('int main(){yield(1);return 0;}'), /expected ';' after yield/);
+  rejected(ga('int main(){return join(1);}'), /expected identifier/);
+  rejected(ga('namespace spawn{}int main(){return 0;}'), /expected namespace name/);
+  lowered(ga('int main(){int spawnx=1;int yields=2;int joined=3;int spawning=spawnx+yields+joined;return spawning+36;}'));
+  for (const [imports, callee, message] of [
+    ['import std.io;', 'std::io::read_byte()', /cannot spawn an extern function/],
+    ['import std.io as io;', 'io::read_byte()', /cannot spawn an extern function/],
+    ['import std.io::{read_byte as r};', 'r()', /cannot spawn an extern function/],
+    ['import std.io;', 'std::io::write_string("x")', /cannot spawn an extern function/],
+    ['import std.io;', 'std::io::write_error("x")', /cannot spawn an extern function/],
+    ['import std.io;', 'std::io::write_byte(byte(1))', /cannot spawn an extern function/],
+  ]) rejected(ioFiles(`${imports}int main(){int id=spawn ${callee};return 0;}`), message);
+  rejected(ioFiles('import std.io;int main(){join std::io::read_byte(1);return 0;}'), /cannot join a task from an extern function/);
+  rejected(ioFiles('import std.io;int main(){join std::io::write_string(1);return 0;}'), /cannot join a task from an extern function/);
+  const tasksDemo = resolve('examples/tasks.l');
+  const tasksArtifact = resolve(work, 'tasks.lbc');
+  command(0, ['compile', tasksDemo, '--manifest', demoManifest, '-o', tasksArtifact]);
+  command(0, ['check', tasksArtifact]);
+  const tasksIR = command(0, ['inspect', tasksArtifact]).stdout;
+  assert.equal(tasksIR, command(0, ['inspect', tasksDemo, '--manifest', demoManifest]).stdout);
+  for (const opcode of ['task.spawn', 'task.yield', 'task.join']) assert.ok(tasksIR.includes(opcode), opcode);
   program(files('import std.math; int main(){return std::math::answer();}'));
   program({ 'app/main.l': '// Leading comments are not declarations.\nmodule app.main;int main(){return 42;}' });
   program(files('import std.math as m; int main(){return m::answer();}'));

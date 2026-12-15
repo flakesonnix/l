@@ -157,7 +157,7 @@ static uint32_t lower_expr(Lower *l, Expr *e) {
         }
         b = lower_expr(l, e->right); r = reg(l, e->type);
         emit(l, e->token, binary_op(e->op), r, a, b, 0); return r;
-    case EX_CALL: case EX_STRUCT: {
+    case EX_CALL: case EX_STRUCT: case EX_SPAWN: {
         /* Evaluate first: nested calls must not split an outer call's argument vector. */
         uint32_t values[L_MAX_SLOTS], count = 0;
         for (ExprList *arg = e->args; arg; arg = arg->next) {
@@ -172,9 +172,13 @@ static uint32_t lower_expr(Lower *l, Expr *e) {
         l->fn->argument_count += count;
         r = e->type == TY_VOID ? L_NONE : reg(l, e->type);
         if (e->kind == EX_STRUCT) emit(l, e->token, OP_STRUCT, r, start, count, 0);
-        else emit(l, e->token, OP_CALL, r, e->symbol, start, count);
+        else emit(l, e->token, e->kind == EX_SPAWN ? OP_SPAWN : OP_CALL, r, e->symbol, start, count);
         return r;
     }
+    case EX_JOIN:
+        a = lower_expr(l, e->args->value);
+        r = e->type == TY_VOID ? L_NONE : reg(l, e->type);
+        emit(l, e->token, OP_JOIN, r, a, e->symbol, 0); return r;
     default: token_fail(l->ctx, e->token, "invalid AST expression during lowering");
     }
 }
@@ -260,6 +264,7 @@ static bool lower_stmt(Lower *l, Stmt *s) {
         return sw.breaks != L_NONE || default_target == L_NONE || tail_falls;
     }
     case ST_EMPTY: break;
+    case ST_YIELD: emit(l, s->token, OP_YIELD, L_NONE, L_NONE, L_NONE, L_NONE); break;
     default: token_fail(l->ctx, s->token, "invalid AST statement during lowering");
     }
     return true;
