@@ -64,7 +64,7 @@ function pair(name, modules, {
     assert.match(stage0.stderr.toString(), reference, name);
   } else {
     assert.equal(stage1.stderr.length, 0, name);
-    assert.equal(stage1.stdout.subarray(0, 8).toString('hex'), '4c42430001000a00', name);
+    assert.equal(stage1.stdout.subarray(0, 8).toString('hex'), '4c42430001000b00', name);
     const bytecode = resolve(stage1Folder, 'program.lbc');
     writeFileSync(bytecode, stage1.stdout);
     assert.equal(run(vm, ['check', bytecode], 0).stderr.length, 0, name);

@@ -5,11 +5,11 @@
 
 typedef struct {
     Program program;
-    IrFunction functions[2];
-    Type slots[2][4], registers[2][8];
-    Instruction code[2][12];
+    IrFunction functions[3];
+    Type slots[3][4], registers[3][8];
+    Instruction code[3][12];
     uint32_t arguments[L_MAX_ARGS];
-    uint32_t slot_lengths[2][4];
+    uint32_t slot_lengths[3][4];
     SwitchEntry entries[L_MAX_CASES];
     IrGlobal globals[L_MAX_GLOBALS];
     IrStruct structs[L_MAX_STRUCTS];
@@ -1050,6 +1050,103 @@ static void check_io(int which, bool serialized) {
     cleanup(ctx); free(ctx);
 }
 enum {
+    K_VALID, K_DISCARDED, K_SPAWN_CALLEE, K_SPAWN_ARITY, K_SPAWN_OFFSET, K_SPAWN_RANGE,
+    K_SPAWN_ARGUMENT_TYPE, K_SPAWN_DESTINATION_TYPE, K_SPAWN_DESTINATION_INDEX, K_SPAWN_UNDEFINED,
+    K_SPAWN_NOT_DOMINATING, K_YIELD_DESTINATION, K_YIELD_A, K_YIELD_B, K_YIELD_C,
+    K_JOIN_FUNCTION, K_JOIN_ID_TYPE, K_JOIN_ID_INDEX, K_JOIN_UNDEFINED, K_JOIN_NOT_DOMINATING,
+    K_JOIN_VOID_REGISTER, K_JOIN_RESULT_TYPE, K_JOIN_RESULT_INDEX, K_JOIN_DUPLICATE,
+    K_COUNT
+};
+/* main spawns worker(42) and a void task, yields, then joins both; worker returns its argument. */
+static void task_fixture(Fixture *x) {
+    reset(x);
+    x->program.function_count = 3;
+    IrFunction *f = &x->functions[0], *worker = &x->functions[1], *quiet = &x->functions[2];
+    worker->name = "worker"; worker->result = TY_INT; worker->parameter_count = worker->slot_count = 1;
+    x->slots[1][0] = TY_INT; worker->register_count = 1; worker->code_count = 2;
+    x->registers[1][0] = TY_INT;
+    x->code[1][0] = ins(OP_LOAD, 0, 0, 0, 0);
+    x->code[1][1] = ins(OP_RETURN, 0, 0, 0, 0);
+    quiet->name = "quiet"; quiet->slots = x->slots[2]; quiet->slot_lengths = x->slot_lengths[2];
+    quiet->registers = x->registers[2]; quiet->code = x->code[2]; quiet->arguments = x->arguments;
+    quiet->switch_entries = x->entries; quiet->code_count = 1;
+    x->code[2][0] = ins(OP_RETURN, 0, L_NONE, 0, 0);
+    f->register_count = 4; f->code_count = 7; f->argument_count = 1; x->arguments[0] = 0;
+    for (unsigned j = 0; j < 4; ++j) x->registers[0][j] = TY_INT;
+    x->code[0][0] = ins(OP_CONST, 0, 42, 0, 0);
+    x->code[0][1] = ins(OP_SPAWN, 1, 1, 0, 1);
+    x->code[0][2] = ins(OP_YIELD, L_NONE, L_NONE, L_NONE, L_NONE);
+    x->code[0][3] = ins(OP_SPAWN, 2, 2, 0, 0);
+    x->code[0][4] = ins(OP_JOIN, L_NONE, 2, 2, 0);
+    x->code[0][5] = ins(OP_JOIN, 3, 1, 1, 0);
+    x->code[0][6] = ins(OP_RETURN, 0, 3, 0, 0);
+}
+static void mutate_task(Fixture *x, int which) {
+    IrFunction *f = &x->functions[0];
+    switch (which) {
+    case K_VALID: break;
+    case K_DISCARDED:
+        x->code[0][5] = ins(OP_CONST, 3, 42, 0, 0);
+        x->code[0][6] = ins(OP_JOIN, L_NONE, 1, 1, 0);
+        f->code_count = 8; x->code[0][7] = ins(OP_RETURN, 0, 3, 0, 0); break;
+    case K_SPAWN_CALLEE: x->code[0][1].a = 3; break;
+    case K_SPAWN_ARITY: x->code[0][1].c = 0; break;
+    case K_SPAWN_OFFSET: x->code[0][1].b = 2; break;
+    case K_SPAWN_RANGE: x->code[0][1].b = 1; break;
+    case K_SPAWN_ARGUMENT_TYPE: x->registers[0][0] = TY_BOOL; break;
+    case K_SPAWN_DESTINATION_TYPE: x->registers[0][1] = TY_BOOL; break;
+    case K_SPAWN_DESTINATION_INDEX: x->code[0][1].dst = 4; break;
+    case K_SPAWN_UNDEFINED: x->arguments[0] = 3; break;
+    case K_SPAWN_NOT_DOMINATING: case K_JOIN_NOT_DOMINATING:
+        /* r2 is defined on the true arm only, so it does not dominate the later use. */
+        f->register_count = 4; f->code_count = 8; x->arguments[0] = 2;
+        x->registers[0][2] = TY_INT; x->registers[0][3] = TY_BOOL;
+        x->code[0][0] = ins(OP_CONST, 3, 1, 0, 0);
+        x->code[0][1] = ins(OP_BRANCH, 0, 3, 2, 5);
+        x->code[0][2] = ins(OP_CONST, 2, 42, 0, 0);
+        x->code[0][3] = ins(OP_JUMP, 0, 5, 0, 0);
+        x->code[0][4] = ins(OP_YIELD, L_NONE, L_NONE, L_NONE, L_NONE);
+        if (which == K_SPAWN_NOT_DOMINATING) x->code[0][5] = ins(OP_SPAWN, 0, 1, 0, 1);
+        else x->code[0][5] = ins(OP_JOIN, 0, 2, 1, 0);
+        x->code[0][6] = ins(OP_CONST, 1, 42, 0, 0);
+        x->code[0][7] = ins(OP_RETURN, 0, 1, 0, 0); break;
+    case K_YIELD_DESTINATION: x->code[0][2].dst = 0; break;
+    case K_YIELD_A: x->code[0][2].a = 0; break;
+    case K_YIELD_B: x->code[0][2].b = 0; break;
+    case K_YIELD_C: x->code[0][2].c = 0; break;
+    case K_JOIN_FUNCTION: x->code[0][5].b = 3; break;
+    case K_JOIN_ID_TYPE:
+        f->register_count = 5; x->registers[0][4] = TY_BOOL; f->code_count = 8;
+        x->code[0][5] = ins(OP_CONST, 4, 1, 0, 0);
+        x->code[0][6] = ins(OP_JOIN, 3, 4, 1, 0);
+        x->code[0][7] = ins(OP_RETURN, 0, 3, 0, 0); break;
+    case K_JOIN_ID_INDEX: x->code[0][5].a = 4; break;
+    case K_JOIN_UNDEFINED: x->code[0][5].a = 3; break;
+    case K_JOIN_VOID_REGISTER: f->register_count = 5; x->registers[0][4] = TY_INT; x->code[0][4].dst = 4; break;
+    case K_JOIN_RESULT_TYPE: x->registers[0][3] = TY_BOOL; break;
+    case K_JOIN_RESULT_INDEX: x->code[0][5].dst = 4; break;
+    case K_JOIN_DUPLICATE: x->code[0][5].dst = 1; break;
+    default: break;
+    }
+}
+/* Task cases are verified and round-tripped; executing them needs a VM that schedules tasks. */
+static void check_task(int which, bool serialized) {
+    Context *ctx = calloc(1, sizeof(*ctx)); if (!ctx) exit(1);
+    ctx->filename = "task-verifier-test";
+    if (!setjmp(ctx->failure)) {
+        Fixture x; task_fixture(&x); mutate_task(&x, which);
+        Program *p = &x.program;
+        if (serialized) {
+            write_bytecode(ctx, p, "build/verifier-task.lbc");
+            size_t size; unsigned char *bytes = read_file(ctx, "build/verifier-task.lbc", &size);
+            p = read_bytecode(ctx, bytes, size);
+        } else verify(ctx, p);
+        if (which > K_DISCARDED) { fprintf(stderr, "task verifier accepted invalid case %d\n", which); exit(1); }
+    }
+    if (ctx->status != (which <= K_DISCARDED ? 0 : 65)) { fprintf(stderr, "unexpected task verifier status: %d\n", which); exit(1); }
+    cleanup(ctx); free(ctx);
+}
+enum {
     G_VALID, G_ZERO, G_BYTE, G_BOOL, G_MAX_LENGTH, G_MAX_TOTAL,
     G_LOAD_HIGH, G_LOAD_NEGATIVE, G_STORE_HIGH, G_STORE_NEGATIVE,
     G_LENGTH_LIMIT, G_TOTAL_LIMIT, G_STRING, G_ENUM, G_STRUCT, G_INITIAL, G_NEGATIVE_INITIAL,
@@ -1205,9 +1302,11 @@ int main(void) {
     for (int which = 0; which < T_COUNT; ++which) { check_string(which, false); check_string(which, true); }
     for (int which = 0; which < I_COUNT; ++which) { check_io(which, false); check_io(which, true); }
     for (int which = 0; which < G_COUNT; ++which) { check_global_array(which, false); check_global_array(which, true); }
+    for (int which = 0; which < K_COUNT; ++which) { check_task(which, false); check_task(which, true); }
     remove("build/verifier-byte.lbc");
     remove("build/verifier-io.lbc");
     remove("build/verifier-global-array.lbc");
+    remove("build/verifier-task.lbc");
     global_bytes();
     struct_bytes();
     enum_bytes();
@@ -1242,6 +1341,6 @@ int main(void) {
     memcpy(bytes, original, size); bytes[size] = 0;
     check_bytes(bytes, size + 1, false);
     free(bytes); cleanup(ctx); free(ctx); remove("build/verifier.lbc"); remove("build/verifier-case.lbc");
-    printf("verifier: %d IR cases plus truncation/format mutations passed\n", CASE_COUNT + S_COUNT + E_COUNT + B_COUNT + T_COUNT + I_COUNT + G_COUNT);
+    printf("verifier: %d IR cases plus truncation/format mutations passed\n", CASE_COUNT + S_COUNT + E_COUNT + B_COUNT + T_COUNT + I_COUNT + G_COUNT + K_COUNT);
     return 0;
 }

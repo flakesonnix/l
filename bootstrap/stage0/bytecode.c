@@ -212,7 +212,8 @@ void inspect(const Program *p, FILE *file) {
         "neg.checked", "not", "eq", "ne", "lt", "le", "gt", "ge", "jump", "branch", "call", "return",
         "bounds_check", "clear", "switch", "trap", "global.load", "global.store", "struct.make", "field.load", "field.store",
         "byte.checked", "byte.to_int", "string.length", "string.index",
-        "io.read_byte", "io.write_byte", "io.write_string", "io.write_error", "host.call"
+        "io.read_byte", "io.write_byte", "io.write_string", "io.write_error", "host.call",
+        "task.spawn", "task.yield", "task.join"
     };
     fprintf(file, "LIR %u.%u; bytecode %u.%u; entry f%u\n", L_IR_MAJOR, L_IR_MINOR, L_BC_MAJOR, L_BC_MINOR, p->entry);
     for (uint32_t n = 0; n < p->string_count; ++n) {
