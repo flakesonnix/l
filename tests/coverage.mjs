@@ -33,12 +33,13 @@ invoke('node', ['tests/stage1-project.mjs', resolve(directory, 'l')]);
 for (const name of ['unit-lexer', 'unit-expressions', 'unit-statements', 'unit-modules', 'unit-executable']) {
   invoke('node', [`tests/${name}.mjs`, resolve(directory, 'l')]);
 }
+invoke('node', ['tests/modes.mjs', resolve(directory, 'l')]);
 invoke(cc, ['-std=c11', '--coverage', ...objects, 'tests/frontend.c', '-o', resolve(directory, 'frontend-test')]);
 invoke(resolve(directory, 'frontend-test'), []);
 for (const name of ['faults', 'verifier', 'observer', 'hostcall', 'fuzz']) {
   if (!existsSync(resolve(root, `tests/${name}.c`))) continue;
   invoke(cc, ['-std=c11', '-Wall', '-Wextra', '-Wpedantic', '-Werror', '--coverage', ...objects,
-    `tests/${name}.c`, ...(name === 'faults' ? ['-Wl,--wrap=calloc,--wrap=fopen,--wrap=fread,--wrap=ferror,--wrap=fclose,--wrap=stat'] : []),
+    `tests/${name}.c`, ...(name === 'faults' ? ['-Wl,--wrap=calloc,--wrap=fopen,--wrap=fread,--wrap=ferror,--wrap=fclose,--wrap=stat,--wrap=readlink'] : []),
     '-o', resolve(directory, `${name}-test`)]);
   invoke(resolve(directory, `${name}-test`), []);
 }

@@ -693,6 +693,7 @@ make
 ./build/l compile examples/answer.l --manifest examples/package.json -o build/answer.lbc
 ./build/l run build/answer.lbc                   # Exit code 42
 ./build/l inspect build/answer.lbc
+./build/l pkg --version                    # Sibling lpkg; needs `make lpkg`
 ./build/l run examples/modules.l --manifest examples/package.json
 ./build/l run examples/constants.l --manifest examples/package.json
 ./build/l run examples/static_demo.l --manifest examples/package.json
@@ -709,6 +710,10 @@ make fuzz                                      # Deterministic mutation/model te
 make sanitize
 make coverage                                  # Requires GCC/gcov and Node.js 22+
 ```
+
+Source verbs also accept a post-verb `--mode MODE` (for example
+`--mode l`); see [Modes](docs/MODES.md) for the mode registry,
+precedence and `l pkg` dispatch.
 
 ## L-written frontend slices
 
@@ -862,7 +867,8 @@ These are seed-profile limits, not general L language limits.
 Stage 0 does not implement other primitive types, dynamic strings, file/network
 I/O, nested or array-valued struct fields, pointers/slices, ownership/borrows,
 generics/concepts, dynamic values, GC, classes, effects or native/LLVM output.
-The experimental package manager is a separate tool, not a feature of Stage 0.
+The experimental package manager is a separate tool; Stage 0 only forwards
+`l pkg …` to a sibling `lpkg` (see [Modes](docs/MODES.md)).
 
 ## Modules and manifests
 

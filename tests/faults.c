@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #include "source.h"
 
 /* Linker interposition exercises real error handling without production hooks. */
@@ -13,12 +14,14 @@ size_t __real_fread(void *, size_t, size_t, FILE *);
 int __real_ferror(FILE *);
 int __real_fclose(FILE *);
 int __real_stat(const char *, struct stat *);
+ssize_t __real_readlink(const char *, char *, size_t);
 static bool fail_allocation;
 static int fail_read;
 static bool fail_close;
 static unsigned close_skip;
 static const char *fail_stat_path;
 static int fail_stat_error;
+static int fail_readlink;
 static FILE *io_stream;
 static const char *allocation_path;
 static FILE *allocation_file;
@@ -66,6 +69,10 @@ int __wrap_stat(const char *path, struct stat *info) {
         fail_stat_path = NULL; errno = fail_stat_error; return -1;
     }
     return __real_stat(path, info);
+}
+ssize_t __wrap_readlink(const char *path, char *buf, size_t size) {
+    if (fail_readlink) return -1;
+    return __real_readlink(path, buf, size);
 }
 
 static Ast *frontend(Context *ctx, const char *source) {
@@ -314,6 +321,12 @@ static void protected_output_failure(Context *ctx, const char *path, int error) 
 static void output_stat_failure(Context *ctx) { protected_output_failure(ctx, "build/fault-output.lbc", EACCES); }
 static void manifest_stat_failure(Context *ctx) { protected_output_failure(ctx, "examples/package.json", ENOENT); }
 static void source_stat_failure(Context *ctx) { protected_output_failure(ctx, canonical_path(ctx, "examples/answer.l"), EIO); }
+static void pkg_readlink_failure(Context *ctx) {
+    (void)ctx;
+    fail_readlink = 1;
+    if (l_main(2, (char *[]){"l", "pkg"}) != 74) exit(1);
+    fail_readlink = 0;
+}
 static void bad_expr_analyze(Context *ctx) {
     Ast *ast = frontend(ctx, "int main(){return 0;}");
     ast->functions->body->body->expr->kind = (ExprKind)99;
@@ -537,6 +550,7 @@ int main(void) {
         check(input_eof_budget, 0);
     }
     check(output_stat_failure, 0); check(manifest_stat_failure, 0); check(source_stat_failure, 0);
+    check(pkg_readlink_failure, 0);
     check(bad_expr_analyze, 65); check(bad_stmt_analyze, 65);
     check(bad_expr_lower, 65); check(bad_stmt_lower, 65); check(low_literal, 65);
     check(bad_constant_kind, 65); check(bad_constant_unary, 65); check(bad_constant_binary, 65);

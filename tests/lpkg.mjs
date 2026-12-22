@@ -84,6 +84,13 @@ function checkLManifest() {
   }
   renameSync(configPath, join(app, 'lpkg.json'));
   assert.match(cli(['check'], 65, app).stderr.toString(), /convert the legacy lpkg\.json/);
+
+  cli(['new', 'evilpkg'], 0, tree);
+  const evil = join(tree, 'evilpkg');
+  writeFileSync(config(evil), '{ version = 1; name = "../evil"; prefix = "evilpkg"; source = "src"; dependencies = []; }');
+  assert.match(cli(['build'], 65, evil).stderr.toString(), /invalid package name in [\s\S]*lpkg\.l: \.\.\/evil/);
+  assert.equal(existsSync(join(work, 'evil.lbc')), false);
+  assert.equal(existsSync(join(evil, 'evil.lbc')), false);
 }
 
 function checkLock() {

@@ -238,6 +238,61 @@ status 65 "$compiler" run "$work/bad.lbc"
 printf 'LBC\000' >"$work/bad.lbc"
 status 65 "$compiler" run "$work/bad.lbc"
 
+# Mode registry: extension/--mode resolution, verb gate, and precedence.
+for ext in lnix lsh ltest lbuild lui; do
+    case $ext in
+        lnix) mode_name=nix ;;
+        lsh) mode_name=shell ;;
+        ltest) mode_name=test ;;
+        lbuild) mode_name=build ;;
+        lui) mode_name=ui ;;
+    esac
+    printf 'module x;\n' >"$work/mode.$ext"
+    for verb in check run inspect; do
+        status 65 "$compiler" "$verb" "$work/mode.$ext" --manifest "$work/package.json"
+        grep -Fq "(mode '$mode_name')" "$work/stderr"
+    done
+    rm -f "$work/mode-out.lbc"
+    status 65 "$compiler" compile "$work/mode.$ext" --manifest "$work/package.json" -o "$work/mode-out.lbc"
+    grep -Fq "(mode '$mode_name')" "$work/stderr"
+    test ! -e "$work/mode-out.lbc"
+done
+printf 'module mode;\nint main(){return 42;}\n' >"$work/mode.lnix"
+status 65 "$compiler" check "$work/mode.lnix"
+grep -Fq "(mode 'nix')" "$work/stderr"
+if grep -Fq 'explicit --manifest' "$work/stderr"; then
+    echo 'FAIL: mode gate must precede the manifest requirement' >&2
+    exit 1
+fi
+printf 'module f;\nint main(){return 42;}\n' >"$work/f.lnix"
+status 0 source_compiler check "$work/f.lnix" --mode l
+printf 'module normal;\nint main(){return 42;}\n' >"$work/normal.l"
+status 65 "$compiler" check "$work/normal.l" --mode nix --manifest "$work/package.json"
+grep -Fq "(mode 'nix')" "$work/stderr"
+status 65 "$compiler" check "$work/normal.l" --mode ui --manifest "$work/package.json"
+grep -Fq "(mode 'ui')" "$work/stderr"
+status 64 "$compiler" check "$work/nope.l" --mode bogus --manifest "$work/package.json"
+status 64 "$compiler" check "$work/normal.l" --mode l --mode nix --manifest "$work/package.json"
+status 64 "$compiler" check "$work/normal.l" --manifest "$work/package.json" --mode
+status 65 "$compiler" check "$work/normal.l" --mode bytecode --manifest "$work/package.json"
+cp "$work/first.lbc" "$work/magic.lnix"
+status 0 "$compiler" check "$work/magic.lnix"
+printf 'module input;\nint main(){return 42;}\n' >"$work/a"
+status 0 source_compiler check "$work/a"
+cp "$work/a" "$work/a.lnixx"
+status 0 source_compiler check "$work/a.lnixx"
+status 74 "$compiler" check "$work/nope.lnix" --manifest "$work/package.json"
+printf 'module input;\nint main(){return 42;}\n' >"$root/build/outside-mode.lnix"
+status 65 source_compiler check "$root/build/outside-mode.lnix" --mode l
+grep -Fq 'invalid module declaration' "$work/stderr"
+rm -f "$root/build/outside-mode.lnix"
+mkdir "${work}-mode"
+printf 'module input;\nint main(){return 42;}\n' >"${work}-mode/x.lnix"
+status 65 source_compiler check "${work}-mode/x.lnix" --mode l
+grep -Fq 'invalid module declaration' "$work/stderr"
+rm -rf "${work}-mode"
+status 0 sh -c 'cd "$1" && "$2" check a --manifest "$1/package.json"' sh "$work" "$compiler"
+
 # The same declared source bytes at different absolute paths must produce identical artifacts.
 mkdir "$work/relocated"
 cp "$root/examples/answer.l" "$work/relocated/answer.l"

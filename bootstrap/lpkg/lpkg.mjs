@@ -70,6 +70,9 @@ function readPackage(dir) {
       manifest.dependencies.length > maxEdges) {
     fail(`expected a version 1 package manifest: ${path}`);
   }
+  if (!/^[A-Za-z_][A-Za-z_0-9-]*$/.test(manifest.name)) {
+    fail(`invalid package name in ${path}: ${manifest.name}`);
+  }
   const dependencies = manifest.dependencies.map(dep => {
     if (localPath(dep)) return dep;
     return gitDependency(dep);
