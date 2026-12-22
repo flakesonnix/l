@@ -82,6 +82,14 @@ void write_bytecode(Context *ctx, const Program *p, const char *path) {
             put(file, i.c, 4); put(file, i.line, 4); put(file, i.column, 4);
         }
     }
+    put(file, p->host_count, 4);
+    for (uint32_t n = 0; n < p->host_count; ++n) {
+        const IrHost *h = &p->hosts[n];
+        uint32_t length = (uint32_t)strlen(h->name);
+        put(file, length, 4); fwrite(h->name, 1, length, file);
+        put(file, h->result, 4); put(file, h->parameter_count, 4);
+        for (uint32_t j = 0; j < h->parameter_count; ++j) put(file, h->parameters[j], 4);
+    }
     bool error = ferror(file) != 0;
     if (fclose(file)) error = true;
     if (error) { ctx->status = 74; fail(ctx, 0, 0, "cannot write bytecode output"); }
@@ -179,6 +187,16 @@ Program *read_bytecode(Context *ctx, const unsigned char *data, size_t size) {
             i->c = get(&r, 4); i->line = get(&r, 4); i->column = get(&r, 4);
         }
     }
+    p->host_count = get(&r, 4);
+    if (p->host_count > L_MAX_HOSTS) fail(ctx, 0, 0, "bytecode host limit exceeded");
+    p->hosts = allocate(ctx, p->host_count * sizeof(*p->hosts));
+    for (uint32_t n = 0; n < p->host_count; ++n) {
+        IrHost *h = &p->hosts[n];
+        h->name = get_name(&r); h->result = (Type)get(&r, 4); h->parameter_count = get(&r, 4);
+        if (h->parameter_count > L_MAX_SLOTS) fail(ctx, 0, 0, "bytecode host parameter limit exceeded");
+        h->parameters = allocate(ctx, h->parameter_count * sizeof(*h->parameters));
+        for (uint32_t j = 0; j < h->parameter_count; ++j) h->parameters[j] = (Type)get(&r, 4);
+    }
     if (r.at != r.size) fail(ctx, 0, 0, "trailing data after bytecode");
     verify(ctx, p);
     return p;
@@ -194,7 +212,7 @@ void inspect(const Program *p, FILE *file) {
         "neg.checked", "not", "eq", "ne", "lt", "le", "gt", "ge", "jump", "branch", "call", "return",
         "bounds_check", "clear", "switch", "trap", "global.load", "global.store", "struct.make", "field.load", "field.store",
         "byte.checked", "byte.to_int", "string.length", "string.index",
-        "io.read_byte", "io.write_byte", "io.write_string", "io.write_error"
+        "io.read_byte", "io.write_byte", "io.write_string", "io.write_error", "host.call"
     };
     fprintf(file, "LIR %u.%u; bytecode %u.%u; entry f%u\n", L_IR_MAJOR, L_IR_MINOR, L_BC_MAJOR, L_BC_MINOR, p->entry);
     for (uint32_t n = 0; n < p->string_count; ++n) {
@@ -213,6 +231,10 @@ void inspect(const Program *p, FILE *file) {
         fprintf(file, "struct t%u %s (%u fields)\n", TY_STRUCT + n, s->name, s->field_count);
         for (uint32_t j = 0; j < s->field_count; ++j)
             fprintf(file, "  field %u %s: %s\n", j, s->fields[j].name, ir_type_name(p, s->fields[j].type));
+    }
+    for (uint32_t n = 0; n < p->host_count; ++n) {
+        const IrHost *h = &p->hosts[n];
+        fprintf(file, "host h%u %s -> %s (%u parameters)\n", n, h->name, ir_type_name(p, h->result), h->parameter_count);
     }
     for (uint32_t n = 0; n < p->global_count; ++n)
         fprintf(file, "global g%u %s: %s initial=%d length=%u (0=scalar)\n", n, p->globals[n].name,

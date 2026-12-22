@@ -8,13 +8,15 @@ bytecode; loaded bytecode is verified before execution.
 
 ## Artifact compatibility
 
-IR and bytecode have separate versions, both currently 1.9. The loader
-accepts only the exact bytecode version. Recompile all older artifacts
-from source, including scalar-only 1.8 programs. Version 1.8 added four
-stream opcodes to 1.7; 1.9 added global array lengths and indexed global
-access without changing type or opcode IDs. The
+IR and bytecode have separate versions: IR is 1.9, bytecode is 1.10. The
+loader accepts only the exact bytecode version. 1.10 is breaking:
+recompile all older artifacts from source, including 1.9 and scalar-only
+1.8 programs. Version 1.8 added four stream opcodes to 1.7; 1.9 added
+global array lengths and indexed global access without changing type or
+opcode IDs; 1.10 added the serialized host table and `host.call` (37),
+with IR unchanged at 1.9. The
 [experimental Stage 1 compiler](../bootstrap/stage1/README.md#executable-slice)
-emits the same 1.9 format. Syntax-driver ASTs and VM traces are not serialized.
+emits the same 1.10 format. Syntax-driver ASTs and VM traces are not serialized.
 
 Artifacts contain no timestamps or absolute source paths. With the same
 source dependency closure and package identities, relocation and root
@@ -38,12 +40,20 @@ struct count, enum count, string count. Tables follow in this order:
 | Strings | Length and raw bytes, without padding or terminator. Zero length is valid. |
 | Globals | Name, scalar or element type ID, initial value, and length. Length is zero for a scalar or 1–65,535 for an array. Array initializers must be zero; elements are not serialized. |
 | Functions | Function metadata, slot types and lengths, register types, argument vector, switch entries and instructions. |
+| Hosts (trailer) | Host count, then per host: name, result type ID, parameter count and parameter type IDs. See below. |
 
 Names have a 32-bit length followed by name bytes. Counts, lengths and
 type IDs are 32-bit. Type IDs: `void` 0, `int` 1, `bool` 2, struct `5+n`,
 enum `261+n` (each with `n` from 0 to 255), `byte` 517 and `string` 518.
 Frontend placeholder IDs 3 and 4 are not valid in artifacts. A string
 initializer or string `const` operand `a` is a pool index.
+
+After the functions, the writer appends a host trailer: `u32` host count,
+then per host a name (`u32` length + bytes), result type `u32`, parameter
+count `u32` and parameter type IDs (`u32` each). The trailer is always
+present in 1.10 (the count may be zero); a file ending right after the
+functions is truncated and rejected, as is any byte after the trailer.
+The 32-byte header is unchanged.
 
 ### Selected instruction operands
 
@@ -59,20 +69,28 @@ initializer or string `const` operand `a` is a pool index.
 | `string.length` (31), `string.index` (32) | `dst`: result register; `a`: string register; indexing also uses `b`: `int` index register. |
 | `io.read_byte` (33) | `dst`: `int` result register. |
 | `io.write_byte` (34), `io.write_string` (35), `io.write_error` (36) | `dst == L_NONE`; `a`: `byte` or `string` source register. |
+| `host.call` (37) | `dst`: result register, or `L_NONE` for `void`; `a`: host index; `b`: argument vector offset; `c`: argument count. |
 
 Both global instructions use `c == 0` for scalar access (`b` ignored) or
 `c == 1` for array access (`b` is the index register). Other modes are
 invalid. `trap` stops execution with a VM trap. Intrinsic externs lower
-to ordinary callable functions with fixed bodies; there is no runtime
-symbol lookup or serialized extern metadata.
+to ordinary callable functions with fixed bodies. Host externs lower to
+`host.call` against the serialized host table (names and signatures are
+now serialized); the VM resolves them only against embedder bindings —
+there is still no dynamic symbol lookup or `dlsym`.
 
 ## Verification and execution
 
 The verifier checks type and control-flow consistency, unique register
 definitions and dominance, slot initialization, array and switch metadata,
-call signatures and returns. Initialized, exactly typed globals don't
-initialize local storage. Array access needs an initialized array and
-a dominating `int` index. The VM also checks each element access at
+call signatures and returns. `host.call` is checked like `call` against
+the serialized host signature: the host index must be in range, the
+argument vector must match the declared parameters, a `void` result
+requires `dst == L_NONE` and any other result requires an exactly typed
+`dst`. The host table is limited to 256 hosts (`L_MAX_HOSTS`), at most
+1,024 parameters per host, and value types only (`void` result aside).
+Initialized, exactly typed globals don't initialize local storage. Array
+access needs an initialized array and a dominating `int` index. The VM also checks each element access at
 runtime, independent of any earlier `bounds_check`.
 
 Nominal types keep their identities through storage, calls and returns.
@@ -99,6 +117,29 @@ Supply a verified `Program` that stays live throughout execution, and
 clean the execution context after traps. Static cells start fresh each run;
 stream side effects stay external. Embedders set their own signal policy.
 The CLI ignores `SIGPIPE` where available so broken pipes report I/O errors.
+
+### Host calls
+
+```c
+void l_bind_host(Context *ctx, const char *name, HostFn fn, void *userdata);
+```
+
+Bind host functions by linked name (`pkg::module::name`) before execution;
+`HostFn` is `int32_t (*)(HostCall *)`, returning 0 on success. `HostCall`
+carries `program` (the `Program *`), `args` (flattened `int32_t` cells in
+declaration order; structs occupy field-count cells), `arg_cells`,
+`result` (`NULL` for `void`, otherwise width cells to fill) and
+`userdata`. Returning nonzero traps the VM (70, "host function failed");
+a host with no binding traps 70 "unbound host function". `args`,
+`result` and `program` are valid only during the call: copy anything
+needed and do not retain the pointers. Strings are not supported in host
+signatures yet; the compiler rejects string parameters and results.
+Embedders may set `ctx->step_limit` (0 = default 10M) before execution
+for long-lived programs. Time inside a host function does not count
+toward the step budget (like observer work), so callers must bound it.
+VM traps `longjmp` through active frames, as elsewhere: a host function
+must return normally (or nonzero) — it must not `longjmp` itself, and
+must not let a trap unwind through C++ objects or similar cleanup.
 
 ### VM execution observation
 

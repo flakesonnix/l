@@ -10,7 +10,7 @@
 #define L_IR_MAJOR 1
 #define L_IR_MINOR 9
 #define L_BC_MAJOR 1
-#define L_BC_MINOR 9
+#define L_BC_MINOR 10
 #define L_NONE UINT32_MAX
 #define L_MAX_FUNCTIONS 256u
 #define L_MAX_MODULES 256u
@@ -24,6 +24,7 @@
 #define L_MAX_ENUMS 256u
 #define L_MAX_MEMBERS 1024u
 #define L_MAX_STRINGS 1024u
+#define L_MAX_HOSTS 256u
 #define L_MAX_STRING 65535u
 #define L_MAX_STRING_BYTES 1048576u
 #define L_MAX_REGISTERS 4096u
@@ -37,6 +38,8 @@
 #define L_MAX_STEPS UINT64_C(10000000)
 
 typedef struct Allocation Allocation;
+typedef struct Program Program;
+typedef struct HostBinding HostBinding;
 typedef struct {
     const char *filename;
     jmp_buf failure;
@@ -44,6 +47,10 @@ typedef struct {
     size_t allocated;
     int status;
     unsigned nesting;
+    uint64_t step_limit; /* 0 = L_MAX_STEPS; embedders may raise it for long-lived programs. */
+    HostBinding *hosts;
+    uint32_t host_count;
+    size_t host_capacity;
 } Context;
 
 typedef struct { const char *text; size_t length; uint32_t line, column; int kind; int64_t integer; } Token;
@@ -101,7 +108,7 @@ struct Expr {
     bool named; /* EX_STRUCT initializer spelling; not serialized. */
 };
 struct Decl { Token name, type_name; Type type; bool immutable; uint32_t slot; uint32_t array; Expr *value, *length; Decl *next; };
-typedef enum { IN_NONE, IN_READ_BYTE, IN_WRITE_BYTE, IN_WRITE_STRING, IN_WRITE_ERROR } Intrinsic;
+typedef enum { IN_NONE, IN_READ_BYTE, IN_WRITE_BYTE, IN_WRITE_STRING, IN_WRITE_ERROR, IN_HOST } Intrinsic;
 typedef enum { ST_BLOCK, ST_DECL, ST_EXPR, ST_IF, ST_WHILE, ST_FOR, ST_RETURN, ST_EMPTY, ST_BREAK, ST_CONTINUE, ST_SWITCH } StmtKind;
 struct Stmt {
     StmtKind kind;
@@ -207,7 +214,7 @@ typedef enum {
     OP_JUMP, OP_BRANCH, OP_CALL, OP_RETURN, OP_BOUNDS, OP_CLEAR, OP_SWITCH, OP_TRAP,
     OP_GLOBAL_LOAD, OP_GLOBAL_STORE, OP_STRUCT, OP_FIELD, OP_FIELD_STORE, OP_TO_BYTE, OP_TO_INT,
     OP_STRING_LENGTH, OP_STRING_INDEX,
-    OP_READ_BYTE, OP_WRITE_BYTE, OP_WRITE_STRING, OP_WRITE_ERROR, OP_COUNT
+    OP_READ_BYTE, OP_WRITE_BYTE, OP_WRITE_STRING, OP_WRITE_ERROR, OP_HOST_CALL, OP_COUNT
 } Opcode;
 typedef struct { Opcode op; uint32_t dst, a, b, c, line, column; } Instruction;
 typedef struct { int32_t value; uint32_t target; } SwitchEntry;
@@ -228,7 +235,8 @@ typedef struct { char *name; Type type; } IrField;
 typedef struct { char *name; uint32_t field_count; IrField *fields; } IrStruct;
 typedef struct { char *name; int32_t value; } IrMember;
 typedef struct { char *name; uint32_t member_count; IrMember *members; } IrEnum;
-typedef struct {
+typedef struct { char *name; Type result; uint32_t parameter_count; Type *parameters; } IrHost;
+struct Program {
     uint32_t function_count, entry;
     IrFunction *functions;
     uint32_t global_count;
@@ -239,7 +247,23 @@ typedef struct {
     IrEnum *enums;
     uint32_t string_count;
     IrString *strings;
-} Program;
+    uint32_t host_count;
+    IrHost *hosts;
+};
+
+typedef struct {
+    const Program *program; /* String pool and tables, valid during the call. */
+    const int32_t *args; /* Flattened cells in declaration order; structs occupy field_count cells. */
+    uint32_t arg_cells;
+    int32_t *result; /* NULL for void results; otherwise width(result) cells to fill. */
+    void *userdata;
+} HostCall;
+typedef int32_t (*HostFn)(HostCall *); /* Return 0 on success; nonzero traps the VM. */
+struct HostBinding {
+    char *name;
+    HostFn fn;
+    void *userdata;
+};
 
 typedef enum { VM_INSTRUCTION, VM_BRANCH } VmEventKind;
 typedef struct { VmEventKind kind; uint32_t function, pc, arm; } VmEvent;
@@ -280,6 +304,7 @@ void inspect(const Program *, FILE *);
 int32_t execute_program(Context *, const Program *);
 int32_t execute_program_io(Context *, const Program *, FILE *, FILE *, FILE *);
 int32_t execute_program_observed(Context *, const Program *, FILE *, FILE *, FILE *, VmObserver, void *);
+void l_bind_host(Context *, const char *, HostFn, void *);
 int l_main(int, char **);
 
 #endif

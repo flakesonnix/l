@@ -64,7 +64,7 @@ function pair(name, modules, {
     assert.match(stage0.stderr.toString(), reference, name);
   } else {
     assert.equal(stage1.stderr.length, 0, name);
-    assert.equal(stage1.stdout.subarray(0, 8).toString('hex'), '4c42430001000900', name);
+    assert.equal(stage1.stdout.subarray(0, 8).toString('hex'), '4c42430001000a00', name);
     const bytecode = resolve(stage1Folder, 'program.lbc');
     writeFileSync(bytecode, stage1.stdout);
     assert.equal(run(vm, ['check', bytecode], 0).stderr.length, 0, name);
@@ -641,13 +641,24 @@ pair('stream-read-is-not-constant', {
 pair('stream-import-is-not-implicit', {
   'src/main.l': main('', 'std::io::read_byte()'),
 }, { ...ioProject, error: /unknown binding/, reference: /unknown qualified name/ });
-pair('extern-outside-std-io', {
-  'src/main.l': [
-    'module app.main;',
-    'pub extern int read_byte(); pub let main = fn(): int => 42;',
-    'pub extern int read_byte(); int main(){return 42;}',
-  ],
-}, { error: /extern requires a supported public std.io signature/, reference: /extern declarations are only supported in module std\.io/ });
+{
+  // Documented divergence: general host externs are Stage 0 only (BC 1.10);
+  // the Stage 1 compiler still rejects externs outside std.io.
+  const name = 'extern-outside-std-io';
+  projects++;
+  const stage1Folder = resolve(work, name, 'stage1');
+  const stage0Folder = resolve(work, name, 'stage0');
+  const manifest = writeProject(stage1Folder, {
+    'src/main.l': 'module app.main;\npub extern int read_byte(); pub let main = fn(): int => 42;',
+  }, ownRoots, []);
+  const legacyManifest = writeProject(stage0Folder, {
+    'src/main.l': 'module app.main;\npub extern int read_byte(); int main(){return 42;}',
+  }, ownRoots, []);
+  const stage1 = run(process.execPath, [adapter, '--vm', vm, '--driver', driver, '--manifest', manifest, 'app.main'], 65);
+  assert.match(stage1.stderr.toString(), /extern requires a supported public std\.io signature/, name);
+  const stage0 = run(vm, ['run', resolve(stage0Folder, 'src/main.l'), '--manifest', legacyManifest], 42);
+  assert.equal(stage0.stderr.length, 0, name);
+}
 for (const declaration of ['extern int read_byte();', 'pub extern string read_byte();',
   'pub extern void write_byte(int value);', 'pub extern void write_string(string a, string b);',
   'pub extern void unsupported(string value);']) {

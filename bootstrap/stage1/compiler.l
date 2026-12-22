@@ -1,4 +1,4 @@
-// Narrow L-written compiler: provisional syntax to existing 1.9 bytecode.
+// Narrow L-written compiler: provisional syntax to existing 1.10 bytecode.
 // Collect file declarations, resolve imports and analyze values before lowering.
 module l.compiler.compiler;
 

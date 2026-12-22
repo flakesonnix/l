@@ -311,6 +311,7 @@ Program *lower(Context *ctx, Ast *ast) {
         g->name = linked_name(ctx, global->module, global->scope, global->name);
         g->type = global->type; g->initial = global->integer; g->length = global->array;
     }
+    size_t host_capacity = 0;
     uint32_t index = 0;
     for (Function *fn = ast->functions; fn; fn = fn->next, ++index) {
         IrFunction *f = &p->functions[index];
@@ -325,7 +326,28 @@ Program *lower(Context *ctx, Ast *ast) {
         Lower l = { ctx, p, f, NULL };
         if (fn->is_extern) {
             /* Intrinsics keep normal call signatures but receive fixed VM bodies. */
-            if (fn->intrinsic == IN_READ_BYTE) {
+            if (fn->intrinsic == IN_HOST) {
+                uint32_t hid = p->host_count;
+                for (uint32_t j = 0; j < p->host_count; ++j)
+                    if (!strcmp(p->hosts[j].name, f->name)) token_fail(ctx, fn->name, "duplicate host function name");
+                reserve(ctx, (void **)&p->hosts, &host_capacity, hid + 1, sizeof(*p->hosts));
+                p->hosts[hid] = (IrHost){f->name, fn->result, fn->parameter_count, allocate(ctx, fn->parameter_count * sizeof(Type))};
+                uint32_t param_index = 0;
+                for (Decl *param = fn->parameters; param; param = param->next, ++param_index)
+                    p->hosts[hid].parameters[param_index] = param->type;
+                ++p->host_count;
+                uint32_t start = f->argument_count;
+                reserve(ctx, (void **)&f->arguments, &f->argument_capacity, start + fn->parameter_count, sizeof(uint32_t));
+                for (uint32_t j = 0; j < fn->parameter_count; ++j) {
+                    uint32_t r = reg(&l, f->slots[j]);
+                    emit(&l, fn->name, OP_LOAD, r, j, 0, 0);
+                    f->arguments[start + j] = r;
+                }
+                f->argument_count += fn->parameter_count;
+                uint32_t result = fn->result == TY_VOID ? L_NONE : reg(&l, fn->result);
+                emit(&l, fn->name, OP_HOST_CALL, result, hid, start, fn->parameter_count);
+                emit(&l, fn->name, OP_RETURN, 0, result, 0, 0);
+            } else if (fn->intrinsic == IN_READ_BYTE) {
                 uint32_t r = reg(&l, TY_INT);
                 emit(&l, fn->name, OP_READ_BYTE, r, 0, 0, 0);
                 emit(&l, fn->name, OP_RETURN, 0, r, 0, 0);
@@ -394,7 +416,7 @@ static void access_mode(Context *ctx, const IrFunction *f, uint32_t slot, Instru
 static bool defines(Opcode op) {
     return op <= OP_LOAD || (op >= OP_ADD && op <= OP_GE) || op == OP_CALL || op == OP_GLOBAL_LOAD ||
         op == OP_STRUCT || op == OP_FIELD || op == OP_TO_BYTE || op == OP_TO_INT || op == OP_STRING_LENGTH ||
-        op == OP_STRING_INDEX || op == OP_READ_BYTE;
+        op == OP_STRING_INDEX || op == OP_READ_BYTE || op == OP_HOST_CALL;
 }
 static unsigned successors(Context *ctx, const IrFunction *f, uint32_t pc, uint32_t next[L_MAX_CASES + 1]) {
     Instruction i = f->code[pc];
@@ -472,7 +494,7 @@ static void dataflow(Context *ctx, const IrFunction *f, bool **seen_out) {
         case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV: case OP_REM:
         case OP_EQ: case OP_NE: case OP_LT: case OP_LE: case OP_GT: case OP_GE: case OP_STRING_INDEX:
             use(ctx, bits, i.a); use(ctx, bits, i.b); break;
-        case OP_CALL:
+        case OP_CALL: case OP_HOST_CALL:
             for (uint32_t j = 0; j < i.c; ++j) use(ctx, bits, f->arguments[i.b + j]);
             break;
         case OP_RETURN: if (i.a != L_NONE) use(ctx, bits, i.a); break;
@@ -498,6 +520,14 @@ void verify(Context *ctx, const Program *p) {
         if (length > L_MAX_STRING) invalid(ctx, "string length exceeds limit");
         if (length > L_MAX_STRING_BYTES - string_bytes) invalid(ctx, "string table exceeds byte limit");
         string_bytes += length;
+    }
+    if (p->host_count > L_MAX_HOSTS) invalid(ctx, "too many host functions");
+    for (uint32_t n = 0; n < p->host_count; ++n) {
+        const IrHost *h = &p->hosts[n];
+        if (h->result != TY_VOID && !value_type(p, h->result)) invalid(ctx, "invalid host result type");
+        if (h->parameter_count > L_MAX_SLOTS) invalid(ctx, "invalid host parameter count");
+        for (uint32_t j = 0; j < h->parameter_count; ++j)
+            if (!value_type(p, h->parameters[j])) invalid(ctx, "invalid host parameter type");
     }
     if (p->enum_count > L_MAX_ENUMS) invalid(ctx, "too many enums");
     for (uint32_t n = 0; n < p->enum_count; ++n) {
@@ -559,7 +589,7 @@ void verify(Context *ctx, const Program *p) {
         for (uint32_t pc = 0; pc < f->code_count; ++pc) {
             Instruction i = f->code[pc];
             if (i.op >= OP_COUNT) invalid(ctx, "unknown opcode");
-            if (defines(i.op) && !(i.op == OP_CALL && i.dst == L_NONE)) {
+            if (defines(i.op) && !((i.op == OP_CALL || i.op == OP_HOST_CALL) && i.dst == L_NONE)) {
                 (void)register_type(ctx, f, i.dst);
                 if (defined[i.dst]) invalid(ctx, "multiple SSA definitions");
                 defined[i.dst] = true;
@@ -641,6 +671,18 @@ void verify(Context *ctx, const Program *p) {
                     same(ctx, register_type(ctx, f, f->arguments[i.b + j]), slot_type(ctx, callee, j));
                 break;
             }
+            case OP_HOST_CALL: {
+                if (i.a >= p->host_count) invalid(ctx, "unknown host function");
+                const IrHost *h = &p->hosts[i.a];
+                if (i.c != h->parameter_count || i.b > f->argument_count || i.c > f->argument_count - i.b)
+                    invalid(ctx, "invalid host call argument vector");
+                if (h->result == TY_VOID) {
+                    if (i.dst != L_NONE) invalid(ctx, "void host call defines a register");
+                } else same(ctx, register_type(ctx, f, i.dst), h->result);
+                for (uint32_t j = 0; j < i.c; ++j)
+                    same(ctx, register_type(ctx, f, f->arguments[i.b + j]), h->parameters[j]);
+                break;
+            }
             case OP_RETURN:
                 if (f->result == TY_VOID) {
                     if (i.a != L_NONE) invalid(ctx, "void return has a value");
@@ -672,7 +714,7 @@ void verify(Context *ctx, const Program *p) {
         for (uint32_t pc = 0; pc < f->code_count; ++pc) {
             if (!seen[pc]) continue;
             Instruction i = f->code[pc];
-            if (defines(i.op) && !(i.op == OP_CALL && i.dst == L_NONE)) reachable_defined[i.dst] = true;
+            if (defines(i.op) && !((i.op == OP_CALL || i.op == OP_HOST_CALL) && i.dst == L_NONE)) reachable_defined[i.dst] = true;
         }
         for (uint32_t j = 0; j < f->register_count; ++j)
             if (!reachable_defined[j]) invalid(ctx, "SSA register has no definition");

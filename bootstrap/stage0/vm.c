@@ -55,7 +55,7 @@ static void run(Vm *vm, uint32_t index, const int32_t *args, uint32_t depth, Ins
     uint32_t pc = 0;
     for (;;) {
         Instruction i = f->code[pc++];
-        if (++vm->steps > L_MAX_STEPS) trap(vm, i, "instruction limit exceeded (10000000)");
+        if (++vm->steps > (vm->ctx->step_limit ? vm->ctx->step_limit : L_MAX_STEPS)) trap(vm, i, "instruction limit exceeded");
         observe(vm, VM_INSTRUCTION, index, pc - 1, L_NONE);
         int32_t a, b;
         switch (i.op) {
@@ -168,6 +168,26 @@ static void run(Vm *vm, uint32_t index, const int32_t *args, uint32_t depth, Ins
             release(vm->ctx, arguments);
             break;
         }
+        case OP_HOST_CALL: {
+            const IrHost *host = &vm->program->hosts[i.a];
+            HostBinding *binding = NULL;
+            for (uint32_t j = 0; j < vm->ctx->host_count; ++j)
+                if (!strcmp(vm->ctx->hosts[j].name, host->name)) { binding = &vm->ctx->hosts[j]; break; }
+            if (!binding) trap(vm, i, "unbound host function");
+            uint32_t cells = 0;
+            for (uint32_t j = 0; j < i.c; ++j) cells += width(vm->program, f->registers[f->arguments[i.b + j]]);
+            int32_t *arguments = allocate(vm->ctx, cells * sizeof(*arguments));
+            uint32_t at = 0;
+            for (uint32_t j = 0; j < i.c; ++j) { uint32_t source = f->arguments[i.b+j], count = width(vm->program, f->registers[source]); memcpy(arguments+at, &R(source), count*sizeof(int32_t)); at += count; }
+            uint32_t result_cells = host->result == TY_VOID ? 0 : width(vm->program, host->result);
+            int32_t *result = result_cells ? allocate(vm->ctx, result_cells * sizeof(*result)) : NULL;
+            HostCall call = { vm->program, arguments, cells, result, binding->userdata };
+            if (binding->fn(&call)) trap(vm, i, "host function failed");
+            if (result) memcpy(&R(i.dst), result, result_cells * sizeof(int32_t));
+            release(vm->ctx, result);
+            release(vm->ctx, arguments);
+            break;
+        }
         case OP_RETURN: {
             if (i.a != L_NONE) memcpy(result, &R(i.a), width(vm->program, f->result) * sizeof(int32_t));
             release(vm->ctx, elements); release(vm->ctx, offsets); release(vm->ctx, registers); release(vm->ctx, reg_offsets);
@@ -197,6 +217,15 @@ static void run(Vm *vm, uint32_t index, const int32_t *args, uint32_t depth, Ins
     }
 }
 #undef R
+
+void l_bind_host(Context *ctx, const char *name, HostFn fn, void *userdata) {
+    for (uint32_t j = 0; j < ctx->host_count; ++j) {
+        if (strcmp(ctx->hosts[j].name, name)) continue;
+        ctx->hosts[j].fn = fn; ctx->hosts[j].userdata = userdata; return;
+    }
+    reserve(ctx, (void **)&ctx->hosts, &ctx->host_capacity, ctx->host_count + 1, sizeof(*ctx->hosts));
+    ctx->hosts[ctx->host_count++] = (HostBinding){ copy_text(ctx, name, strlen(name)), fn, userdata };
+}
 
 int32_t execute_program(Context *ctx, const Program *p) {
     return execute_program_io(ctx, p, stdin, stdout, stderr);

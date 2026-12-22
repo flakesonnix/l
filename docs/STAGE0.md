@@ -156,10 +156,19 @@ See [static_buffers.l](../examples/static_buffers.l) for shared byte storage.
 
 ## Extern declarations
 
-`pub extern Result name(parameters);` is accepted only at module scope in
-`std.io`, with one of the four [exact intrinsic signatures](../README.md#standard-stream-io).
+`pub extern Result name(parameters);` is accepted only at module scope, not
+in a namespace, and must be `pub`. In `std.io` it must match one of the four
+[exact intrinsic signatures](../README.md#standard-stream-io), which are
+unchanged. Any other `pub` extern is a general host call: parameters and
+result may be scalar (`int`, `bool`, `byte`, enum) or struct values only;
+string parameters and results are rejected. Its host name is the linked
+name (`pkg::module::name`), and a duplicate host name in one program is
+rejected at compile time. The CLI (`l run`) binds no hosts, so calling one
+traps (70, "unbound host function"); embedders bind hosts with
+`l_bind_host` (see [Host calls](BYTECODE.md#host-calls)).
+
 Transparent scalar aliases are resolved first; parameter names and `const`
 do not affect the signature. Private, namespaced, unknown or incorrectly
 typed externs fail even when unused. A matching name without `extern`
-is an ordinary function. Intrinsics are not constant expressions. They use
-normal argument order and call and instruction budgets. This is not an FFI.
+is an ordinary function. Externs are not constant expressions. They use
+normal argument order and call and instruction budgets.

@@ -73,6 +73,8 @@ program 70 'int main(){return -2147483648/-1;}'
 program 70 'int main(){return -2147483648%-1;}'
 program 70 'int recurse(){return recurse();}int main(){return recurse();}'
 program 70 'int main(){while(true){}return 0;}'
+program 70 'pub extern int host_add(int a, int b); int main(){return host_add(20, 22);}' 'unbound host function'
+program 70 'pub extern void host_note(int value); pub struct Point { int x; int y; }; pub extern Point host_move(Point p, int dx); int main(){ Point p = host_move(Point{1,2}, 3); host_note(p.x); return p.x; }' 'unbound host function'
 
 program 42 'int main(){int a[3];a[0]=40;a[2]=2;return a[0]+a[1]+a[2];}'
 program 0 'int main(){int a[65535];int b[1];return a[65534]+b[0];}'
@@ -178,6 +180,12 @@ for module in math ascii strings fmt; do
     cmp "$expected" "$work/stdout"
     test ! -s "$work/stderr"
 done
+
+printf 'gap = 4\nname = lwm\nbad line\n' >"$work/lconfig.in"
+status 0 sh -c 'printf "gap = 4\nname = lwm\n" | "$1" run "$2/examples/lconfig.l" --manifest "$2/examples/package.json" > "$3"' sh "$compiler" "$root" "$work/lconfig.out"
+printf 'gap=4\nname=lwm\n' >"$work/lconfig.expected"
+cmp "$work/lconfig.expected" "$work/lconfig.out"
+status 1 sh -c 'printf "bad line\n" | "$1" run "$2/examples/lconfig.l" --manifest "$2/examples/package.json"' sh "$compiler" "$root"
 
 status 64 "$compiler"
 status 64 "$compiler" unknown ignored
