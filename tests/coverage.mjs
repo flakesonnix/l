@@ -37,6 +37,7 @@ for (const name of ['unit-lexer', 'unit-expressions', 'unit-statements', 'unit-m
 invoke('node', ['tests/modes.mjs', resolve(directory, 'l')]);
 invoke('node', ['tests/lnix.mjs', resolve(directory, 'l')]);
 invoke('node', ['tests/lpkg-semver.mjs', resolve(directory, 'l')]);
+invoke('node', ['tests/lpkg-local.mjs', resolve(directory, 'l')]);
 invoke(cc, ['-std=c11', '--coverage', ...objects, 'tests/frontend.c', '-o', resolve(directory, 'frontend-test')]);
 invoke(resolve(directory, 'frontend-test'), []);
 for (const name of ['faults', 'verifier', 'observer', 'hostcall', 'hostfs', 'fuzz']) {

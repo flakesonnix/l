@@ -128,6 +128,8 @@ The CLI ignores `SIGPIPE` where available so broken pipes report I/O errors.
 
 ```c
 void l_bind_host(Context *ctx, const char *name, HostFn fn, void *userdata);
+void l_bind_host_typed(Context *ctx, const char *name, HostFn fn, void *userdata,
+    Type result, const Type *params, uint32_t param_count);
 ```
 
 Bind host functions by linked name (`pkg::module::name`) before execution;
@@ -140,13 +142,27 @@ declaration order; structs occupy field-count cells), `arg_cells`,
 itself after returning — it points at stack state). Tagged result cells
 are `>= 2^31`: store them with `memcpy`, not assignment. Returning
 nonzero traps the VM (70, "host function failed");
-a host with no binding traps 70 "unbound host function". Binding is by
-name only — `l_bind_host` carries no signature, and the bytecode's own
-host declaration is the marshalling contract — so a host must check
-`arg_cells` against the flattened cell count it expects for its
-parameters before interpreting `args`, and must resolve string cells
-via `string_view` (below) rather than treating a cell as an index or
-length. `args`,
+a host with no binding traps 70 "unbound host function".
+
+Plain `l_bind_host` remains by name only and unchecked: it carries no
+signature, and the bytecode's own host declaration is the marshalling
+contract, so a plain-bound host must check `arg_cells` against the
+flattened cell count it expects for its parameters before interpreting
+`args`, and must resolve string cells via `string_view`/`copy_string`
+(below) rather than treating a cell as an index or length.
+
+`l_bind_host_typed` additionally records the expected result type and
+parameter types (the `params` array is copied; the caller owns it only
+for the call). At the start of every execution — in
+`execute_program_observed`, before the entry function runs — each
+program host with a typed binding is compared against the serialized
+host table (result type, parameter count, and each parameter `Type`
+exactly, so struct/enum IDs must be the program's own). A mismatch sets
+status 70 and fails with `VM trap: host binding signature mismatch for
+'<name>'` before `main` runs and before any host function is invoked in
+that execution. Hosts with no binding or only a plain binding skip this
+check (unbound still traps at the callsite; plain stays unchecked, above).
+`args`,
 `result` and `program` are valid only during the call: copy anything
 needed and do not retain the pointers. Embedders may set
 `ctx->step_limit` (0 = default 10M) before execution for long-lived
@@ -165,7 +181,21 @@ such a cell only via
 `bytes` and the explicit `len` give the string's bytes — length is
 explicit, no terminator is assumed, and embedded NULs are legal. The
 bytes are borrowed and valid only during the call; copy anything
-needed beyond it rather than retaining the pointer.
+needed beyond it rather than retaining the pointer. `string_view`
+returns `-1` for an invalid cell and likewise when `bytes` or `length`
+is `NULL` (checked before any dereference).
+
+To keep bytes beyond the call, use the owned-copy helper instead:
+`call->copy_string(call, cell, dst, cap)` resolves the same cell and
+copies its bytes into caller storage `dst` (no terminator written),
+returning the byte count copied, or `-1` for an invalid cell (including
+a foreign-epoch dynamic cell), a `NULL` `dst`, or `cap` smaller than
+the string length. `copy_string` allocates nothing and never traps.
+The copy in `dst` is caller-owned and may be retained after the call —
+unlike the borrowed `string_view` pointer — but the `HostCall`, the
+cell, and `impl` remain valid only during the call, so the copy must
+be made inside the host function. An empty string returns 0 provided
+`dst` is non-`NULL`.
 
 For a `string` result, copy bytes into VM-owned storage with
 `call->intern_string(call, bytes, len)` and store the returned encoded
@@ -176,6 +206,18 @@ bytes, the existing cell is returned and no new slot or byte budget is
 consumed. The VM resolves pool and dynamic strings uniformly
 everywhere (length, index, equality and writes).
 
+Interning performs no allocation. The dynamic-string table
+(`L_MAX_STRINGS` entries) and a 1 MiB byte arena
+(`L_MAX_STRING_BYTES`) are preallocated once per execution, at
+execution start, and freed on successful completion (after a trap they
+stay charged to the `Context` until `cleanup()`, per the embedding
+contract above). `host_intern` only scans for a duplicate, then copies
+into the next arena slice, so it can never fail by longjmping through
+the host frame (F6): every failure is the `UINT32_MAX` sentinel below.
+VM-owned allocations at execution start (arena, table, globals) can
+still fail with `longjmp` from the VM frame — never from inside a host
+call.
+
 Dynamic cells are encoded as `tag|epoch<<23|index`: bit 31 is the
 tag, bits 30..23 are an 8-bit execution epoch, and bits 22..0 are the
 dynamic-table index. The epoch is incremented on the `Context` at the
@@ -185,7 +227,8 @@ another execution has a foreign epoch and is invalid — `string_view`
 returns `-1` for it and VM string operations trap (70) on it — even
 if its index happens to be in range in the current execution.
 
-`intern_string` returns `UINT32_MAX` when `len > 65535`, when the
+`intern_string` never traps or longjmps; it returns `UINT32_MAX` when
+`len > 65535`, when the
 execution already holds 1,024 distinct dynamic strings, when the new
 bytes would take the execution's aggregate dynamic-string bytes over
 1 MiB (`L_MAX_STRING_BYTES`, dedup hits exempt above), or when
@@ -210,9 +253,51 @@ hosts must fill every result cell they declare.
 
 Invalid cells: `string_view` returns `-1` for a cell that is neither
 a valid pool index nor a valid dynamic string (including a
-foreign-epoch dynamic cell). VM string operations
+foreign-epoch dynamic cell) and for `NULL` out-pointers;
+`copy_string` returns `-1` for an invalid cell, a `NULL` destination,
+or a too-small `cap`. VM string operations
 (length, index, equality, write) on a bogus cell trap (70) instead of
 resolving it.
+
+### CLI bindings (`l run`)
+
+For `l run` only — source `l` (core) mode and `bytecode` mode alike,
+after the mode gate — the CLI binds thirteen hosts, all typed
+(`l_bind_host_typed` via `l_bind_cli_fs`/`l_bind_cli_env`/`l_bind_cli_hash`
+in `main.c`), so a bytecode trailer disagreeing with a CLI shape traps
+70 (`host binding signature mismatch`) before the entry function runs.
+`check`/`compile`/`inspect` and `l eval` bind nothing; reserved modes
+are gated (65) and never reach execution. Any other host extern still
+traps (70, "unbound host function"). Link names are
+`stdlib::std::<module>::<name>`; signatures (`stdlib/fs.l`,
+`stdlib/env.l`, `stdlib/hash.l`):
+
+| Module | Host | Signature | Result / errors |
+| --- | --- | --- | --- |
+| `std.fs` | `fs_open` | `int(string)` | handle ≥ 1 (16 slots), `-1` on failure |
+| `std.fs` | `fs_read_byte` | `int(int)` | byte 0..255; `-1` EOF (CLI also maps read error to `-1`), `-2` invalid handle |
+| `std.fs` | `fs_write_string` | `int(int, string)` | `0` ok (flushed per call), `-1` error, `-2` invalid handle |
+| `std.fs` | `fs_close` | `int(int)` | `0` ok, `-2` invalid handle |
+| `std.fs` | `fs_exists` | `int(string)` | `1`/`0` |
+| `std.fs` | `fs_mkdir` | `int(string)` | `0` ok (one directory, mode 0755, no parents), `-1` failure |
+| `std.fs` | `fs_is_dir` | `int(string)` | `1`/`0` |
+| `std.fs` | `fs_list` | `string(string, int)` | index-th entry name, sorted, `.`/`..` excluded (at most 256 retained); `""` when out of range or the directory cannot be opened |
+| `std.env` | `env_argc` | `int()` | `1 +` tail-arg count (below) |
+| `std.env` | `env_arg` | `string(int)` | `0` = input path as given on the command line, `1..` = tail args in order, else `""` |
+| `std.hash` | `hash_new` | `int()` | SHA-256 handle ≥ 1 (16 slots), `-1` when none free |
+| `std.hash` | `hash_update` | `int(int, string)` | `0` ok, `-1` invalid handle |
+| `std.hash` | `hash_final` | `string(int)` | 64-char lowercase hex digest, frees the handle; `""` invalid handle |
+
+Filesystem paths longer than the CLI's 1024-byte buffer or containing
+an embedded NUL yield each host's failure value above.
+
+Tail args: tokens after the first `--` in
+`l run FILE [--manifest PACKAGE.json] -- tail...` (or the `.lbc` form)
+are the program's arguments, taken verbatim — option parsing stops, so
+tail tokens may start with `-`. `env_argc()` is `1 +` the tail count
+(1 with no `--`), `env_arg(0)` is the input `FILE` token, and
+`env_arg(i)` for `i ≥ 1` is the `i`-th tail arg. At most 64 tail args
+are accepted; a 65th exits with usage (64) before the input is read.
 
 ### VM execution observation
 

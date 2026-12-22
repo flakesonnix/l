@@ -169,7 +169,7 @@ static const IrHost *find_host(const Program *p, const char *name) {
     return NULL;
 }
 static void check_hosts(const Program *p) {
-    check(p && p->host_count == 5, "fixture program does not declare five hosts");
+    check(p && p->host_count == 9, "fixture program does not declare nine hosts");
     const IrHost *host;
     host = find_host(p, FS_OPEN_NAME);
     check(host && host->parameter_count == 1, "fs_open linked name/arity differs");

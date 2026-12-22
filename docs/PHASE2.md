@@ -1,8 +1,11 @@
 # Phase 2: L Self-Hosted Package Management
 
-Status: WS1–WS5 implemented (this change, in the working tree);
-WS6 remains later and is not implemented here — its acceptance
-commands below are future tests, not part of this change.
+Status: WS1–WS5 implemented. Step-2 security + capabilities are
+implemented in the working tree (typed bindings with startup signature
+validation, `copy_string`, the preallocated intern arena, helper
+`NULL` guards, and CLI `std.fs`/`std.env`/`std.hash` bindings for
+`l run`); WS6 remains later and is not implemented here — its
+acceptance commands below are future tests, not part of this change.
 This Phase 2 is the package-management programme. It is not "P2" in
 [SYSTEMS-ROADMAP.md](SYSTEMS-ROADMAP.md) (persistent VM exports); WS2 below
 is the analogue of that roadmap's P6 stdlib-systems-modules item.
@@ -18,20 +21,24 @@ to — at most — a thin reference embedder.
 Non-goals: no general FFI, no pointers or `dlsym` across the boundary, no
 callbacks from C into L, no native codegen, no registry (WS6 is later),
 no promise that Stage 1 (the experimental L compiler) gains hostcalls in
-this phase. Nothing below is implemented until its acceptance commands pass.
+this phase. Each workstream's acceptance commands must pass before
+its status is claimed implemented.
 
 ## Layered architecture
 
 ```text
-L layer            stdlib wrappers (std.fs/time/hash), pkg-manager L,
-                   .lnix evaluator, user programs
+L layer            stdlib wrappers (std.fs/env/hash; std.time
+                   embedder-only), pkg-manager L, .lnix evaluator,
+                   user programs
 ----------------   --------------------------------------------- ---------
 Hostcall ABI       BC 1.10 host trailer + host.call (37), l_bind_host,
-                   HostCall cells, string_view / intern_string,
-                   traps (70) and per-execution limits
+                   l_bind_host_typed, HostCall cells, string_view /
+                   copy_string / intern_string, traps (70) and
+                   per-execution limits
 ----------------   --------------------------------------------- ---------
-Host Capability    embedder C code: std.fs / std.time / std.hash /
-layer              process+git spawn, allowlists, sandbox roots
+Host Capability    embedder C code: std.fs / std.env / std.hash (CLI
+layer              `l run`), std.time, process+git spawn, allowlists,
+                   sandbox roots
 ----------------   --------------------------------------------- ---------
 OS                 POSIX filesystem, clock, SHA-256, git, compiler binary
 ```
@@ -54,17 +61,18 @@ spec change says otherwise.
 
 | Fact | Evidence |
 | --- | --- |
-| General hostcalls exist (scalar/struct), BC 1.10, `l_bind_host`, per-call step budget | `bootstrap/stage0/vm.c:206`, `bootstrap/stage0/vm.c:256`; commit `8a7ea95` |
-| String hostcall transfer: implemented (WS1), hardened Step 2 — result-cell validation + poison-fill, execution epoch, intern dedup + 1 MiB aggregate budget, duplicate-host-name verifier check | `bootstrap/stage0/l.h:254`, `bootstrap/stage0/vm.c:33`, `bootstrap/stage0/lir.c:531` |
-| CLI `l run` binds only the five `std.fs` hosts (Core/bytecode only); any other host extern traps 70 | `bootstrap/stage0/main.c` (`bind_cli_fs`), `docs/MODES.md`; `tests/modules.mjs` |
+| General hostcalls exist (scalar/struct), BC 1.10, `l_bind_host` (plain, unchecked) + `l_bind_host_typed` with startup signature validation (mismatch trap 70 before entry), per-call step budget | `bootstrap/stage0/vm.c:307`, `bootstrap/stage0/vm.c:313`, `bootstrap/stage0/vm.c:348`; commit `8a7ea95` for the original `l_bind_host` |
+| String hostcall transfer: implemented (WS1), hardened Step 2 — result-cell validation + poison-fill, execution epoch, intern dedup + 1 MiB aggregate budget, duplicate-host-name verifier check; Step-2 additions: `copy_string` owned-copy helper, preallocated intern arena (no allocation during intern), `NULL` guards in `host_view`/`copy_string` | `bootstrap/stage0/l.h:271`, `bootstrap/stage0/vm.c:43`, `bootstrap/stage0/vm.c:60`, `bootstrap/stage0/vm.c:342`, `bootstrap/stage0/lir.c:532` |
+| CLI `l run` binds thirteen typed hosts (Core/bytecode only): `std.fs` ×8 (incl. `fs_mkdir`/`fs_is_dir`/`fs_list`), `std.env` ×2 (tail args after `--`), `std.hash` ×3; any other host extern traps 70 (unbound) or 70 (typed signature mismatch, before entry) | `bootstrap/stage0/main.c` (`l_bind_cli_fs`/`l_bind_cli_env`/`l_bind_cli_hash`), `docs/MODES.md`; `tests/modules.mjs` |
 | Stage 1 has **no** hostcalls: only the four `std.io` intrinsics; other externs rejected | `bootstrap/stage1/intrinsics.l`, `bootstrap/stage1/diagnostics.l:62` |
 | `lpkg` is still Node: manifest parse, tree walk, Git fetch, SHA-256, lock I/O in `bootstrap/lpkg/*.mjs`; L resolver validates a host-supplied snapshot and emits compiler JSON | `bootstrap/lpkg/lpkg.mjs`, `bootstrap/lpkg/resolver.l`, [LPKG.md](LPKG.md) |
 | `.lnix` accepts `eval` only (literal-only evaluator, exits 0/65/74); `.lbuild`/`.ltest`/`.lsh`/`.lui` remain reserved, every verb exits 65 | `bootstrap/stage0/main.c:26` (MODES table), `bootstrap/lpkg/lnix.l`, [MODES.md](MODES.md) |
-| Stdlib today: `std.io` (4 intrinsics), `std.fs` (host externs), `math`, `ascii`, `strings`, `fmt` — no time/hash/env | `stdlib/` |
+| Stdlib today: `std.io` (4 intrinsics), `std.fs`/`std.env`/`std.hash` (host externs), `math`, `ascii`, `strings`, `fmt` — no `std.time` | `stdlib/` |
 
 ## WS1 — Hostcall string/byte transfer
 
-Status: implemented (this change).
+Status: implemented; Step-2 hardening (below) implemented in the
+working tree.
 
 Goal: `pub extern` signatures may carry `string` parameters and results
 (string struct fields included) in addition to scalars/structs, without
@@ -74,13 +82,23 @@ API (embedder side, `HostCall` in `bootstrap/stage0/l.h:254`):
 
 - `call->string_view(call, cell, &bytes, &len)` — resolve a parameter cell
   (pool index or dynamic-encoded) to borrowed bytes; returns 0, or −1 for
-  an invalid cell. Bytes valid only during the call; explicit length.
+  an invalid cell or a `NULL` out-pointer. Bytes valid only during the
+  call; explicit length.
+- `call->copy_string(call, cell, dst, cap)` — owned-copy helper (Step 2,
+  `vm.c:60`): resolve a cell as above and copy its bytes into caller
+  storage, returning the byte count or −1 (invalid cell, `NULL` `dst`,
+  or `cap` too small). The copy is caller-owned and retainable after
+  the call, unlike the borrowed `string_view` pointer; the cell/`HostCall`
+  themselves are still valid only during the call.
 - `call->intern_string(call, bytes, len)` — copy bytes into VM-owned
   dynamic-string storage (deduplicated by content); store the returned
   encoded cell in `result[0]`. Returns `UINT32_MAX` when `len > 65535`
   (`L_MAX_STRING`), the execution already holds 1,024 distinct dynamic
   strings (`L_MAX_STRINGS`), the aggregate dynamic bytes would exceed
-  1 MiB, or `len > 0` with `bytes == NULL`; treat as failure. Dynamic
+  1 MiB, or `len > 0` with `bytes == NULL`; treat as failure. Step 2:
+  the table and 1 MiB arena are preallocated per execution
+  (`vm.c:342`), so interning allocates nothing and cannot longjmp
+  through the host frame — every failure is the sentinel. Dynamic
   cells carry an execution epoch (`tag|epoch<<23|index`) and are valid
   only within their originating execution; host results are
   type-checked (poison-filled `-1` first) before use — see
@@ -93,7 +111,9 @@ API (embedder side, `HostCall` in `bootstrap/stage0/l.h:254`):
 
 Deliverables: semantic change admitting string externs
 (`bootstrap/stage0/semantic.c:99`), `HostCall` helpers + VM dynamic table
-(`bootstrap/stage0/vm.c:33`, `bootstrap/stage0/vm.c:43`), fixtures
+(`bootstrap/stage0/vm.c:33`, `bootstrap/stage0/vm.c:43`), Step-2 typed
+bindings (`l_bind_host_typed`, `vm.c:313`, startup check `vm.c:348`),
+fixtures
 (`tests/hoststrings.l`, `tests/hostbogus.l`, `tests/hostcall.l`), docs in
 [BYTECODE.md](BYTECODE.md#host-calls)/[STAGE0.md](STAGE0.md)/[MODES.md](MODES.md).
 
@@ -107,18 +127,25 @@ make sanitize
 
 plus `tests/hostcall.c` cases: string round-trip (incl. empty and
 host-result-passed-onward), bogus pool/dynamic cells, `string_view`
-failure, intern cap and oversize — all trap 70 or return host failure.
+failure, intern cap and oversize — all trap 70 or return host failure;
+Step 2 adds `copy_string` round-trip / too-small-cap / invalid-cell /
+`NULL`-dst, `string_view` `NULL` out-pointer, and typed-binding
+signature-mismatch cases (host never invoked).
 
 Risks: the 1,024-dynamic-string / 65,535-byte caps become load-bearing for
 WS2/WS4 (large files need chunked reads — design in WS2, don't raise caps
 casually); host time is outside the step budget, so embedders must bound
-their own work; coverage gate is the known remaining step before commit.
+their own work; the 100% coverage gate must pass before commit, new code
+included.
 
 ## WS2 — `std.fs` / `std.time` / `std.hash` over embedder bindings
 
-Status: implemented (this change) — `std.fs` declarations in
-`stdlib/fs.l` plus the CLI `l run` bindings in `main.c` (Core/bytecode
-only; see [MODES.md](MODES.md)); embedders may bind the same names.
+Status: implemented; Step-2 capabilities implemented in the working
+tree — `std.fs` (8 hosts, incl. `fs_mkdir`/`fs_is_dir`/`fs_list`),
+`std.env` (tail args after `--`) and `std.hash` (incremental SHA-256)
+declarations in `stdlib/*.l` plus the typed CLI `l run` bindings in
+`main.c` (Core/bytecode only; see [MODES.md](MODES.md)); embedders may
+bind the same names (plain or typed).
 
 Goal: L-visible host modules declared as `pub extern` in `stdlib/*.l`,
 implemented once in a reference C embedder, usable by any embedder that
@@ -135,11 +162,14 @@ Deliverables:
 - Capability policy in the host layer: read-only vs write roots, path
   canonicalisation (reuse manifest-style rules, no symlink escape),
   size/step bounds per call.
-- **CLI binding decision (gate for WS4):** today `l` binds nothing. Either
-  (a) a small native `lpkg` embedder links Stage 0 with `-DL_NO_MAIN` and
-  binds fs/time/hash (+ git/compiler spawn) — preferred; or (b) `l run`
-  binds an explicit, opt-in subset behind flags. Default remains deny;
-  the decision and its capability list are recorded here before WS4 code.
+- **CLI binding decision (gate for WS4) — landed (Step 2):** form (b),
+  `l run`-only and typed: `l run` (Core/bytecode) binds `std.fs` ×8,
+  `std.env` ×2 and `std.hash` ×3 (`l_bind_cli_fs`/`l_bind_cli_env`/
+  `l_bind_cli_hash`, `main.c:334`); every other host still traps 70
+  (unbound), and a trailer disagreeing with a typed CLI signature
+  traps 70 before entry. Default remains deny. A native `lpkg`
+  embedder (form (a), linking Stage 0 with `-DL_NO_MAIN`) may still
+  bind its own set (time, git/compiler spawn) for the package manager.
 
 Acceptance:
 
@@ -148,7 +178,7 @@ make && make test && make sanitize
 # reference embedder fixture (new): L program reads a file via std.fs,
 # hashes it via std.hash, prints std.time; a non-std.fs unbound run
 # still traps 70 (std.fs itself is bound by the CLI for `l run`)
-./build/l run <fixture>.l --manifest <fixture.json>   # std.fs bound; other hosts: 70 unbound
+./build/l run <fixture>.l --manifest <fixture.json>   # std.fs/env/hash bound (typed); other hosts: 70 unbound/mismatch
 ```
 
 Risks: writing hosts for two compilers (Stage 1 parity is a separate
@@ -195,7 +225,9 @@ resource exhaustion inside an otherwise pure evaluator (bounds + tests).
 
 ## WS4 — Package-manager algorithms in L
 
-Status: implemented (this change).
+Status: implemented. Its `std.hash` primitive is now also CLI-bound
+for `l run` (WS2, Step 2), alongside `fs_mkdir`/`fs_list`/`fs_is_dir`
+and `std.env` tail args.
 
 Goal: manifest/lock/tree algorithms move to L; the Node host shrinks to
 primitives (read/write/list a file, spawn git/compiler, hash bytes).
@@ -289,6 +321,32 @@ documented today — no fake registry client.
 Risks: solver complexity dominating the project; cache poisoning and
 concurrent writers; registry availability becoming a build dependency
 (offline/locked mode must remain first-class).
+
+## Step-2 security disposition (F3/F5/F6/F7)
+
+Record of the Step-2 fixes against
+[security-review.md](phase2/security-review.md) (which remains the
+historical findings record; its disposition table is authoritative).
+F1/F2/F4 were fixed in the earlier hardening; F3/F5/F6/F7 landed here:
+
+| Finding | Disposition | What landed / remaining caveat |
+| --- | --- | --- |
+| F3 (retainable pointers) | **Partially fixed** | `copy_string` landed (`vm.c:60`, `l.h:271`): bytes copied into caller storage are caller-owned and retainable after the call. Retention of the `HostCall`/`impl`, `args`/`result`/`program` pointers, and `string_view` borrowed bytes is still contract-only (valid during the call, never enforced in C); the F2 epoch stops silent cell aliasing across executions. |
+| F5 (name-only binding) | **Partially fixed** | Typed bindings landed: `l_bind_host_typed` (`vm.c:313`) records result + parameter types, validated at execution start (`vm.c:348`, trap 70 before entry, host never invoked on mismatch); the verifier rejects duplicate host names (`lir.c:532`); all CLI hosts are typed. The plain name-only `l_bind_host` remains by design, documented as unchecked (host must check `arg_cells`, resolve strings via `string_view`/`copy_string`). |
+| F6 (intern OOM longjmps through host) | **Fixed (intern path)** | Intern arena landed: table + 1 MiB arena preallocated per execution (`vm.c:342`); `host_intern` (`vm.c:43`) allocates nothing, so failures are `UINT32_MAX` sentinel-only and host cleanup always runs. Residual, acceptable: OOM in VM-owned allocations at execution start still `fail()`-longjmps, but from the VM frame (`execute_program_observed`), never through an active host frame. |
+| F7 (`NULL` helper args crash) | **Fixed** | `host_view` returns −1 for `NULL` out-pointers (`vm.c:99`); `copy_string` returns −1 for `NULL` dst / invalid cell / small cap (`vm.c:72`); `host_intern` returns the sentinel for `NULL` bytes with `len > 0` (`vm.c:45`). (A `NULL` `HostCall *` itself is still dereferenced — callers pass the valid `HostCall` they were given.) |
+
+## Next steps
+
+- **Phase 3.1 — `local.l` installer: next, not implemented in this
+  change.** No `local.l` installer exists in this tree. Its
+  prerequisites landed with Step 2: `fs_mkdir`/`fs_is_dir`/`fs_list`,
+  `std.env` tail args (`l run ... -- ...`), incremental `std.hash`,
+  and typed CLI bindings. The installer program itself (and any
+  embedding that binds more than the CLI set, e.g. time/process spawn)
+  is Phase 3.1 work.
+- **WS6 (semver/registry/cache)** remains later, as above; unchanged
+  by Step 2.
 
 ## Sequencing and quality gates
 

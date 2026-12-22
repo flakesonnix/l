@@ -54,7 +54,7 @@ By extension-derived mode (no magic, no `--mode`):
 
 `eval` exits **0** on successful evaluation, **65** on invalid
 `.lnix` input, and **74** when the evaluator or input cannot be
-read/located (see [`l eval`](#l-eval-and-cli-fs-bindings) below).
+read/located (see [`l eval`](#l-eval-and-cli-bindings) below).
 
 **65** is the mode-gate diagnostic
 `… cannot be used with this command (mode '<name>')`.
@@ -70,7 +70,7 @@ A rejected `compile` writes no output. Notes:
   magic still wins over `--mode nix`, so bytecode bytes are rejected
   (65) rather than fed to the evaluator as data.
 
-## `l eval` and CLI `fs` bindings
+## `l eval` and CLI bindings
 
 - **`l eval FILE.lnix`** (`V_EVAL` on mode `nix` only; no `--manifest`)
   loads the sibling evaluator `lnix.lbc` — beside the `l` executable,
@@ -87,30 +87,61 @@ A rejected `compile` writes no output. Notes:
   else is rejected as invalid input (65) and produces no output.
   The evaluator emits equivalent JSON.
 - **Purity:** the evaluator program imports only `std.io` intrinsics
-  and runs with no host bindings at all — `eval` binds no `std.fs`
-  (see below) and no other hostcall, so it can do no file or process
-  I/O beyond its stdin/stdout/stderr. The user `.lnix` file is data
-  fed to that fixed program; it is never compiled or executed as L
-  source or bytecode. Purity is by construction (a fixed evaluator,
-  data input), not a reachability scan over user code.
-- **CLI `std.fs` bindings for `l run`:** `l run` (source `l` mode and
-  `bytecode` mode alike, after the mode gate) binds the five
+  and runs with no host bindings at all — `eval` binds no `std.fs`,
+  `std.env`, `std.hash` or any other hostcall, so it can do no file,
+  process or other I/O beyond its stdin/stdout/stderr. The user
+  `.lnix` file is data fed to that fixed program; it is never compiled
+  or executed as L source or bytecode. Purity is by construction (a
+  fixed evaluator, data input), not a reachability scan over user code.
+- **CLI bindings for `l run`:** `l run` (source `l` mode and
+  `bytecode` mode alike, after the mode gate) binds thirteen hosts,
+  all typed (`l_bind_host_typed`), before executing: the eight
   `stdlib::std::fs::*` hosts (`fs_open`, `fs_read_byte`,
-  `fs_write_string`, `fs_close`, `fs_exists`; stdlib/fs.l) before
-  executing. This is an explicit CLI capability for Core/bytecode
-  programs only: reserved modes (`shell`/`test`/`build`/`ui`, and
-  `nix` for every verb but `eval`) are gated at 65 and never reach
-  execution or binding, and `eval` binds nothing. Any other host
-  extern still traps (70, "unbound host function"). Embedders may
-  bind the same names (with their own error semantics, e.g.
-  distinguishing `fs_read_byte` read errors as `-3`) via `l_bind_host`.
+  `fs_write_string`, `fs_close`, `fs_exists`, `fs_mkdir`, `fs_is_dir`,
+  `fs_list`; stdlib/fs.l), the two `stdlib::std::env::*` hosts
+  (`env_argc`, `env_arg`; stdlib/env.l) and the three
+  `stdlib::std::hash::*` hosts (`hash_new`, `hash_update`,
+  `hash_final`; stdlib/hash.l). Full signatures and error values are
+  in [CLI bindings](BYTECODE.md#cli-bindings-l-run). A program whose
+  host trailer disagrees with a typed CLI signature traps
+  (70, "host binding signature mismatch") before the entry function
+  runs. This is an explicit CLI capability for Core/bytecode programs
+  only: reserved modes (`shell`/`test`/`build`/`ui`, and `nix` for
+  every verb but `eval`) are gated at 65 and never reach execution or
+  binding, and `eval` binds nothing. Any other host extern still traps
+  (70, "unbound host function"). Embedders may bind the same names
+  (plain via `l_bind_host`, or typed via `l_bind_host_typed`, with
+  their own error semantics, e.g. distinguishing `fs_read_byte` read
+  errors as `-3`).
+
+Capability matrix by mode:
+
+| Mode | Executing verb | CLI bindings |
+| --- | --- | --- |
+| `l` (core source) | `run` | `std.fs` (8) + `std.env` (2) + `std.hash` (3), all typed |
+| `bytecode` | `run` | same as core: `std.fs` + `std.env` + `std.hash`, all typed |
+| `nix` | `eval` only | none — fixed literal-only evaluator (`std.io` only), user file is data |
+| `shell`, `test`, `build`, `ui` | none (reserved) | none — every verb exits 65 before execution |
+
+`check`/`compile`/`inspect` (core/bytecode) execute nothing and bind
+nothing.
+
+- **Env tail args (`l run ... -- tail...`):** tokens after the first
+  `--` are the program's tail arguments, taken verbatim (option
+  parsing stops, so they may start with `-`). `env_argc()` returns
+  `1 +` the tail count — 1 when there is no `--` — `env_arg(0)` is the
+  input path as given on the command line, `env_arg(1..)` are the tail
+  args in order, and any other index yields `""`. At most 64 tail args
+  are accepted; a 65th is a usage error (64) before the input is read.
 
 ## `--mode`
 
 ```sh
-l check|run|inspect FILE.l [--mode MODE] --manifest PACKAGE.json
+l check|inspect FILE.l [--mode MODE] --manifest PACKAGE.json
+l run FILE.l [--mode MODE] --manifest PACKAGE.json [-- tail...]
 l compile FILE.l [--mode MODE] --manifest PACKAGE.json -o FILE.lbc
-l check|run|inspect FILE.lbc
+l check|inspect FILE.lbc
+l run FILE.lbc [-- tail...]
 l eval FILE.lnix [--mode MODE]
 ```
 
@@ -128,6 +159,8 @@ Semantics and limitations:
   `--mode nix` likewise only classifies: `l eval f --mode nix`
   evaluates `f` as `.lnix` data, while `l eval f.lnix --mode l`
   exits 65 at the gate.
+- `--` ends option parsing for `l run`: everything after it is a tail
+  argument for `std.env` (above), never `--mode`/`--manifest`/`-o`.
 
 ## `l pkg` dispatch
 
@@ -165,25 +198,27 @@ Layouts:
   reserved only; no semantics are defined.
 
 Capability note: host calls can now transfer `string` parameters and
-results (`string_view` / `intern_string`; see
-[Host calls](BYTECODE.md#host-calls)). The CLI binds exactly one such
-module — `std.fs` — and only for `l run` on Core/bytecode programs
-(above). Environment, process, time and hash capabilities remain
-embedder-supplied (`l_bind_host`) with no CLI bindings, and `.lsh`
-remains a reserved name with no verb.
+results (`string_view` / `copy_string` / `intern_string`; see
+[Host calls](BYTECODE.md#host-calls)). For `l run` on Core/bytecode
+programs the CLI binds three such modules — `std.fs`, `std.env` and
+`std.hash` — all typed (above). Process and time capabilities remain
+embedder-supplied (`l_bind_host`/`l_bind_host_typed`) with no CLI
+bindings, and `.lsh` remains a reserved name with no verb.
 
 ## Security notes
 
 - Extension and `--mode` are classification only; they add no
-  capabilities by themselves. The one CLI binding is explicit and
-  verb-gated: `l run` binds the five `std.fs` hosts for Core/bytecode
-  programs (which passed the mode gate); reserved modes exit 65
-  before execution and bind nothing, `eval` binds nothing, and any
-  other host function traps (70, "unbound host function").
+  capabilities by themselves. CLI bindings are explicit and
+  verb-gated: `l run` binds the typed `std.fs`/`std.env`/`std.hash`
+  hosts for Core/bytecode programs (which passed the mode gate);
+  reserved modes exit 65 before execution and bind nothing, `eval`
+  binds nothing, and any other host function traps (70, "unbound
+  host function") — a trailer mismatch against a typed CLI host traps
+  (70) before the entry function runs.
 - `.lnix` never executes a shell or user code. `check`/`run`/
   `compile`/`inspect` reject it (65); `eval` feeds it as data to the
   fixed literal-only evaluator, which has no hostcalls (see
-  [`l eval`](#l-eval-and-cli-fs-bindings) above).
+  [`l eval`](#l-eval-and-cli-bindings) above).
 - Magic precedence is not a bypass: bytecode selected by magic still
   goes through the loader and verifier before `run`/`inspect`.
 - `l pkg` finds its sibling from `/proc/self/exe`, not from `PATH` or

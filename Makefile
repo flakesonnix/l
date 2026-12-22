@@ -102,6 +102,7 @@ test: build/l lpkg
 	node tests/modes.mjs ./build/l
 	node tests/lnix.mjs ./build/l
 	node tests/lpkg-semver.mjs ./build/l
+	node tests/lpkg-local.mjs ./build/l
 	$(CC) $(CPPFLAGS) $(CFLAGS) -DL_NO_MAIN $(SOURCES) tests/frontend.c $(LDFLAGS) -o build/frontend-test
 	./build/frontend-test
 	$(CC) $(CPPFLAGS) $(CFLAGS) -DL_NO_MAIN $(SOURCES) tests/faults.c $(LDFLAGS) -Wl,--wrap=calloc,--wrap=fopen,--wrap=fread,--wrap=ferror,--wrap=fclose,--wrap=stat,--wrap=readlink,--wrap=tmpfile,--wrap=fwrite -o build/faults-test

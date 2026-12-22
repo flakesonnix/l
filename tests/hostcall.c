@@ -118,6 +118,9 @@ static int32_t host_len(HostCall *call) {
     const unsigned char *bytes = NULL;
     uint32_t length = 0;
     if (call->string_view(call, call->args[0], &bytes, &length) != 0) return 1;
+    unsigned char copied[64];
+    if (length > sizeof(copied) || call->copy_string(call, call->args[0], copied, sizeof(copied)) != (int32_t)length ||
+        (length && memcmp(copied, bytes, length))) return 1;
     call->result[0] = (int32_t)length;
     return 0;
 }
@@ -270,9 +273,81 @@ static int32_t host_bogus(HostCall *call) {
         uint32_t length = 0;
         return call->string_view(call, (int32_t)corrupt, &bytes, &length) == -1 ? 1 : 0;
     }
+    case 14: {
+        if (!call->intern_string || !call->copy_string) return 1;
+        uint32_t cell = call->intern_string(call, (const unsigned char *)"abcd", 4);
+        if (cell == UINT32_MAX) return 1;
+        unsigned char buf[16];
+        int32_t n = call->copy_string(call, (int32_t)cell, buf, sizeof(buf));
+        if (n != 4 || memcmp(buf, "abcd", 4) != 0) return 1;
+        memcpy(&call->result[0], &cell, sizeof(cell));
+        return 0;
+    }
+    case 15: {
+        if (!call->intern_string || !call->copy_string) return 1;
+        uint32_t cell = call->intern_string(call, (const unsigned char *)"abcd", 4);
+        if (cell == UINT32_MAX) return 1;
+        unsigned char buf[2];
+        return call->copy_string(call, (int32_t)cell, buf, 2) == -1 ? 1 : 0;
+    }
+    case 16: {
+        if (!call->copy_string) return 1;
+        unsigned char buf[16];
+        return call->copy_string(call, 999999, buf, 16) == -1 ? 1 : 0;
+    }
+    case 17: {
+        if (!call->intern_string || !call->copy_string) return 1;
+        uint32_t cell = call->intern_string(call, (const unsigned char *)"abcd", 4);
+        if (cell == UINT32_MAX) return 1;
+        return call->copy_string(call, (int32_t)cell, NULL, 16) == -1 ? 1 : 0;
+    }
+    case 18: {
+        if (!call->intern_string || !call->string_view) return 1;
+        uint32_t cell = call->intern_string(call, (const unsigned char *)"abcd", 4);
+        if (cell == UINT32_MAX) return 1;
+        uint32_t length = 0;
+        return call->string_view(call, (int32_t)cell, NULL, &length) == -1 ? 1 : 0;
+    }
+    case 19: {
+        if (!call->intern_string || !call->string_view) return 1;
+        uint32_t cell = call->intern_string(call, (const unsigned char *)"abcd", 4);
+        if (cell == UINT32_MAX) return 1;
+        const unsigned char *bytes = NULL;
+        return call->string_view(call, (int32_t)cell, &bytes, NULL) == -1 ? 1 : 0;
+    }
+    case 20: {
+        if (!call->intern_string || !call->copy_string) return 1;
+        uint32_t cell = call->intern_string(call, (const unsigned char *)"abc", 3);
+        if (cell == UINT32_MAX) return 1;
+        uint32_t corrupt = (cell & ~UINT32_C(0x7fffff)) | 9999;
+        unsigned char buf[16];
+        return call->copy_string(call, (int32_t)corrupt, buf, sizeof(buf)) == -1 ? 1 : 0;
+    }
+    case 21: {
+        if (!call->intern_string || !call->copy_string) return 1;
+        uint32_t cell = call->intern_string(call, (const unsigned char *)"abc", 3);
+        if (cell == UINT32_MAX) return 1;
+        uint32_t foreign = (cell & ~(UINT32_C(0xff) << 23)) | (UINT32_C(0x5a) << 23);
+        unsigned char buf[16];
+        return call->copy_string(call, (int32_t)foreign, buf, sizeof(buf)) == -1 ? 1 : 0;
+    }
+    case 23: {
+        if (!call->intern_string || !call->copy_string) return 1;
+        uint32_t cell = call->intern_string(call, (const unsigned char *)"", 0);
+        if (cell == UINT32_MAX) return 1;
+        unsigned char buf[16];
+        if (call->copy_string(call, (int32_t)cell, buf, sizeof(buf)) != 0) return 1;
+        memcpy(&call->result[0], &cell, sizeof(cell));
+        return 0;
+    }
     default:
         return 1;
     }
+}
+static int32_t host_bogus_set7(HostCall *call) {
+    if (!call || !call->userdata) return 1;
+    *(int32_t *)call->userdata = 7;
+    return host_bogus(call);
 }
 /* hostresults fixture hosts: good implementations plus one bad value per
    result type. Cell flattens to [ok, s, v]. */
@@ -366,6 +441,25 @@ static void bind_all(Context *ctx, NoteState *note, HostFn add_fn) {
     l_bind_host(ctx, HOST_MOVE_NAME, host_move, NULL);
     l_bind_host(ctx, HOST_LEN_NAME, host_len, NULL);
     l_bind_host(ctx, HOST_SHOUT_NAME, host_shout, NULL);
+}
+static bool has_suffix(const char *text, const char *suffix) {
+    size_t text_length = strlen(text), suffix_length = strlen(suffix);
+    return text_length >= suffix_length && !strcmp(text + text_length - suffix_length, suffix);
+}
+static Type find_point_type(const Program *p) {
+    check(p != NULL, "typed case: program is null");
+    for (uint32_t n = 0; n < p->struct_count; ++n) {
+        if (has_suffix(p->structs[n].name, "::Point"))
+            return (Type)(TY_STRUCT + n);
+    }
+    failed("typed case: Point struct not found");
+}
+static void bind_all_typed(Context *ctx, NoteState *note, Type point_type) {
+    l_bind_host_typed(ctx, HOST_ADD_NAME, host_add, NULL, TY_INT, (Type[]){TY_INT, TY_INT}, 2);
+    l_bind_host_typed(ctx, HOST_NOTE_NAME, host_note, note, TY_VOID, (Type[]){TY_INT}, 1);
+    l_bind_host_typed(ctx, HOST_MOVE_NAME, host_move, NULL, point_type, (Type[]){point_type, TY_INT}, 2);
+    l_bind_host_typed(ctx, HOST_LEN_NAME, host_len, NULL, TY_INT, (Type[]){TY_STRING}, 1);
+    l_bind_host_typed(ctx, HOST_SHOUT_NAME, host_shout, NULL, TY_STRING, (Type[]){TY_STRING}, 1);
 }
 static void check_hosts(const Program *p) {
     check(p && p->host_count == 5, "fixture program does not declare five hosts");
@@ -497,6 +591,92 @@ static void case_bogus(void) {
     case_bogus_mode(11, false, 0);
     case_bogus_mode(12, true, 0);
     case_bogus_mode(13, true, 0);
+    case_bogus_mode(20, true, 0);
+    case_bogus_mode(21, true, 0);
+    case_bogus_mode(23, false, 0);
+    /* 14: copy_string round-trip of "abcd" (result 4). 15: copy_string
+       cap too small (-1). 16: copy_string invalid cell (-1). 17:
+       copy_string NULL dst (-1). 18/19: string_view NULL out-param (-1).
+       Each -1 is returned as a host failure and must trap with 70. */
+    case_bogus_mode(14, false, 4);
+    case_bogus_mode(15, true, 0);
+    case_bogus_mode(16, true, 0);
+    case_bogus_mode(17, true, 0);
+    case_bogus_mode(18, true, 0);
+    case_bogus_mode(19, true, 0);
+}
+
+static void case_typed_match(void) {
+    Context *ctx = new_context();
+    Program *p = NULL;
+    NoteState note = {0, 0};
+    int32_t result = 0;
+    check(try_compile(ctx, HOSTCALL_ENTRY, &p), "typed-match case: fixture failed to compile");
+    check_hosts(p);
+    bind_all_typed(ctx, &note, find_point_type(p));
+    check(try_execute(ctx, p, &result), "typed-match case: execution trapped");
+    check(result == 42, "typed-match case: result is not 42");
+    check(note.count == 1, "typed-match case: host_note was not called exactly once");
+    check(note.value == 42, "typed-match case: host_note recorded value is not 42");
+    destroy(ctx);
+}
+
+static void case_typed_mismatch_result(void) {
+    Context *ctx = new_context();
+    Program *p = NULL;
+    NoteState note = {0, 0};
+    int32_t result = 0;
+    check(try_compile(ctx, HOSTCALL_ENTRY, &p), "typed-mismatch-result case: fixture failed to compile");
+    check_hosts(p);
+    bind_all(ctx, &note, host_add);
+    l_bind_host_typed(ctx, HOST_ADD_NAME, host_add, NULL, TY_BOOL, (Type[]){TY_INT, TY_INT}, 2);
+    check(!try_execute(ctx, p, &result), "typed-mismatch-result case: execution unexpectedly succeeded");
+    check(ctx->status == 70, "typed-mismatch-result case: status is not 70");
+    destroy(ctx);
+}
+
+static void case_typed_mismatch_count(void) {
+    Context *ctx = new_context();
+    Program *p = NULL;
+    NoteState note = {0, 0};
+    int32_t result = 0;
+    check(try_compile(ctx, HOSTCALL_ENTRY, &p), "typed-mismatch-count case: fixture failed to compile");
+    check_hosts(p);
+    bind_all(ctx, &note, host_add);
+    l_bind_host_typed(ctx, HOST_ADD_NAME, host_add, NULL, TY_INT, (Type[]){TY_INT}, 1);
+    check(!try_execute(ctx, p, &result), "typed-mismatch-count case: execution unexpectedly succeeded");
+    check(ctx->status == 70, "typed-mismatch-count case: status is not 70");
+    destroy(ctx);
+}
+
+static void case_typed_mismatch_param(void) {
+    Context *ctx = new_context();
+    Program *p = NULL;
+    NoteState note = {0, 0};
+    int32_t result = 0;
+    check(try_compile(ctx, HOSTCALL_ENTRY, &p), "typed-mismatch-param case: fixture failed to compile");
+    check_hosts(p);
+    bind_all(ctx, &note, host_add);
+    l_bind_host_typed(ctx, HOST_ADD_NAME, host_add, NULL, TY_INT, (Type[]){TY_STRING, TY_INT}, 2);
+    check(!try_execute(ctx, p, &result), "typed-mismatch-param case: execution unexpectedly succeeded");
+    check(ctx->status == 70, "typed-mismatch-param case: status is not 70");
+    destroy(ctx);
+}
+
+static void case_typed_zero_params(void) {
+    Context *ctx = new_context();
+    Program *p = NULL;
+    int32_t mode = 0;
+    int32_t result = 0;
+    check(try_compile(ctx, HOSTBOGUS_ENTRY, &p), "typed-zero-params case: fixture failed to compile");
+    check(p && p->host_count == 1, "typed-zero-params case: fixture program does not declare one host");
+    check(!strcmp(p->hosts[0].name, HOST_BOGUS_NAME), "typed-zero-params case: host_bogus linked name differs");
+    check(p->hosts[0].parameter_count == 0, "typed-zero-params case: host_bogus parameter count differs");
+    l_bind_host_typed(ctx, HOST_BOGUS_NAME, host_bogus_set7, &mode, TY_STRING, NULL, 0);
+    check(try_execute(ctx, p, &result), "typed-zero-params case: execution trapped");
+    check(mode == 7, "typed-zero-params case: wrapper did not set mode 7");
+    check(result == 3, "typed-zero-params case: result is not 3");
+    destroy(ctx);
 }
 
 static void case_results_good(void) {
@@ -650,6 +830,11 @@ int main(void) {
     case_step_limit();
     case_strings();
     case_bogus();
+    case_typed_match();
+    case_typed_mismatch_result();
+    case_typed_mismatch_count();
+    case_typed_mismatch_param();
+    case_typed_zero_params();
     case_results();
     case_epoch();
     case_epoch_wrap();

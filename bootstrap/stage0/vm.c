@@ -8,7 +8,7 @@ typedef struct {
     FILE *input, *output, *error;
     VmObserver observer;
     void *observer_data;
-    IrString *dyn_strings; uint32_t dyn_count, dyn_bytes, epoch; size_t dyn_cap;
+    IrString *dyn_strings; unsigned char *dyn_arena; uint32_t dyn_count, dyn_bytes, epoch;
 } Vm;
 
 static void observe(Vm *vm, VmEventKind kind, uint32_t function, uint32_t pc, uint32_t arm) {
@@ -49,12 +49,34 @@ static uint32_t host_intern(HostCall *call, const unsigned char *bytes, uint32_t
             return UINT32_C(0x80000000) | (vm->epoch << 23) | n;
     }
     if (vm->dyn_count >= L_MAX_STRINGS || length > L_MAX_STRING_BYTES - vm->dyn_bytes) return UINT32_MAX;
-    reserve(vm->ctx, (void **)&vm->dyn_strings, &vm->dyn_cap, vm->dyn_count + 1, sizeof(*vm->dyn_strings));
-    char *copy = allocate(vm->ctx, length ? length : 1);
+    /* No allocation here: table and arena are preallocated per execution, so
+       interning can never fail by longjmping through the host frame (F6). */
+    unsigned char *copy = vm->dyn_arena + vm->dyn_bytes;
     if (length) memcpy(copy, bytes, length);
-    vm->dyn_strings[vm->dyn_count] = (IrString){length, (const unsigned char *)copy};
+    vm->dyn_strings[vm->dyn_count] = (IrString){length, copy};
     vm->dyn_bytes += length;
     return UINT32_C(0x80000000) | (vm->epoch << 23) | vm->dyn_count++;
+}
+static int32_t host_copy(HostCall *call, int32_t value, unsigned char *dst, uint32_t cap) {
+    Vm *vm = call->impl;
+    uint32_t cell = (uint32_t)value;
+    IrString string;
+    if (cell & UINT32_C(0x80000000)) {
+        uint32_t index = cell & UINT32_C(0x7fffff);
+        if (((cell >> 23) & 0xff) != vm->epoch || index >= vm->dyn_count) return -1;
+        string = vm->dyn_strings[index];
+    } else {
+        if (cell >= vm->program->string_count) return -1;
+        string = vm->program->strings[cell];
+    }
+    if (!dst || cap < string.length) return -1;
+    if (string.length) memcpy(dst, string.bytes, string.length);
+    return (int32_t)string.length;
+}
+static HostBinding *find_host(Context *ctx, const char *name) {
+    for (uint32_t j = 0; j < ctx->host_count; ++j)
+        if (!strcmp(ctx->hosts[j].name, name)) return &ctx->hosts[j];
+    return NULL;
 }
 static void validate_value(Vm *vm, Instruction i, Type type, const int32_t *cells) {
     if (type == TY_BOOL && (uint32_t)cells[0] > 1) trap(vm, i, "host result bool out of range");
@@ -74,6 +96,7 @@ static void validate_value(Vm *vm, Instruction i, Type type, const int32_t *cell
     }
 }
 static int32_t host_view(HostCall *call, int32_t value, const unsigned char **bytes, uint32_t *length) {
+    if (!bytes || !length) return -1;
     Vm *vm = call->impl;
     uint32_t cell = (uint32_t)value;
     IrString string;
@@ -229,9 +252,7 @@ static void run(Vm *vm, uint32_t index, const int32_t *args, uint32_t depth, Ins
         }
         case OP_HOST_CALL: {
             const IrHost *host = &vm->program->hosts[i.a];
-            HostBinding *binding = NULL;
-            for (uint32_t j = 0; j < vm->ctx->host_count; ++j)
-                if (!strcmp(vm->ctx->hosts[j].name, host->name)) { binding = &vm->ctx->hosts[j]; break; }
+            HostBinding *binding = find_host(vm->ctx, host->name);
             if (!binding) trap(vm, i, "unbound host function");
             uint32_t cells = 0;
             for (uint32_t j = 0; j < i.c; ++j) cells += width(vm->program, f->registers[f->arguments[i.b + j]]);
@@ -243,7 +264,7 @@ static void run(Vm *vm, uint32_t index, const int32_t *args, uint32_t depth, Ins
             /* Poison-fill so a host that forgets a typed result traps below
                instead of silently aliasing a valid zero cell. */
             if (result) for (uint32_t j = 0; j < result_cells; ++j) result[j] = -1;
-            HostCall call = { vm->program, arguments, cells, result, binding->userdata, vm, host_intern, host_view };
+            HostCall call = { vm->program, arguments, cells, result, binding->userdata, vm, host_intern, host_view, host_copy };
             if (binding->fn(&call)) trap(vm, i, "host function failed");
             if (result) {
                 validate_value(vm, i, host->result, result);
@@ -284,12 +305,19 @@ static void run(Vm *vm, uint32_t index, const int32_t *args, uint32_t depth, Ins
 #undef R
 
 void l_bind_host(Context *ctx, const char *name, HostFn fn, void *userdata) {
-    for (uint32_t j = 0; j < ctx->host_count; ++j) {
-        if (strcmp(ctx->hosts[j].name, name)) continue;
-        ctx->hosts[j].fn = fn; ctx->hosts[j].userdata = userdata; return;
-    }
+    HostBinding *binding = find_host(ctx, name);
+    if (binding) { binding->fn = fn; binding->userdata = userdata; binding->typed = 0; binding->params = NULL; binding->param_count = 0; return; }
     reserve(ctx, (void **)&ctx->hosts, &ctx->host_capacity, ctx->host_count + 1, sizeof(*ctx->hosts));
-    ctx->hosts[ctx->host_count++] = (HostBinding){ copy_text(ctx, name, strlen(name)), fn, userdata };
+    ctx->hosts[ctx->host_count++] = (HostBinding){ copy_text(ctx, name, strlen(name)), fn, userdata, 0, TY_VOID, 0, NULL };
+}
+void l_bind_host_typed(Context *ctx, const char *name, HostFn fn, void *userdata, Type result, const Type *params, uint32_t param_count) {
+    l_bind_host(ctx, name, fn, userdata);
+    HostBinding *binding = find_host(ctx, name);
+    binding->typed = 1;
+    binding->result = result;
+    binding->param_count = param_count;
+    binding->params = param_count ? allocate(ctx, param_count * sizeof(Type)) : NULL;
+    if (param_count) memcpy(binding->params, params, param_count * sizeof(Type));
 }
 
 int32_t execute_program(Context *ctx, const Program *p) {
@@ -311,12 +339,26 @@ int32_t execute_program_observed(Context *ctx, const Program *p, FILE *input, FI
     for (uint32_t n = 0; n < p->global_count; ++n) {
         vm.global_offsets[n] = cells; cells += p->globals[n].length ? p->globals[n].length : 1;
     }
+    vm.dyn_strings = allocate(ctx, L_MAX_STRINGS * sizeof(IrString));
+    vm.dyn_arena = allocate(ctx, L_MAX_STRING_BYTES);
     vm.globals = allocate(ctx, cells * sizeof(int32_t));
     for (uint32_t n = 0; n < p->global_count; ++n) vm.globals[vm.global_offsets[n]] = p->globals[n].initial;
     Instruction entry = {0};
     int32_t value;
+    for (uint32_t n = 0; n < p->host_count; ++n) {
+        const IrHost *host = &p->hosts[n];
+        HostBinding *binding = find_host(ctx, host->name);
+        if (!binding || !binding->typed) continue;
+        bool ok = binding->result == host->result && binding->param_count == host->parameter_count;
+        for (uint32_t j = 0; ok && j < host->parameter_count; ++j)
+            if (binding->params[j] != host->parameters[j]) ok = false;
+        if (!ok) {
+            ctx->status = 70;
+            fail(ctx, 0, 0, "VM trap: host binding signature mismatch for '%s'", host->name);
+        }
+    }
     run(&vm, p->entry, NULL, 0, entry, &value);
-    for (uint32_t n = 0; n < vm.dyn_count; ++n) release(ctx, (void *)vm.dyn_strings[n].bytes);
+    release(ctx, vm.dyn_arena);
     release(ctx, vm.dyn_strings);
     release(ctx, vm.globals); release(ctx, vm.global_offsets);
     return value;

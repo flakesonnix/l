@@ -162,17 +162,35 @@ in a namespace, and must be `pub`. In `std.io` it must match one of the four
 unchanged. Any other `pub` extern is a general host call: parameters and
 result may be scalar (`int`, `bool`, `byte`, enum, `string`) or struct
 values. String parameters/results are transferred as opaque cells;
-embedder helpers `string_view` (borrowed bytes during the call) and
-`intern_string` (copied, VM-owned bytes) handle them — see
+embedder helpers `string_view` (borrowed bytes during the call),
+`copy_string` (owned copy into caller storage), and `intern_string`
+(copied, VM-owned bytes) handle them — see
 [Host calls](BYTECODE.md#host-calls). Its host name is the linked
 name (`pkg::module::name`), and a duplicate host name in one program is
 rejected at compile time and by the bytecode verifier. Host `string`
 results are type-checked before use (with `bool`/`byte`/enum and struct
 fields), and dynamic string cells carry an execution epoch, so a cell
-from another execution is invalid. The CLI (`l run`) binds only the
-`std.fs` hosts (see [MODES](MODES.md)); calling any other host there
-traps (70, "unbound host function"), and embedders bind hosts with
-`l_bind_host` (see [Host calls](BYTECODE.md#host-calls)).
+from another execution is invalid. The CLI (`l run`) binds the
+`std.fs` (8), `std.env` (2) and `std.hash` (3) hosts, all typed (see
+[MODES](MODES.md)); calling any other host there
+traps (70, "unbound host function").
+
+Embedders bind the plain, name-only `l_bind_host` (unchecked: the host
+must check `arg_cells` and resolve string cells itself) or the typed
+`l_bind_host_typed`, which also records the expected result and
+parameter types; at execution start, before the entry function runs,
+a typed binding whose signature disagrees with the program's host
+table traps (70, "host binding signature mismatch"), while plain
+bindings stay unchecked by design. For string parameters,
+`string_view` yields borrowed bytes valid only during the call
+(`-1` for an invalid cell or `NULL` out-pointers), whereas
+`copy_string(call, cell, dst, cap)` copies the bytes into
+caller-owned storage (returning the byte count, or `-1` for an invalid
+cell, a `NULL` destination, or a too-small buffer), which the host may
+retain after the call; `intern_string` copies into a per-execution
+preallocated arena with no allocation during interning, so its
+failures are the `UINT32_MAX` sentinel only (see
+[Host calls](BYTECODE.md#host-calls)).
 
 Transparent scalar aliases are resolved first; parameter names and `const`
 do not affect the signature. Private, namespaced, unknown or incorrectly

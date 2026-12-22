@@ -32,3 +32,18 @@ pub extern int fs_close(int handle);
 
 /* Returns 1 if path exists, 0 otherwise. */
 pub extern int fs_exists(string path);
+
+/* Creates one directory (no parents); returns 0 ok, -1 on failure. */
+pub extern int fs_mkdir(string path);
+
+/* Returns 1 when path is an existing directory, otherwise 0. */
+pub extern int fs_is_dir(string path);
+
+/* Returns the index-th entry name of path (sorted among the first
+   256 directory entries, "." and ".." excluded) as a string, or ""
+   when index is out of range or the directory cannot be opened. */
+pub extern string fs_list(string path, int index);
+
+/* Joins two path strings with a single '/', or "" when the result
+   would exceed 2047 bytes. Empty first part yields the second. */
+pub extern string fs_join(string first, string second);

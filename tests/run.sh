@@ -337,6 +337,156 @@ printf 'hello' >"$work/fs.expected"
 cmp "$work/fs.expected" "$root/build/cli-fs-test.txt"
 rm -f "$root/build/cli-fs-test.txt"
 
+# CLI std.env / std.hash / std.fs (mkdir/is_dir/list) bindings (`l run`
+# only; reuse fs-package.json, whose std root maps std.*). Distinct return
+# codes per failing check, 42 iff all pass (except hash-length stdout cases).
+cat >"$work/env.l" <<'EOF'
+module env;
+import std.env as env;
+int main(){
+    if(env::env_argc()!=3)return 1;
+    if(env::env_arg(1)!="one")return 2;
+    if(env::env_arg(2)!="two")return 3;
+    if(env::env_arg(3)!="")return 4;
+    if(env::env_arg(-1)!="")return 5;
+    if(!(env::env_arg(0).length>0))return 6;
+    return 42;
+}
+EOF
+status 42 "$compiler" run "$work/env.l" --manifest "$work/fs-package.json" -- one two
+
+for len in 0 55 56 63 64 65 119 120 1000; do
+    {
+        printf 'module hashlen;\nimport std.hash as hash;\nimport std.io as io;\nint main(){\n'
+        printf 'int h=hash::hash_new();\nif(h<1)return 1;\nif(hash::hash_update(h,"'
+        head -c "$len" /dev/zero | tr '\0' 'x'
+        printf '")!=0)return 2;\n'
+        printf 'string d=hash::hash_final(h);\n'
+        printf 'if(d.length!=64)return 3;\n'
+        printf 'io::write_string(d);\nreturn 42;\n}\n'
+    } >"$work/hashlen.l"
+    expected=$(head -c "$len" /dev/zero | tr '\0' 'x' | sha256sum | cut -d' ' -f1)
+    printf '%s' "$expected" >"$work/hash.expected"
+    status 42 "$compiler" run "$work/hashlen.l" --manifest "$work/fs-package.json"
+    cmp "$work/hash.expected" "$work/stdout"
+done
+
+cat >"$work/hashtest.l" <<'EOF'
+module hashtest;
+import std.hash as hash;
+int main(){
+    int h=hash::hash_new();
+    if(h<1)return 1;
+    if(hash::hash_update(h,"a")!=0)return 2;
+    if(hash::hash_update(h,"bc")!=0)return 3;
+    string d=hash::hash_final(h);
+    if(d!="ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")return 4;
+    if(hash::hash_update(999,"x")!=-1)return 5;
+    if(hash::hash_final(999)!="")return 6;
+    if(hash::hash_update(3,"x")!=-1)return 9;
+    if(hash::hash_update(0,"x")!=-1||hash::hash_update(-1,"x")!=-1)return 10;
+    int hs[16];
+    for(int i=0;i<16;i++){hs[i]=hash::hash_new();if(hs[i]<1)return 7;}
+    if(hash::hash_new()!=-1)return 8;
+    string dummy="";
+    for(int i=0;i<16;i++){dummy=hash::hash_final(hs[i]);}
+    return 42;
+}
+EOF
+status 42 "$compiler" run "$work/hashtest.l" --manifest "$work/fs-package.json"
+
+rm -rf "$root/build/cli-list-dir"
+cat >"$work/fslist.l" <<'EOF'
+module fslist;
+import std.fs as fs;
+int main(){
+    if(fs::fs_mkdir("build/cli-list-dir")!=0)return 1;
+    if(fs::fs_mkdir("build/cli-list-dir")!=-1)return 2;
+    if(fs::fs_is_dir("build/cli-list-dir")!=1)return 3;
+    int hb=fs::fs_open("build/cli-list-dir/b.txt");
+    if(hb<1)return 4;
+    if(fs::fs_write_string(hb,"b")!=0||fs::fs_close(hb)!=0)return 5;
+    int ha=fs::fs_open("build/cli-list-dir/a.txt");
+    if(ha<1)return 6;
+    if(fs::fs_write_string(ha,"a")!=0||fs::fs_close(ha)!=0)return 7;
+    if(fs::fs_is_dir("build/cli-list-dir/a.txt")!=0)return 8;
+    if(fs::fs_is_dir("build/cli-list-missing")!=0)return 9;
+    if(fs::fs_list("build/cli-list-dir",0)!="a.txt")return 10;
+    if(fs::fs_list("build/cli-list-dir",1)!="b.txt")return 11;
+    if(fs::fs_list("build/cli-list-dir",2)!="")return 12;
+    if(fs::fs_list("build/cli-list-dir",-1)!="")return 13;
+    if(fs::fs_list("build/cli-list-missing",0)!="")return 14;
+    if(fs::fs_list("build/cli-list-dir/a.txt",0)!="")return 15;
+    if(fs::fs_mkdir("build/cli-list-dir/a.txt")!=-1)return 16;
+    if(fs::fs_mkdir("a\0b")!=-1)return 17;
+    if(fs::fs_is_dir("a\0b")!=0)return 18;
+    if(fs::fs_list("a\0b",0)!="")return 19;
+    return 42;
+}
+EOF
+status 42 "$compiler" run "$work/fslist.l" --manifest "$work/fs-package.json"
+rm -rf "$root/build/cli-list-dir"
+
+rm -rf "$root/build/cli-list-many"
+mkdir -p "$root/build/cli-list-many"
+i=0
+while [ "$i" -lt 260 ]; do
+    : >"$root/build/cli-list-many/f$(printf '%03d' "$i")"
+    i=$((i+1))
+done
+cat >"$work/fslistmany.l" <<'EOF'
+module fslistmany;
+import std.fs as fs;
+int main(){
+    if(fs::fs_list("build/cli-list-many",255)=="")return 1;
+    if(fs::fs_list("build/cli-list-many",256)!="")return 2;
+    return 42;
+}
+EOF
+status 42 "$compiler" run "$work/fslistmany.l" --manifest "$work/fs-package.json"
+rm -rf "$root/build/cli-list-many"
+
+{
+    printf 'module fsjoin;
+import std.fs as fs;
+int main(){
+'
+    printf '%s\n' \
+        'if(fs::fs_join("a","b")!="a/b")return 1;' \
+        'if(fs::fs_join("a/","b")!="a/b")return 2;' \
+        'if(fs::fs_join("","b")!="b")return 3;' \
+        'if(fs::fs_join("a","")!="a/")return 4;' \
+        'if(fs::fs_join("","")!="")return 5;'
+    printf 'if(fs::fs_join("'
+    head -c 2000 /dev/zero | tr '\0' 'x'
+    printf '","'
+    head -c 100 /dev/zero | tr '\0' 'y'
+    printf '")!="")return 6;
+'
+    printf 'if(fs::fs_join("'
+    head -c 2000 /dev/zero | tr '\0' 'x'
+    printf '/","'
+    head -c 100 /dev/zero | tr '\0' 'y'
+    printf '")!="")return 7;
+'
+    printf 'return 42;
+}
+'
+} >"$work/fsjoin.l"
+status 42 "$compiler" run "$work/fsjoin.l" --manifest "$work/fs-package.json"
+
+tail_args=
+i=1
+while [ "$i" -le 65 ]; do
+    tail_args="$tail_args a$i"
+    i=$((i+1))
+done
+# Intentional word splitting of $tail_args into 65 positional args.
+status 64 "$compiler" run "$work/env.l" --manifest "$work/fs-package.json" -- $tail_args
+
+# Without `--`: env_argc()==1, so env.l fails its argc!=3 check (code 1).
+status 1 "$compiler" run "$work/env.l" --manifest "$work/fs-package.json"
+
 # `l eval` executes the sibling lnix.lbc: 0 valid / 65 invalid / 74 missing.
 printf 'module eval;\nint main(){return 42;}\n' >"$work/eval.l"
 status 65 "$compiler" eval "$work/eval.l"

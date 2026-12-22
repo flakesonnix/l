@@ -268,12 +268,19 @@ struct HostCall {
     /* Resolve a string cell (pool or dynamic) to borrowed bytes. Valid only
        during the call. Returns 0 on success, -1 for an invalid cell. */
     int32_t (*string_view)(HostCall *, int32_t, const unsigned char **, uint32_t *);
+    /* Owned-copy helper: copy a string cell's bytes into caller storage;
+       returns the byte count, or -1 for an invalid cell / too-small buffer. */
+    int32_t (*copy_string)(HostCall *, int32_t, unsigned char *, uint32_t);
 };
 typedef int32_t (*HostFn)(HostCall *); /* Return 0 on success; nonzero traps the VM. */
 struct HostBinding {
     char *name;
     HostFn fn;
     void *userdata;
+    int typed; /* Signature was registered via l_bind_host_typed. */
+    Type result;
+    uint32_t param_count;
+    Type *params;
 };
 
 typedef enum { VM_INSTRUCTION, VM_BRANCH } VmEventKind;
@@ -316,7 +323,13 @@ int32_t execute_program(Context *, const Program *);
 int32_t execute_program_io(Context *, const Program *, FILE *, FILE *, FILE *);
 int32_t execute_program_observed(Context *, const Program *, FILE *, FILE *, FILE *, VmObserver, void *);
 void l_bind_host(Context *, const char *, HostFn, void *);
+/* Like l_bind_host, but records the expected signature; execution fails
+   (trap 70) before main runs if a bound typed signature disagrees with
+   the program's serialized host table. Plain l_bind_host stays unchecked. */
+void l_bind_host_typed(Context *, const char *, HostFn, void *, Type, const Type *, uint32_t);
 void l_bind_cli_fs(Context *); /* Binds the std.fs CLI hosts (stdlib::std::fs::*); closes any previously bound CLI files. */
+void l_bind_cli_env(Context *); /* Binds std.env CLI hosts; pair with cli_argv setup by l_main. */
+void l_bind_cli_hash(Context *); /* Binds std.hash CLI hosts; resets hash slots. */
 int l_main(int, char **);
 
 #endif
