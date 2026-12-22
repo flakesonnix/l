@@ -171,7 +171,7 @@ rejected at compile time and by the bytecode verifier. Host `string`
 results are type-checked before use (with `bool`/`byte`/enum and struct
 fields), and dynamic string cells carry an execution epoch, so a cell
 from another execution is invalid. The CLI (`l run`) binds the
-`std.fs` (8), `std.env` (2) and `std.hash` (3) hosts, all typed (see
+`std.fs` (12), `std.env` (2) and `std.hash` (3) hosts, all typed (see
 [MODES](MODES.md)); calling any other host there
 traps (70, "unbound host function").
 

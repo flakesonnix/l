@@ -4,8 +4,12 @@ Status: WS1–WS5 implemented. Step-2 security + capabilities are
 implemented in the working tree (typed bindings with startup signature
 validation, `copy_string`, the preallocated intern arena, helper
 `NULL` guards, and CLI `std.fs`/`std.env`/`std.hash` bindings for
-`l run`); WS6 remains later and is not implemented here — its
-acceptance commands below are future tests, not part of this change.
+`l run`); Phase 3.1.1 (`local.l` truncate/atomic/canonical
+containment) is implemented and Phase 3.2 semver-subset prep in
+`local.l` is partially implemented (see Next steps); WS6
+registry/download/cache remains later and is not implemented here —
+its acceptance commands below are future tests, not part of this
+change.
 This Phase 2 is the package-management programme. It is not "P2" in
 [SYSTEMS-ROADMAP.md](SYSTEMS-ROADMAP.md) (persistent VM exports); WS2 below
 is the analogue of that roadmap's P6 stdlib-systems-modules item.
@@ -63,11 +67,12 @@ spec change says otherwise.
 | --- | --- |
 | General hostcalls exist (scalar/struct), BC 1.10, `l_bind_host` (plain, unchecked) + `l_bind_host_typed` with startup signature validation (mismatch trap 70 before entry), per-call step budget | `bootstrap/stage0/vm.c:307`, `bootstrap/stage0/vm.c:313`, `bootstrap/stage0/vm.c:348`; commit `8a7ea95` for the original `l_bind_host` |
 | String hostcall transfer: implemented (WS1), hardened Step 2 — result-cell validation + poison-fill, execution epoch, intern dedup + 1 MiB aggregate budget, duplicate-host-name verifier check; Step-2 additions: `copy_string` owned-copy helper, preallocated intern arena (no allocation during intern), `NULL` guards in `host_view`/`copy_string` | `bootstrap/stage0/l.h:271`, `bootstrap/stage0/vm.c:43`, `bootstrap/stage0/vm.c:60`, `bootstrap/stage0/vm.c:342`, `bootstrap/stage0/lir.c:532` |
-| CLI `l run` binds thirteen typed hosts (Core/bytecode only): `std.fs` ×8 (incl. `fs_mkdir`/`fs_is_dir`/`fs_list`), `std.env` ×2 (tail args after `--`), `std.hash` ×3; any other host extern traps 70 (unbound) or 70 (typed signature mismatch, before entry) | `bootstrap/stage0/main.c` (`l_bind_cli_fs`/`l_bind_cli_env`/`l_bind_cli_hash`), `docs/MODES.md`; `tests/modules.mjs` |
+| CLI `l run` binds seventeen typed hosts (Core/bytecode only): `std.fs` ×12 (incl. `fs_mkdir`/`fs_is_dir`/`fs_list`/`fs_join`/`fs_open_write`/`fs_realpath`/`fs_rename`), `std.env` ×2 (tail args after `--`), `std.hash` ×3; any other host extern traps 70 (unbound) or 70 (typed signature mismatch, before entry) | `bootstrap/stage0/main.c` (`l_bind_cli_fs`/`l_bind_cli_env`/`l_bind_cli_hash`), `docs/MODES.md`; `tests/modules.mjs` |
 | Stage 1 has **no** hostcalls: only the four `std.io` intrinsics; other externs rejected | `bootstrap/stage1/intrinsics.l`, `bootstrap/stage1/diagnostics.l:62` |
 | `lpkg` is still Node: manifest parse, tree walk, Git fetch, SHA-256, lock I/O in `bootstrap/lpkg/*.mjs`; L resolver validates a host-supplied snapshot and emits compiler JSON | `bootstrap/lpkg/lpkg.mjs`, `bootstrap/lpkg/resolver.l`, [LPKG.md](LPKG.md) |
+| Pure-L local installer `local.l` (`init`/`install`/`check` via `l run build/local.lbc -- ...`): local path deps only (git records rejected, at most 64 packages), BFS/transitive resolution, Node-v1 `lpkg.lock`/`.lpkg/manifest.json` compat with Node-identical per-package source SHA-256; manifest/lock writes are truncate-to-temp + atomic rename (`fs_open_write`/`fs_rename`); package identity/dedup and source containment are by `fs_realpath` canonical path (manifest/lock paths stay lexical); semver-subset prep integrated (range deps `{path, range}` checked against `pkg_version` — at most 32 conjuncts/64 primitives, cores ≤ 999999, leading zeros rejected — compatible ranges dedup, conflicts error, single canonical version per package, no multi-version coexistence; ranges are not recorded in the v1 lock) | `bootstrap/lpkg/local.l` (header), `bootstrap/lpkg/semver.l`, `stdlib/fs.l` |
 | `.lnix` accepts `eval` only (literal-only evaluator, exits 0/65/74); `.lbuild`/`.ltest`/`.lsh`/`.lui` remain reserved, every verb exits 65 | `bootstrap/stage0/main.c:26` (MODES table), `bootstrap/lpkg/lnix.l`, [MODES.md](MODES.md) |
-| Stdlib today: `std.io` (4 intrinsics), `std.fs`/`std.env`/`std.hash` (host externs), `math`, `ascii`, `strings`, `fmt` — no `std.time` | `stdlib/` |
+| Stdlib today: `std.io` (4 intrinsics), `std.fs` (12 hosts: `fs_open`/`fs_read_byte`/`fs_write_string`/`fs_close`/`fs_exists`/`fs_mkdir`/`fs_is_dir`/`fs_list`/`fs_join`/`fs_open_write`/`fs_realpath`/`fs_rename`), `std.env`/`std.hash` (host externs), `math`, `ascii`, `strings`, `fmt` — no `std.time` | `stdlib/` |
 
 ## WS1 — Hostcall string/byte transfer
 
@@ -141,7 +146,8 @@ included.
 ## WS2 — `std.fs` / `std.time` / `std.hash` over embedder bindings
 
 Status: implemented; Step-2 capabilities implemented in the working
-tree — `std.fs` (8 hosts, incl. `fs_mkdir`/`fs_is_dir`/`fs_list`),
+tree — `std.fs` (12 hosts, incl. `fs_mkdir`/`fs_is_dir`/`fs_list`/
+`fs_join`/`fs_open_write`/`fs_realpath`/`fs_rename`),
 `std.env` (tail args after `--`) and `std.hash` (incremental SHA-256)
 declarations in `stdlib/*.l` plus the typed CLI `l run` bindings in
 `main.c` (Core/bytecode only; see [MODES.md](MODES.md)); embedders may
@@ -163,9 +169,9 @@ Deliverables:
   canonicalisation (reuse manifest-style rules, no symlink escape),
   size/step bounds per call.
 - **CLI binding decision (gate for WS4) — landed (Step 2):** form (b),
-  `l run`-only and typed: `l run` (Core/bytecode) binds `std.fs` ×8,
+  `l run`-only and typed: `l run` (Core/bytecode) binds `std.fs` ×12,
   `std.env` ×2 and `std.hash` ×3 (`l_bind_cli_fs`/`l_bind_cli_env`/
-  `l_bind_cli_hash`, `main.c:334`); every other host still traps 70
+  `l_bind_cli_hash`, `main.c`); every other host still traps 70
   (unbound), and a trailer disagreeing with a typed CLI signature
   traps 70 before entry. Default remains deny. A native `lpkg`
   embedder (form (a), linking Stage 0 with `-DL_NO_MAIN`) may still
@@ -298,9 +304,11 @@ argv arrays); scope creep into a provisioning system (out of scope).
 
 ## WS6 — Semver, registry, global cache (later, not Phase-2 exit gate)
 
-Status: later — not implemented in this change. The "Acceptance (for
-that later phase, not now)" commands below are future tests, not a
-claim about the current tree.
+Status: partially prepped (Phase 3.2 semver subset in `local.l`, see
+Next steps); registry/download/global cache are later — not
+implemented in this change. The "Acceptance (for that later phase,
+not now)" commands below are future tests, not a claim about the
+current tree.
 
 Goal (later phase): version ranges, a registry, and a global
 content-addressed cache replacing per-project `target/.lpkg-git/`.
@@ -338,21 +346,57 @@ F1/F2/F4 were fixed in the earlier hardening; F3/F5/F6/F7 landed here:
 
 ## Next steps
 
-- **Phase 3.1 — `local.l` installer: next, not implemented in this
-  change.** No `local.l` installer exists in this tree. Its
-  prerequisites landed with Step 2: `fs_mkdir`/`fs_is_dir`/`fs_list`,
-  `std.env` tail args (`l run ... -- ...`), incremental `std.hash`,
-  and typed CLI bindings. The installer program itself (and any
-  embedding that binds more than the CLI set, e.g. time/process spawn)
-  is Phase 3.1 work.
-- **WS6 (semver/registry/cache)** remains later, as above; unchanged
-  by Step 2.
+- **Phase 3.1.1 — `local.l` installer hardening: implemented.**
+  `bootstrap/lpkg/local.l` (`init`/`install`/`check` via `l run`) now
+  writes `.lpkg/manifest.json` and `lpkg.lock` to a temporary sibling
+  via `fs_open_write` (truncate/create), closes it, and renames it
+  over the target with `fs_rename` (atomic replace on the same
+  filesystem; temps `.lpkg/.tmp-manifest.json` / `.lpkg-tmp-lock`),
+  so a shorter reinstall cannot leave a stale tail and readers see
+  the complete old or new file; init templates are written in place
+  via `fs_open_write`. There is no delete host: on write failure the
+  temp file is left behind and install fails (65; rename failure is
+  `lpkg: cannot replace <target>`). Package identity/dedup is by
+  `fs_realpath(pkgDir)` (root: `fs_realpath(".")`, so symlink aliases
+  deduplicate; an unresolvable dependency fails 65), and the source
+  directory and every collected `.l` file must stay under the
+  package/source canonical path (`source escapes package` /
+  `source file escapes package`, 65). Node-v1 compatibility is
+  retained: `lpkg.lock` keeps the Node v1 `formatData` shape,
+  `.lpkg/manifest.json` keeps paths relative to the `.lpkg`
+  directory (manifest/lock paths stay lexical; canonical forms are
+  only for identity/dedup/containment), and per-package source
+  SHA-256 remains Node-identical (`lpkg-source-hash-v1` framing).
+  Containment is a preflight check, not a sandbox; remaining
+  `local.l` limits are local path dependencies only (git records
+  rejected) and at most 64 packages.
+- **Phase 3.2 — semver subset in `local.l`: partially implemented.**
+  Integrated prep (a local-only extension): dependency items may be
+  plain path strings or records `{path = "..."; range = "...";}`
+  (fields in any order), and a dep manifest may carry
+  `pkg_version = "x.y.z"` (the Node installer would reject that
+  field; lock/manifest output is unchanged and ranges are not
+  recorded). Satisfaction is an inline semver subset mirroring
+  `bootstrap/lpkg/semver.l` for a single candidate (partial versions
+  and prereleases as there; limits: at most 32 conjuncts / 64
+  primitives per range, core components capped at 999999, leading
+  zeros rejected), applied over the already-transitive BFS install.
+  Errors (65): a ranged dep whose package has no `pkg_version`, a
+  `pkg_version` not satisfying the range, and a conflict when one
+  canonical package is reached with two different ranges and its
+  `pkg_version` violates one of them (compatible ranges dedup).
+  Multi-version coexistence is **not** supported: there is a single
+  canonical version per package. The lock remains reproducible
+  (same graph → same `lpkg.lock`, Node-identical source SHA-256).
+  Registry, download, and the global content-addressed cache remain
+  future work (WS6 above); there is still no registry client.
+- **WS6 (registry/download/cache)** remains later, as above.
 
 ## Sequencing and quality gates
 
 ```text
 WS1 (implemented) -> WS2 (implemented) -> WS3 (implemented) --\
-                   \-> WS4 (implemented) --------------------> WS5 (implemented) -> WS6 (later)
+                   \-> WS4 (implemented) --------------------> WS5 (implemented) -> WS6 (registry/download later; 3.2 semver prep partial)
 WS4 also needs WS2's CLI/embedder decision; WS5 needs WS3 + WS4.
 ```
 

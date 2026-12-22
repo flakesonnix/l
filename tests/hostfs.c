@@ -1,3 +1,5 @@
+#define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE 700
 #include "../bootstrap/stage0/l.h"
 
 #include <stdlib.h>
@@ -13,12 +15,20 @@
 #define HOSTFS_OPENONLY_ENTRY "tests/hostopen.l"
 #define HOSTFS_PATH "build/hostfs-test.txt"
 #define HOSTFS_MISSING_PATH "build/hostfs-test.txt.missing"
+#define HOSTFS_RENAMED_PATH "build/hostfs-test.txt.renamed"
 /* Exact linked names, verified with `./build/l inspect` on the compiled fixture. */
 #define FS_OPEN_NAME "stdlib::std::fs::fs_open"
 #define FS_READ_BYTE_NAME "stdlib::std::fs::fs_read_byte"
 #define FS_WRITE_STRING_NAME "stdlib::std::fs::fs_write_string"
 #define FS_CLOSE_NAME "stdlib::std::fs::fs_close"
 #define FS_EXISTS_NAME "stdlib::std::fs::fs_exists"
+#define FS_MKDIR_NAME "stdlib::std::fs::fs_mkdir"
+#define FS_IS_DIR_NAME "stdlib::std::fs::fs_is_dir"
+#define FS_LIST_NAME "stdlib::std::fs::fs_list"
+#define FS_JOIN_NAME "stdlib::std::fs::fs_join"
+#define FS_OPEN_WRITE_NAME "stdlib::std::fs::fs_open_write"
+#define FS_REALPATH_NAME "stdlib::std::fs::fs_realpath"
+#define FS_RENAME_NAME "stdlib::std::fs::fs_rename"
 
 #define FS_MAX_HANDLES 16
 #define FS_PATH_CAP 1024
@@ -154,12 +164,57 @@ static int32_t host_fs_exists(HostCall *call) {
     if (stat(path, &info) == 0) call->result[0] = 1;
     return 0;
 }
+static int32_t host_fs_open_write(HostCall *call) {
+    if (!call || !call->result || call->arg_cells != 1 || !call->userdata) return 1;
+    FsState *state = call->userdata;
+    call->result[0] = -1;
+    char path[FS_PATH_CAP];
+    if (copy_path(call, call->args[0], path, sizeof(path)) != 0) return 0;
+    int slot = -1;
+    for (int i = 0; i < FS_MAX_HANDLES; ++i) {
+        if (!state->files[i]) { slot = i; break; }
+    }
+    if (slot < 0) return 0;
+    FILE *file = fopen(path, "w+b");
+    if (!file) return 0;
+    state->files[slot] = file;
+    memcpy(state->paths[slot], path, strlen(path) + 1);
+    call->result[0] = slot + 1;
+    return 0;
+}
+static int32_t host_fs_realpath(HostCall *call) {
+    if (!call || !call->result || call->arg_cells != 1 || !call->userdata) return 1;
+    if (!call->intern_string) return 1;
+    char path[FS_PATH_CAP];
+    char *resolved = NULL;
+    if (copy_path(call, call->args[0], path, sizeof(path)) == 0) {
+        resolved = realpath(path, NULL);
+    }
+    const char *text = resolved ? resolved : "";
+    uint32_t cell = call->intern_string(call, (const unsigned char *)text, (uint32_t)strlen(text));
+    free(resolved);
+    memcpy(call->result, &cell, sizeof(cell));
+    return 0;
+}
+static int32_t host_fs_rename(HostCall *call) {
+    if (!call || !call->result || call->arg_cells != 2 || !call->userdata) return 1;
+    call->result[0] = -1;
+    char from[FS_PATH_CAP];
+    char to[FS_PATH_CAP];
+    if (copy_path(call, call->args[0], from, sizeof(from)) != 0) return 0;
+    if (copy_path(call, call->args[1], to, sizeof(to)) != 0) return 0;
+    call->result[0] = rename(from, to) == 0 ? 0 : -1;
+    return 0;
+}
 static void bind_all(Context *ctx, FsState *state) {
     l_bind_host(ctx, FS_OPEN_NAME, host_fs_open, state);
     l_bind_host(ctx, FS_READ_BYTE_NAME, host_fs_read_byte, state);
     l_bind_host(ctx, FS_WRITE_STRING_NAME, host_fs_write_string, state);
     l_bind_host(ctx, FS_CLOSE_NAME, host_fs_close, state);
     l_bind_host(ctx, FS_EXISTS_NAME, host_fs_exists, state);
+    l_bind_host(ctx, FS_OPEN_WRITE_NAME, host_fs_open_write, state);
+    l_bind_host(ctx, FS_REALPATH_NAME, host_fs_realpath, state);
+    l_bind_host(ctx, FS_RENAME_NAME, host_fs_rename, state);
 }
 static const IrHost *find_host(const Program *p, const char *name) {
     if (!p) return NULL;
@@ -169,7 +224,7 @@ static const IrHost *find_host(const Program *p, const char *name) {
     return NULL;
 }
 static void check_hosts(const Program *p) {
-    check(p && p->host_count == 9, "fixture program does not declare nine hosts");
+    check(p && p->host_count == 12, "fixture program does not declare twelve hosts");
     const IrHost *host;
     host = find_host(p, FS_OPEN_NAME);
     check(host && host->parameter_count == 1, "fs_open linked name/arity differs");
@@ -181,6 +236,20 @@ static void check_hosts(const Program *p) {
     check(host && host->parameter_count == 1, "fs_close linked name/arity differs");
     host = find_host(p, FS_EXISTS_NAME);
     check(host && host->parameter_count == 1, "fs_exists linked name/arity differs");
+    host = find_host(p, FS_MKDIR_NAME);
+    check(host && host->parameter_count == 1, "fs_mkdir linked name/arity differs");
+    host = find_host(p, FS_IS_DIR_NAME);
+    check(host && host->parameter_count == 1, "fs_is_dir linked name/arity differs");
+    host = find_host(p, FS_LIST_NAME);
+    check(host && host->parameter_count == 2, "fs_list linked name/arity differs");
+    host = find_host(p, FS_JOIN_NAME);
+    check(host && host->parameter_count == 2, "fs_join linked name/arity differs");
+    host = find_host(p, FS_OPEN_WRITE_NAME);
+    check(host && host->parameter_count == 1, "fs_open_write linked name/arity differs");
+    host = find_host(p, FS_REALPATH_NAME);
+    check(host && host->parameter_count == 1, "fs_realpath linked name/arity differs");
+    host = find_host(p, FS_RENAME_NAME);
+    check(host && host->parameter_count == 2, "fs_rename linked name/arity differs");
 }
 static void close_all(FsState *state) {
     for (int i = 0; i < FS_MAX_HANDLES; ++i) {
@@ -200,7 +269,7 @@ static void case_success(void) {
     check(try_compile(ctx, HOSTFS_MANIFEST, HOSTFS_ENTRY, &p), "success case: fixture failed to compile");
     check_hosts(p);
     bind_all(ctx, state);
-    check(ctx->host_count == 5, "success case: binding count is not five");
+    check(ctx->host_count == 8, "success case: binding count is not eight");
     check(try_execute(ctx, p, &result), "success case: execution trapped");
     check(result == 42, "success case: result is not 42");
     close_all(state);
@@ -225,6 +294,22 @@ static int32_t stub_string_view(HostCall *call, int32_t cell, const unsigned cha
     *length = sizeof(embedded);
     return 0;
 }
+static char stub_intern_buffer[2048];
+static const char *stub_direct_paths[8];
+static uint32_t stub_intern(HostCall *call, const unsigned char *bytes, uint32_t length) {
+    (void)call;
+    if (length >= sizeof(stub_intern_buffer)) return UINT32_MAX;
+    memcpy(stub_intern_buffer, bytes, length);
+    stub_intern_buffer[length] = '\0';
+    return 4242;
+}
+static int32_t stub_path_view(HostCall *call, int32_t cell, const unsigned char **bytes, uint32_t *length) {
+    (void)call;
+    if (cell < 0 || cell >= 8 || !stub_direct_paths[cell]) return -1;
+    *bytes = (const unsigned char *)stub_direct_paths[cell];
+    *length = (uint32_t)strlen(stub_direct_paths[cell]);
+    return 0;
+}
 static int32_t call_host(HostFn fn, FsState *state, int32_t *args, uint32_t arg_cells, bool use_stub) {
     int32_t result = 999999;
     HostCall call;
@@ -233,7 +318,22 @@ static int32_t call_host(HostFn fn, FsState *state, int32_t *args, uint32_t arg_
     call.arg_cells = arg_cells;
     call.result = &result;
     call.userdata = state;
+    call.intern_string = stub_intern;
     if (use_stub) call.string_view = stub_string_view;
+    check(fn(&call) == 0, "direct case: host trapped instead of returning an API code");
+    return result;
+}
+static int32_t call_host_paths(HostFn fn, FsState *state, int32_t *args, uint32_t arg_cells) {
+    int32_t result = 999999;
+    HostCall call;
+    memset(&call, 0, sizeof(call));
+    call.args = args;
+    call.arg_cells = arg_cells;
+    call.result = &result;
+    call.userdata = state;
+    call.string_view = stub_path_view;
+    call.intern_string = stub_intern;
+    stub_intern_buffer[0] = '\0';
     check(fn(&call) == 0, "direct case: host trapped instead of returning an API code");
     return result;
 }
@@ -256,6 +356,78 @@ static void case_invalid_handles(void) {
     /* Embedded-NUL paths are rejected: open fails (-1), exists reports 0. */
     check(call_host(host_fs_open, state, &data, 1, true) == -1, "direct case: open with embedded NUL is not -1");
     check(call_host(host_fs_exists, state, &data, 1, true) == 0, "direct case: exists with embedded NUL is not 0");
+    check(call_host(host_fs_open_write, state, &data, 1, true) == -1,
+          "direct case: open_write with embedded NUL is not -1");
+    int32_t rename_embedded[2] = {data, data};
+    check(call_host(host_fs_rename, state, rename_embedded, 2, true) == -1,
+          "direct case: rename with embedded NUL is not -1");
+    stub_intern_buffer[0] = '\0';
+    check(call_host(host_fs_realpath, state, &data, 1, true) == 4242 && stub_intern_buffer[0] == '\0',
+          "direct case: realpath with embedded NUL is not empty");
+    /* Path-backed direct cases: stub cells index stub_direct_paths. */
+    stub_direct_paths[0] = HOSTFS_PATH;
+    stub_direct_paths[1] = "hello";
+    stub_direct_paths[2] = "hi";
+    stub_direct_paths[3] = HOSTFS_MISSING_PATH;
+    stub_direct_paths[4] = HOSTFS_RENAMED_PATH;
+    stub_direct_paths[5] = "build/hostfs-no-such-dir/file.txt";
+    int32_t path_cell = 0;
+    int32_t missing_cell = 3;
+    int32_t renamed_cell = 4;
+    int32_t missing_dir_cell = 5;
+    remove(HOSTFS_PATH);
+    remove(HOSTFS_RENAMED_PATH);
+    remove(HOSTFS_MISSING_PATH);
+    int32_t handle = call_host_paths(host_fs_open, state, &path_cell, 1);
+    check(handle >= 1, "direct case: open for open_write setup is not a handle");
+    int32_t write_hello[2] = {handle, 1};
+    check(call_host_paths(host_fs_write_string, state, write_hello, 2) == 0,
+          "direct case: write_string hello is not 0");
+    check(call_host_paths(host_fs_close, state, &handle, 1) == 0, "direct case: close after hello is not 0");
+    int32_t write_handle = call_host_paths(host_fs_open_write, state, &path_cell, 1);
+    check(write_handle >= 1, "direct case: open_write truncating is not a handle");
+    int32_t write_hi[2] = {write_handle, 2};
+    check(call_host_paths(host_fs_write_string, state, write_hi, 2) == 0,
+          "direct case: write_string hi is not 0");
+    check(call_host_paths(host_fs_close, state, &write_handle, 1) == 0, "direct case: close after hi is not 0");
+    int32_t read_handle = call_host_paths(host_fs_open, state, &path_cell, 1);
+    check(read_handle >= 1, "direct case: reopen after open_write is not a handle");
+    check(call_host_paths(host_fs_read_byte, state, &read_handle, 1) == 'h',
+          "direct case: read back after truncate is not h");
+    check(call_host_paths(host_fs_read_byte, state, &read_handle, 1) == 'i',
+          "direct case: read back after truncate is not i");
+    check(call_host_paths(host_fs_read_byte, state, &read_handle, 1) == -1,
+          "direct case: read back after truncate is not EOF");
+    check(call_host_paths(host_fs_close, state, &read_handle, 1) == 0,
+          "direct case: close after read back is not 0");
+    FILE *file = fopen(HOSTFS_PATH, "rb");
+    check(file != NULL, "direct case: truncated file was not created");
+    char contents[16];
+    size_t count = fread(contents, 1, sizeof(contents), file);
+    check(count == 2 && !memcmp(contents, "hi", 2), "direct case: truncated file contents differ");
+    fclose(file);
+    check(call_host_paths(host_fs_open_write, state, &missing_dir_cell, 1) == -1,
+          "direct case: open_write in missing directory is not -1");
+    int32_t rename_missing[2] = {missing_cell, renamed_cell};
+    check(call_host_paths(host_fs_rename, state, rename_missing, 2) == -1,
+          "direct case: rename of missing source is not -1");
+    check(call_host_paths(host_fs_realpath, state, &missing_cell, 1) == 4242 && stub_intern_buffer[0] == '\0',
+          "direct case: realpath of missing path is not empty");
+    check(call_host_paths(host_fs_realpath, state, &path_cell, 1) == 4242,
+          "direct case: realpath of existing path did not intern");
+    size_t resolved_length = strlen(stub_intern_buffer);
+    size_t path_length = strlen(HOSTFS_PATH);
+    check(resolved_length > path_length &&
+              !strcmp(stub_intern_buffer + resolved_length - path_length, HOSTFS_PATH),
+          "direct case: realpath does not end with the path");
+    int32_t rename_ok[2] = {path_cell, renamed_cell};
+    check(call_host_paths(host_fs_rename, state, rename_ok, 2) == 0, "direct case: rename existing is not 0");
+    file = fopen(HOSTFS_RENAMED_PATH, "rb");
+    check(file != NULL, "direct case: renamed file was not created");
+    count = fread(contents, 1, sizeof(contents), file);
+    check(count == 2 && !memcmp(contents, "hi", 2), "direct case: renamed file contents differ");
+    fclose(file);
+    check(remove(HOSTFS_RENAMED_PATH) == 0, "direct case: cannot remove renamed file");
     close_all(state);
     free(state);
 }
@@ -354,6 +526,7 @@ int main(void) {
     case_rebind();
     remove(HOSTFS_PATH);
     remove(HOSTFS_MISSING_PATH);
+    remove(HOSTFS_RENAMED_PATH);
     puts("hostfs: ok");
     return 0;
 }

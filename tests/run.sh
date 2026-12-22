@@ -446,6 +446,49 @@ EOF
 status 42 "$compiler" run "$work/fslistmany.l" --manifest "$work/fs-package.json"
 rm -rf "$root/build/cli-list-many"
 
+rm -f "$root/build/cli-fs-test.txt" "$root/build/cli-fs-test2.txt"
+cat >"$work/fsnew.l" <<'EOF'
+module fsnew;
+import std.fs as fs;
+int main(){
+    int h=fs::fs_open_write("build/cli-fs-test.txt");
+    if(h<1)return 1;
+    if(fs::fs_write_string(h,"hello world")!=0)return 2;
+    if(fs::fs_close(h)!=0)return 3;
+    h=fs::fs_open_write("build/cli-fs-test.txt");
+    if(h<1)return 4;
+    if(fs::fs_write_string(h,"hi")!=0)return 5;
+    if(fs::fs_close(h)!=0)return 6;
+    h=fs::fs_open("build/cli-fs-test.txt");
+    if(h<1)return 7;
+    if(fs::fs_read_byte(h)!=104)return 8;
+    if(fs::fs_read_byte(h)!=105)return 9;
+    if(fs::fs_read_byte(h)!=-1)return 10;
+    if(fs::fs_close(h)!=0)return 11;
+    if(fs::fs_open_write("nope/x.txt")!=-1)return 12;
+    string rp=fs::fs_realpath("build/cli-fs-test.txt");
+    if(!(rp.length>0))return 13;
+    if(fs::fs_is_dir(rp)!=0)return 14;
+    if(fs::fs_realpath("build/cli-fs-test.txt.missing")!="")return 15;
+    if(fs::fs_realpath("a\0b")!="")return 16;
+    if(fs::fs_rename("build/cli-fs-test.txt","build/cli-fs-test2.txt")!=0)return 17;
+    if(fs::fs_exists("build/cli-fs-test2.txt")!=1)return 18;
+    if(fs::fs_exists("build/cli-fs-test.txt")!=0)return 19;
+    if(fs::fs_rename("build/cli-fs-test.txt.missing","build/cli-fs-test3.txt")!=-1)return 20;
+    int hs[16];
+    for(int i=0;i<16;i++){hs[i]=fs::fs_open_write("build/cli-fs-test.txt");if(hs[i]<1)return 21;}
+    if(fs::fs_open_write("build/cli-fs-test.txt")!=-1)return 22;
+    for(int i=0;i<16;i++){if(fs::fs_close(hs[i])!=0)return 23;}
+    if(fs::fs_open_write("a\0b")!=-1)return 24;
+    if(fs::fs_rename("a\0b","build/cli-fs-test2.txt")!=-1||fs::fs_rename("build/cli-fs-test2.txt","a\0b")!=-1)return 25;
+    return 42;
+}
+EOF
+status 42 "$compiler" run "$work/fsnew.l" --manifest "$work/fs-package.json"
+printf 'hi' >"$work/fsnew.expected"
+cmp "$work/fsnew.expected" "$root/build/cli-fs-test2.txt"
+rm -f "$root/build/cli-fs-test.txt" "$root/build/cli-fs-test2.txt"
+
 {
     printf 'module fsjoin;
 import std.fs as fs;

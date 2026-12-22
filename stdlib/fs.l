@@ -47,3 +47,13 @@ pub extern string fs_list(string path, int index);
 /* Joins two path strings with a single '/', or "" when the result
    would exceed 2047 bytes. Empty first part yields the second. */
 pub extern string fs_join(string first, string second);
+
+/* Opens path truncated to zero length (created if needed) for writing;
+   returns an opaque handle, or -1 on failure. */
+pub extern int fs_open_write(string path);
+
+/* Canonical absolute path of path, or "" when it cannot be resolved. */
+pub extern string fs_realpath(string path);
+
+/* Atomically replaces to with from (same filesystem); 0 ok, -1 error. */
+pub extern int fs_rename(string from, string to);

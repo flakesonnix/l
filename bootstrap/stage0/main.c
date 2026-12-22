@@ -1,4 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE 700
 #include "l.h"
 
 #include <errno.h>
@@ -176,6 +177,45 @@ static int32_t cli_fs_list(HostCall *call) {
     const char *name = (uint32_t)call->args[1] < count ? cli_list_names[call->args[1]] : "";
     cell = call->intern_string(call, (const unsigned char *)name, (uint32_t)strlen(name));
     memcpy(call->result, &cell, sizeof(cell));
+    return 0;
+}
+static int32_t cli_fs_open_write(HostCall *call) {
+    char path[1024];
+    call->result[0] = -1;
+    if (cli_path(call, call->args[0], path, sizeof(path)) < 0) return 0;
+    for (unsigned n = 0; n < 16; ++n) {
+        if (cli_files[n]) continue;
+        FILE *file = fopen(path, "w+b");
+        if (!file) return 0;
+        cli_files[n] = file;
+        call->result[0] = (int32_t)n + 1;
+        return 0;
+    }
+    return 0;
+}
+static int32_t cli_fs_realpath(HostCall *call) {
+    char path[1024];
+    if (cli_path(call, call->args[0], path, sizeof(path)) < 0) {
+        uint32_t cell = call->intern_string(call, (const unsigned char *)"", 0);
+        memcpy(call->result, &cell, sizeof(cell));
+        return 0;
+    }
+    char *resolved = realpath(path, NULL);
+    if (!resolved) {
+        uint32_t cell = call->intern_string(call, (const unsigned char *)"", 0);
+        memcpy(call->result, &cell, sizeof(cell));
+        return 0;
+    }
+    uint32_t cell = call->intern_string(call, (const unsigned char *)resolved, (uint32_t)strlen(resolved));
+    free(resolved);
+    memcpy(call->result, &cell, sizeof(cell));
+    return 0;
+}
+static int32_t cli_fs_rename(HostCall *call) {
+    char from[1024], to[1024];
+    if (cli_path(call, call->args[0], from, sizeof(from)) < 0 ||
+        cli_path(call, call->args[1], to, sizeof(to)) < 0) { call->result[0] = -1; return 0; }
+    call->result[0] = rename(from, to) == 0 ? 0 : -1;
     return 0;
 }
 static int32_t cli_fs_join(HostCall *call) {
@@ -357,6 +397,9 @@ static CliHost cli_host_fs_mkdir = {cli_fs_mkdir, 1};
 static CliHost cli_host_fs_is_dir = {cli_fs_is_dir, 1};
 static CliHost cli_host_fs_list = {cli_fs_list, 2};
 static CliHost cli_host_fs_join = {cli_fs_join, 2};
+static CliHost cli_host_fs_open_write = {cli_fs_open_write, 1};
+static CliHost cli_host_fs_realpath = {cli_fs_realpath, 1};
+static CliHost cli_host_fs_rename = {cli_fs_rename, 2};
 static CliHost cli_host_env_argc = {cli_env_argc, 0};
 static CliHost cli_host_env_arg = {cli_env_arg, 1};
 static CliHost cli_host_hash_new = {cli_hash_new, 0};
@@ -375,6 +418,9 @@ void l_bind_cli_fs(Context *ctx) {
     l_bind_host_typed(ctx, "stdlib::std::fs::fs_is_dir", cli_dispatch, &cli_host_fs_is_dir, TY_INT, (Type[]){TY_STRING}, 1);
     l_bind_host_typed(ctx, "stdlib::std::fs::fs_list", cli_dispatch, &cli_host_fs_list, TY_STRING, (Type[]){TY_STRING, TY_INT}, 2);
     l_bind_host_typed(ctx, "stdlib::std::fs::fs_join", cli_dispatch, &cli_host_fs_join, TY_STRING, (Type[]){TY_STRING, TY_STRING}, 2);
+    l_bind_host_typed(ctx, "stdlib::std::fs::fs_open_write", cli_dispatch, &cli_host_fs_open_write, TY_INT, (Type[]){TY_STRING}, 1);
+    l_bind_host_typed(ctx, "stdlib::std::fs::fs_realpath", cli_dispatch, &cli_host_fs_realpath, TY_STRING, (Type[]){TY_STRING}, 1);
+    l_bind_host_typed(ctx, "stdlib::std::fs::fs_rename", cli_dispatch, &cli_host_fs_rename, TY_INT, (Type[]){TY_STRING, TY_STRING}, 2);
 }
 void l_bind_cli_env(Context *ctx) {
     l_bind_host_typed(ctx, "stdlib::std::env::env_argc", cli_dispatch, &cli_host_env_argc, TY_INT, NULL, 0);

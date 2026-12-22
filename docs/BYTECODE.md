@@ -262,7 +262,7 @@ resolving it.
 ### CLI bindings (`l run`)
 
 For `l run` only — source `l` (core) mode and `bytecode` mode alike,
-after the mode gate — the CLI binds thirteen hosts, all typed
+after the mode gate — the CLI binds seventeen hosts, all typed
 (`l_bind_host_typed` via `l_bind_cli_fs`/`l_bind_cli_env`/`l_bind_cli_hash`
 in `main.c`), so a bytecode trailer disagreeing with a CLI shape traps
 70 (`host binding signature mismatch`) before the entry function runs.
@@ -282,6 +282,10 @@ traps (70, "unbound host function"). Link names are
 | `std.fs` | `fs_mkdir` | `int(string)` | `0` ok (one directory, mode 0755, no parents), `-1` failure |
 | `std.fs` | `fs_is_dir` | `int(string)` | `1`/`0` |
 | `std.fs` | `fs_list` | `string(string, int)` | index-th entry name, sorted, `.`/`..` excluded (at most 256 retained); `""` when out of range or the directory cannot be opened |
+| `std.fs` | `fs_join` | `string(string, string)` | paths joined with a single `/` (empty first part yields the second); `""` when the result would exceed 2047 bytes |
+| `std.fs` | `fs_open_write` | `int(string)` | handle ≥ 1 (same 16 slots as `fs_open`), `-1` on failure; opens `w+b`: created if missing, truncated to zero length if present, readable and writable |
+| `std.fs` | `fs_realpath` | `string(string)` | canonical absolute path (symlinks resolved, `.`/`..` collapsed, via `realpath`); `""` when it cannot be resolved (missing path, `realpath` failure, or overlong/NUL path) |
+| `std.fs` | `fs_rename` | `int(string, string)` | `0` ok, `-1` error; `rename(from, to)` — atomically replaces `to` with `from` on the same filesystem |
 | `std.env` | `env_argc` | `int()` | `1 +` tail-arg count (below) |
 | `std.env` | `env_arg` | `string(int)` | `0` = input path as given on the command line, `1..` = tail args in order, else `""` |
 | `std.hash` | `hash_new` | `int()` | SHA-256 handle ≥ 1 (16 slots), `-1` when none free |

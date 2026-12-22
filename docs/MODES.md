@@ -94,11 +94,12 @@ A rejected `compile` writes no output. Notes:
   or executed as L source or bytecode. Purity is by construction (a
   fixed evaluator, data input), not a reachability scan over user code.
 - **CLI bindings for `l run`:** `l run` (source `l` mode and
-  `bytecode` mode alike, after the mode gate) binds thirteen hosts,
-  all typed (`l_bind_host_typed`), before executing: the eight
+  `bytecode` mode alike, after the mode gate) binds seventeen hosts,
+  all typed (`l_bind_host_typed`), before executing: the twelve
   `stdlib::std::fs::*` hosts (`fs_open`, `fs_read_byte`,
   `fs_write_string`, `fs_close`, `fs_exists`, `fs_mkdir`, `fs_is_dir`,
-  `fs_list`; stdlib/fs.l), the two `stdlib::std::env::*` hosts
+  `fs_list`, `fs_join`, `fs_open_write`, `fs_realpath`, `fs_rename`;
+  stdlib/fs.l), the two `stdlib::std::env::*` hosts
   (`env_argc`, `env_arg`; stdlib/env.l) and the three
   `stdlib::std::hash::*` hosts (`hash_new`, `hash_update`,
   `hash_final`; stdlib/hash.l). Full signatures and error values are
@@ -113,12 +114,32 @@ A rejected `compile` writes no output. Notes:
   (plain via `l_bind_host`, or typed via `l_bind_host_typed`, with
   their own error semantics, e.g. distinguishing `fs_read_byte` read
   errors as `-3`).
+- **Atomic writes and canonical containment (`local.l`):** the pure-L
+  installer (`bootstrap/lpkg/local.l`, run as
+  `l run build/local.lbc -- init|install|check`) uses `fs_open_write`
+  (truncate/create) plus `fs_rename` (atomic replace on the same
+  filesystem) for its `.lpkg/manifest.json` and `lpkg.lock` writes:
+  each is written to a temporary sibling (`.lpkg/.tmp-manifest.json`,
+  `.lpkg-tmp-lock`), closed, and renamed over the target, so a reader
+  sees the complete old or new file and a shorter reinstall cannot
+  leave a stale tail (init templates are written in place via
+  `fs_open_write`); on write/rename failure install fails (65) and,
+  there being no delete host, a temporary file may be left behind.
+  It uses `fs_realpath` — canonical absolute path, `""` when
+  unresolvable — for canonical identity and containment: package
+  identity/dedup is by `fs_realpath(pkgDir)` (root: `fs_realpath(".")`,
+  so symlink aliases deduplicate), an unresolvable dependency is an
+  error (65), and the source directory and every collected `.l`
+  file must stay under the package/source canonical path. Manifest/
+  lock paths themselves stay lexical relative paths. This is a
+  preflight check, not a sandbox: the host does not prevent a
+  symlink swap between the check and the subsequent open.
 
 Capability matrix by mode:
 
 | Mode | Executing verb | CLI bindings |
 | --- | --- | --- |
-| `l` (core source) | `run` | `std.fs` (8) + `std.env` (2) + `std.hash` (3), all typed |
+| `l` (core source) | `run` | `std.fs` (12) + `std.env` (2) + `std.hash` (3), all typed |
 | `bytecode` | `run` | same as core: `std.fs` + `std.env` + `std.hash`, all typed |
 | `nix` | `eval` only | none — fixed literal-only evaluator (`std.io` only), user file is data |
 | `shell`, `test`, `build`, `ui` | none (reserved) | none — every verb exits 65 before execution |
