@@ -117,6 +117,15 @@ Layouts:
 - **`test` / `build` / `ui`** — future. Names and extensions are
   reserved only; no semantics are defined.
 
+Capability note: host calls can now transfer `string` parameters and
+results (`string_view` / `intern_string`; see
+[Host calls](BYTECODE.md#host-calls)). That string transfer is the
+basis future host modules (e.g. filesystem, environment and process
+capabilities, such as paths, names and output text) would build on.
+No such modules or capabilities are implemented yet: `.lsh` and
+`.lnix` remain reserved names with no verb, and the CLI still binds
+no hosts.
+
 ## Security notes
 
 - Modes grant nothing. Extension and `--mode` are classification only;

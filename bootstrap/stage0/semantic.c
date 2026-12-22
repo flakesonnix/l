@@ -109,9 +109,7 @@ static void check_intrinsic(Context *ctx, Function *fn) {
         fn->intrinsic = intrinsic;
         return;
     }
-    if (fn->result == TY_STRING) token_fail(ctx, fn->name, "host extern string parameters and results are not supported yet");
-    for (uint32_t i = 0; i < count; ++i)
-        if (parameters[i] == TY_STRING) token_fail(ctx, fn->name, "host extern string parameters and results are not supported yet");
+    (void)count;
     fn->intrinsic = IN_HOST;
 }
 static Function *overload(Semantic *s, Module *module, Token path, const Type *types, uint32_t count) {

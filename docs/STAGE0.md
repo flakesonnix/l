@@ -160,8 +160,11 @@ See [static_buffers.l](../examples/static_buffers.l) for shared byte storage.
 in a namespace, and must be `pub`. In `std.io` it must match one of the four
 [exact intrinsic signatures](../README.md#standard-stream-io), which are
 unchanged. Any other `pub` extern is a general host call: parameters and
-result may be scalar (`int`, `bool`, `byte`, enum) or struct values only;
-string parameters and results are rejected. Its host name is the linked
+result may be scalar (`int`, `bool`, `byte`, enum, `string`) or struct
+values. String parameters/results are transferred as opaque cells;
+embedder helpers `string_view` (borrowed bytes during the call) and
+`intern_string` (copied, VM-owned bytes) handle them — see
+[Host calls](BYTECODE.md#host-calls). Its host name is the linked
 name (`pkg::module::name`), and a duplicate host name in one program is
 rejected at compile time. The CLI (`l run`) binds no hosts, so calling one
 traps (70, "unbound host function"); embedders bind hosts with

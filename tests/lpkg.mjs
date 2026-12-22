@@ -159,6 +159,12 @@ pub let answer = fn(): int => leaf::answer();
   writeFileSync(join(unused, 'src/not-a-module.l'), 'not an addressable module\n');
   cli(['lock'], 0, app);
   assert.deepEqual(readFileSync(lock), original);
+  const treeText = cli(['tree'], 0, app).stdout.toString();
+  assert.equal(treeText,
+    'app\n  z-bridge (../packages/z-bridge)\n    leaf (../leaf)\n  a-unused (../a-unused)\n');
+  assert.equal(cli(['tree', '--offline'], 0, app).stdout.toString(), treeText);
+  assert.match(cli(['tree', '--bogus'], 64, app).stderr.toString(), /Usage:/);
+  assert.deepEqual(readFileSync(lock), original);
 
   for (const verb of verbs) cli([verb, '--locked'], verb === 'run' ? 42 : 0, app);
   main(1);
@@ -215,6 +221,10 @@ pub let answer = fn(): int => leaf::answer();
     ],
   });
   cli(['run', '--locked'], 44, app);
+  assert.deepEqual(readFileSync(lock), updated);
+  // Diamond: leaf appears under z-bridge and again as a direct dependency.
+  assert.equal(cli(['tree', '--offline'], 0, app).stdout.toString(),
+    'app\n  z-bridge (../packages/z-bridge)\n    leaf (../leaf)\n  a-unused (../a-unused)\n  leaf (../leaf)\n');
   assert.deepEqual(readFileSync(lock), updated);
   const recoveredArtifact = readFileSync(artifact);
 

@@ -251,13 +251,23 @@ struct Program {
     IrHost *hosts;
 };
 
-typedef struct {
+typedef struct HostCall HostCall;
+struct HostCall {
     const Program *program; /* String pool and tables, valid during the call. */
     const int32_t *args; /* Flattened cells in declaration order; structs occupy field_count cells. */
     uint32_t arg_cells;
     int32_t *result; /* NULL for void results; otherwise width(result) cells to fill. */
     void *userdata;
-} HostCall;
+    void *impl; /* Opaque VM context; only passed back to the helpers below. */
+    /* Copy bytes into the VM-owned dynamic string table and return the encoded
+       string cell for result[0]. Returns UINT32_MAX when length > L_MAX_STRING
+       or the dynamic table is full (L_MAX_STRINGS entries per execution). The
+       host owns bytes only for the duration of intern_string. */
+    uint32_t (*intern_string)(HostCall *, const unsigned char *, uint32_t);
+    /* Resolve a string cell (pool or dynamic) to borrowed bytes. Valid only
+       during the call. Returns 0 on success, -1 for an invalid cell. */
+    int32_t (*string_view)(HostCall *, int32_t, const unsigned char **, uint32_t *);
+};
 typedef int32_t (*HostFn)(HostCall *); /* Return 0 on success; nonzero traps the VM. */
 struct HostBinding {
     char *name;

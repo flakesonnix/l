@@ -8,6 +8,7 @@ typedef struct {
     FILE *input, *output, *error;
     VmObserver observer;
     void *observer_data;
+    IrString *dyn_strings; uint32_t dyn_count; size_t dyn_cap;
 } Vm;
 
 static void observe(Vm *vm, VmEventKind kind, uint32_t function, uint32_t pc, uint32_t arm) {
@@ -28,6 +29,40 @@ static int32_t checked(Vm *vm, Instruction i, int64_t value) {
 }
 static uint32_t width(const Program *p, Type type) {
     return IS_STRUCT(type) ? p->structs[type - TY_STRUCT].field_count : 1;
+}
+static IrString vm_string(Vm *vm, Instruction i, int32_t value) {
+    uint32_t cell = (uint32_t)value;
+    if (cell & UINT32_C(0x80000000)) {
+        uint32_t index = cell & UINT32_C(0x7fffffff);
+        if (index >= vm->dyn_count) trap(vm, i, "invalid dynamic string");
+        return vm->dyn_strings[index];
+    }
+    if (cell >= vm->program->string_count) trap(vm, i, "invalid string value");
+    return vm->program->strings[cell];
+}
+static uint32_t host_intern(HostCall *call, const unsigned char *bytes, uint32_t length) {
+    Vm *vm = call->impl;
+    if (length > L_MAX_STRING || vm->dyn_count >= L_MAX_STRINGS) return UINT32_MAX;
+    reserve(vm->ctx, (void **)&vm->dyn_strings, &vm->dyn_cap, vm->dyn_count + 1, sizeof(*vm->dyn_strings));
+    char *copy = allocate(vm->ctx, length ? length : 1);
+    if (length) memcpy(copy, bytes, length);
+    vm->dyn_strings[vm->dyn_count] = (IrString){length, (const unsigned char *)copy};
+    return UINT32_C(0x80000000) | vm->dyn_count++;
+}
+static int32_t host_view(HostCall *call, int32_t value, const unsigned char **bytes, uint32_t *length) {
+    Vm *vm = call->impl;
+    uint32_t cell = (uint32_t)value;
+    IrString string;
+    if (cell & UINT32_C(0x80000000)) {
+        uint32_t index = cell & UINT32_C(0x7fffffff);
+        if (index >= vm->dyn_count) return -1;
+        string = vm->dyn_strings[index];
+    } else {
+        if (cell >= vm->program->string_count) return -1;
+        string = vm->program->strings[cell];
+    }
+    *bytes = string.bytes; *length = string.length;
+    return 0;
 }
 static void run(Vm *vm, uint32_t index, const int32_t *args, uint32_t depth, Instruction callsite, int32_t *result) {
     if (depth >= L_MAX_DEPTH) trap(vm, callsite, "call depth limit exceeded (256)");
@@ -89,9 +124,9 @@ static void run(Vm *vm, uint32_t index, const int32_t *args, uint32_t depth, Ins
             if ((uint32_t)R(i.a) > 255) trap(vm, i, "byte conversion out of range (0..255)");
             R(i.dst) = R(i.a); break;
         case OP_TO_INT: R(i.dst) = R(i.a); break;
-        case OP_STRING_LENGTH: R(i.dst) = (int32_t)vm->program->strings[R(i.a)].length; break;
+        case OP_STRING_LENGTH: R(i.dst) = (int32_t)vm_string(vm, i, R(i.a)).length; break;
         case OP_STRING_INDEX: {
-            IrString string = vm->program->strings[R(i.a)];
+            IrString string = vm_string(vm, i, R(i.a));
             if ((uint32_t)R(i.b) >= string.length) trap(vm, i, "string index out of bounds");
             R(i.dst) = string.bytes[R(i.b)]; break;
         }
@@ -106,7 +141,7 @@ static void run(Vm *vm, uint32_t index, const int32_t *args, uint32_t depth, Ins
             write_stream(vm, i, vm->output, &value, 1); break;
         }
         case OP_WRITE_STRING: case OP_WRITE_ERROR: {
-            IrString string = vm->program->strings[R(i.a)];
+            IrString string = vm_string(vm, i, R(i.a));
             write_stream(vm, i, i.op == OP_WRITE_STRING ? vm->output : vm->error,
                 string.bytes, string.length); break;
         }
@@ -142,7 +177,7 @@ static void run(Vm *vm, uint32_t index, const int32_t *args, uint32_t depth, Ins
         case OP_NOT: R(i.dst) = !R(i.a); break;
         case OP_EQ: case OP_NE: {
             bool equal = f->registers[i.a] == TY_STRING ?
-                string_equal(vm->program->strings[R(i.a)], vm->program->strings[R(i.b)]) : R(i.a) == R(i.b);
+                string_equal(vm_string(vm, i, R(i.a)), vm_string(vm, i, R(i.b))) : R(i.a) == R(i.b);
             R(i.dst) = i.op == OP_EQ ? equal : !equal; break;
         }
         case OP_LT: R(i.dst) = R(i.a) < R(i.b); break;
@@ -181,7 +216,7 @@ static void run(Vm *vm, uint32_t index, const int32_t *args, uint32_t depth, Ins
             for (uint32_t j = 0; j < i.c; ++j) { uint32_t source = f->arguments[i.b+j], count = width(vm->program, f->registers[source]); memcpy(arguments+at, &R(source), count*sizeof(int32_t)); at += count; }
             uint32_t result_cells = host->result == TY_VOID ? 0 : width(vm->program, host->result);
             int32_t *result = result_cells ? allocate(vm->ctx, result_cells * sizeof(*result)) : NULL;
-            HostCall call = { vm->program, arguments, cells, result, binding->userdata };
+            HostCall call = { vm->program, arguments, cells, result, binding->userdata, vm, host_intern, host_view };
             if (binding->fn(&call)) trap(vm, i, "host function failed");
             if (result) memcpy(&R(i.dst), result, result_cells * sizeof(int32_t));
             release(vm->ctx, result);
@@ -249,6 +284,8 @@ int32_t execute_program_observed(Context *ctx, const Program *p, FILE *input, FI
     Instruction entry = {0};
     int32_t value;
     run(&vm, p->entry, NULL, 0, entry, &value);
+    for (uint32_t n = 0; n < vm.dyn_count; ++n) release(ctx, (void *)vm.dyn_strings[n].bytes);
+    release(ctx, vm.dyn_strings);
     release(ctx, vm.globals); release(ctx, vm.global_offsets);
     return value;
 }

@@ -805,7 +805,7 @@ broader syntax accepted by Stage 1 is a separate list, not a promise of executio
 - Explicitly imported `std.io` byte input, byte/string stdout and string stderr,
   backed by four fixed `pub extern` VM intrinsics.
 - `pub extern` beyond `std.io` are general host calls with scalar/struct
-  signatures (no `string` parameters or results yet), bound by embedders via
+  signatures (including `string` parameters/results), bound by embedders via
   `l_bind_host`; CLI `run` traps on unbound host functions. See the
   [embedding/host section](docs/BYTECODE.md#embedding) of the bytecode reference.
 - Initialized local variables, `const`, lexical scopes and shadowing.
@@ -1159,7 +1159,7 @@ accepts it only at module scope, with one of these four exact resolved
 signatures; private, namespaced, unknown or incorrectly typed `std.io`
 externs are compilation errors, even when unused. Beyond `std.io`, a public
 module-scope `pub extern` is a general host call with scalar/struct signatures
-(no `string` parameters or results yet), bound by embedders via `l_bind_host`;
+(including `string` parameters/results), bound by embedders via `l_bind_host`;
 CLI `run` traps on unbound host functions. See the
 [embedding/host section](docs/BYTECODE.md#embedding). Transparent scalar
 aliases work in signatures; parameter names and `const` do not change them.

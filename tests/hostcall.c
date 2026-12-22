@@ -4,12 +4,21 @@
 #include <string.h>
 
 #define HOSTCALL_ENTRY "tests/hostcall.l"
+/* Canonical module paths: module app.hoststrings maps to hoststrings.l and
+   app.hostbogus to hostbogus.l (hyphenated stems cannot be module names). */
+#define HOSTSTRINGS_ENTRY "tests/hoststrings.l"
+#define HOSTBOGUS_ENTRY "tests/hostbogus.l"
 #define HOSTCALL_MANIFEST "tests/hostcall-package.json"
 #define HOSTCALL_OUT "build/hostcall-out.lbc"
 /* Exact linked names, verified with `./build/l inspect` on the compiled fixture. */
 #define HOST_ADD_NAME "hostcall::app::hostcall::host_add"
 #define HOST_NOTE_NAME "hostcall::app::hostcall::host_note"
 #define HOST_MOVE_NAME "hostcall::app::hostcall::host_move"
+#define HOST_LEN_NAME "hostcall::app::hostcall::host_len"
+#define HOST_SHOUT_NAME "hostcall::app::hostcall::host_shout"
+#define HOST_SHOUT_STRINGS_NAME "hostcall::app::hoststrings::host_shout"
+#define HOST_LEN_STRINGS_NAME "hostcall::app::hoststrings::host_len"
+#define HOST_BOGUS_NAME "hostcall::app::hostbogus::host_bogus"
 
 typedef struct { int32_t count; int32_t value; } NoteState;
 
@@ -32,12 +41,13 @@ static void destroy(Context *ctx) {
 }
 
 /* Each helper establishes its own setjmp so a trap longjmps to a live frame. */
-static bool try_compile(Context *ctx, Program **out) {
+static bool try_compile(Context *ctx, const char *entry, Program **out) {
+    ctx->filename = entry;
     if (setjmp(ctx->failure)) return false;
     ModuleConfig *config = read_manifest(ctx, HOSTCALL_MANIFEST);
     size_t length = 0;
-    unsigned char *bytes = read_file(ctx, HOSTCALL_ENTRY, &length);
-    Ast *ast = load_modules(ctx, config, HOSTCALL_ENTRY, bytes, length);
+    unsigned char *bytes = read_file(ctx, entry, &length);
+    Ast *ast = load_modules(ctx, config, entry, bytes, length);
     analyze(ctx, ast);
     Program *p = lower(ctx, ast);
     verify(ctx, p);
@@ -92,19 +102,97 @@ static int32_t host_move(HostCall *call) {
     call->result[1] = call->args[1];
     return 0;
 }
+static int32_t host_len(HostCall *call) {
+    if (!call || !call->result || call->arg_cells != 1 || !call->string_view) return 1;
+    const unsigned char *bytes = NULL;
+    uint32_t length = 0;
+    if (call->string_view(call, call->args[0], &bytes, &length) != 0) return 1;
+    call->result[0] = (int32_t)length;
+    return 0;
+}
+static int32_t host_shout(HostCall *call) {
+    if (!call || !call->result || call->arg_cells != 1 || !call->string_view || !call->intern_string) return 1;
+    const unsigned char *bytes = NULL;
+    uint32_t length = 0;
+    if (call->string_view(call, call->args[0], &bytes, &length) != 0) return 1;
+    uint32_t cell;
+    if (length == 0) {
+        cell = call->intern_string(call, (const unsigned char *)"", 0);
+    } else {
+        unsigned char *text = malloc(length);
+        if (!text) return 1;
+        for (uint32_t i = 0; i < length; ++i)
+            text[i] = bytes[i] >= 'a' && bytes[i] <= 'z' ? (unsigned char)(bytes[i] - 'a' + 'A') : bytes[i];
+        cell = call->intern_string(call, text, length);
+        free(text);
+    }
+    if (cell == UINT32_MAX) return 1;
+    memcpy(&call->result[0], &cell, sizeof(cell));
+    return 0;
+}
+/* Userdata is an int mode selecting a bogus string result/failure (see case_bogus). */
+static int32_t host_bogus(HostCall *call) {
+    if (!call || !call->result || call->arg_cells != 0 || !call->userdata) return 1;
+    int mode = *(const int32_t *)call->userdata;
+    switch (mode) {
+    case 0: {
+        uint32_t bits = UINT32_C(0x80000400);
+        memcpy(&call->result[0], &bits, sizeof(bits));
+        return 0;
+    }
+    case 1:
+        call->result[0] = 999999;
+        return 0;
+    case 2: {
+        if (!call->string_view) return 1;
+        const unsigned char *bytes = NULL;
+        uint32_t length = 0;
+        return call->string_view(call, 999999, &bytes, &length) == -1 ? 1 : 0;
+    }
+    case 3: {
+        if (!call->intern_string) return 1;
+        bool seen_sentinel = false;
+        for (uint32_t i = 0; i < 2000; ++i) {
+            if (call->intern_string(call, (const unsigned char *)"x", 1) == UINT32_MAX) {
+                seen_sentinel = true;
+                break;
+            }
+        }
+        return seen_sentinel ? 1 : 0;
+    }
+    case 4: {
+        if (!call->string_view) return 1;
+        const unsigned char *bytes = NULL;
+        uint32_t length = 0;
+        return call->string_view(call, (int32_t)UINT32_C(0x80000400), &bytes, &length) == -1 ? 1 : 0;
+    }
+    case 5: {
+        if (!call->intern_string) return 1;
+        return call->intern_string(call, (const unsigned char *)"x", L_MAX_STRING + 1) == UINT32_MAX ? 1 : 0;
+    }
+    default:
+        return 1;
+    }
+}
 static void bind_all(Context *ctx, NoteState *note, HostFn add_fn) {
     l_bind_host(ctx, HOST_ADD_NAME, add_fn, NULL);
     l_bind_host(ctx, HOST_NOTE_NAME, host_note, note);
     l_bind_host(ctx, HOST_MOVE_NAME, host_move, NULL);
+    l_bind_host(ctx, HOST_LEN_NAME, host_len, NULL);
+    l_bind_host(ctx, HOST_SHOUT_NAME, host_shout, NULL);
 }
 static void check_hosts(const Program *p) {
-    check(p && p->host_count == 3, "fixture program does not declare three hosts");
+    check(p && p->host_count == 5, "fixture program does not declare five hosts");
     check(!strcmp(p->hosts[0].name, HOST_ADD_NAME), "host_add linked name differs");
     check(!strcmp(p->hosts[1].name, HOST_NOTE_NAME), "host_note linked name differs");
     check(!strcmp(p->hosts[2].name, HOST_MOVE_NAME), "host_move linked name differs");
+    check(!strcmp(p->hosts[3].name, HOST_LEN_NAME), "host_len linked name differs");
+    check(!strcmp(p->hosts[4].name, HOST_SHOUT_NAME), "host_shout linked name differs");
     check(p->hosts[0].parameter_count == 2, "host_add parameter count differs");
     check(p->hosts[1].parameter_count == 1, "host_note parameter count differs");
     check(p->hosts[2].parameter_count == 2, "host_move parameter count differs");
+    check(p->hosts[3].parameter_count == 1, "host_len parameter count differs");
+    check(p->hosts[4].parameter_count == 1, "host_shout parameter count differs");
 }
 static uint32_t get_u32le(const unsigned char *bytes) {
     return (uint32_t)bytes[0] | (uint32_t)bytes[1] << 8 |
@@ -122,12 +210,12 @@ static void case_success(void) {
     Program *p = NULL;
     NoteState note = {0, 0};
     int32_t result = 0;
-    check(try_compile(ctx, &p), "success case: fixture failed to compile");
+    check(try_compile(ctx, HOSTCALL_ENTRY, &p), "success case: fixture failed to compile");
     check_hosts(p);
     /* Binding host_add again must replace the dummy, not append a second entry. */
     l_bind_host(ctx, HOST_ADD_NAME, host_add_dummy, NULL);
     bind_all(ctx, &note, host_add);
-    check(ctx->host_count == 3, "rebinding host_add did not replace the dummy binding");
+    check(ctx->host_count == 5, "rebinding host_add did not replace the dummy binding");
     check(try_execute(ctx, p, &result), "success case: execution trapped");
     check(result == 42, "success case: result is not 42");
     check(note.count == 1, "success case: host_note was not called exactly once");
@@ -139,7 +227,7 @@ static void case_missing_binding(void) {
     Context *ctx = new_context();
     Program *p = NULL;
     int32_t result = 0;
-    check(try_compile(ctx, &p), "missing-binding case: fixture failed to compile");
+    check(try_compile(ctx, HOSTCALL_ENTRY, &p), "missing-binding case: fixture failed to compile");
     check_hosts(p);
     check(!try_execute(ctx, p, &result), "missing-binding case: execution unexpectedly succeeded");
     check(ctx->status == 70, "missing-binding case: status is not 70");
@@ -151,7 +239,7 @@ static void case_host_failure(void) {
     Program *p = NULL;
     NoteState note = {0, 0};
     int32_t result = 0;
-    check(try_compile(ctx, &p), "host-failure case: fixture failed to compile");
+    check(try_compile(ctx, HOSTCALL_ENTRY, &p), "host-failure case: fixture failed to compile");
     bind_all(ctx, &note, host_add_fail);
     check(!try_execute(ctx, p, &result), "host-failure case: execution unexpectedly succeeded");
     check(ctx->status == 70, "host-failure case: status is not 70");
@@ -163,12 +251,49 @@ static void case_step_limit(void) {
     Program *p = NULL;
     NoteState note = {0, 0};
     int32_t result = 0;
-    check(try_compile(ctx, &p), "step-limit case: fixture failed to compile");
+    check(try_compile(ctx, HOSTCALL_ENTRY, &p), "step-limit case: fixture failed to compile");
     bind_all(ctx, &note, host_add);
     ctx->step_limit = 1;
     check(!try_execute(ctx, p, &result), "step-limit case: execution unexpectedly succeeded");
     check(ctx->status == 70, "step-limit case: status is not 70");
     destroy(ctx);
+}
+
+static void case_strings(void) {
+    Context *ctx = new_context();
+    Program *p = NULL;
+    int32_t result = 0;
+    check(try_compile(ctx, HOSTSTRINGS_ENTRY, &p), "strings case: fixture failed to compile");
+    check(p && p->host_count == 2, "strings case: fixture program does not declare two hosts");
+    check(!strcmp(p->hosts[0].name, HOST_SHOUT_STRINGS_NAME), "strings case: host_shout linked name differs");
+    check(p->hosts[0].parameter_count == 1, "strings case: host_shout parameter count differs");
+    check(!strcmp(p->hosts[1].name, HOST_LEN_STRINGS_NAME), "strings case: host_len linked name differs");
+    l_bind_host(ctx, HOST_SHOUT_STRINGS_NAME, host_shout, NULL);
+    l_bind_host(ctx, HOST_LEN_STRINGS_NAME, host_len, NULL);
+    check(try_execute(ctx, p, &result), "strings case: execution trapped");
+    check(result == 42, "strings case: result is not 42");
+    destroy(ctx);
+}
+
+static void case_bogus_mode(int32_t mode) {
+    Context *ctx = new_context();
+    Program *p = NULL;
+    int32_t result = 0;
+    check(try_compile(ctx, HOSTBOGUS_ENTRY, &p), "bogus case: fixture failed to compile");
+    check(p && p->host_count == 1, "bogus case: fixture program does not declare one host");
+    check(!strcmp(p->hosts[0].name, HOST_BOGUS_NAME), "bogus case: host_bogus linked name differs");
+    check(p->hosts[0].parameter_count == 0, "bogus case: host_bogus parameter count differs");
+    l_bind_host(ctx, HOST_BOGUS_NAME, host_bogus, &mode);
+    check(!try_execute(ctx, p, &result), "bogus case: execution unexpectedly succeeded");
+    check(ctx->status == 70, "bogus case: status is not 70");
+    destroy(ctx);
+}
+
+static void case_bogus(void) {
+    /* 0: invalid dynamic cell, 1: invalid pool cell, 2: string_view failure
+       returned as a host failure, 3: intern_string cap (UINT32_MAX sentinel,
+       returned as a host failure). Each must trap with status 70. */
+    for (int32_t mode = 0; mode < 6; ++mode) case_bogus_mode(mode);
 }
 
 static void check_corrupt_read(const unsigned char *bytes, size_t size, const char *what) {
@@ -184,7 +309,7 @@ static void case_roundtrip(void) {
     Program *p = NULL;
     unsigned char *bytes = NULL;
     size_t size = 0;
-    check(try_compile(ctx, &p), "roundtrip case: fixture failed to compile");
+    check(try_compile(ctx, HOSTCALL_ENTRY, &p), "roundtrip case: fixture failed to compile");
     check_hosts(p);
     check(try_write(ctx, p, HOSTCALL_OUT), "roundtrip case: cannot write bytecode");
     check(try_read_file(ctx, HOSTCALL_OUT, &bytes, &size), "roundtrip case: cannot read bytecode");
@@ -234,6 +359,8 @@ int main(void) {
     case_missing_binding();
     case_host_failure();
     case_step_limit();
+    case_strings();
+    case_bogus();
     case_roundtrip();
     puts("hostcall: ok");
     return 0;

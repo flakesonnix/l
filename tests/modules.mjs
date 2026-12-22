@@ -298,10 +298,12 @@ try {
     'int main(){extern int read_byte();return 0;}', 'int extern(){return 0;}']) {
     rejected({ 'app/main.l': `module app.main;${declaration}` }, /error:/);
   }
-  rejected({ 'app/main.l': 'module app.main;import app.bad;int main(){return app::bad::host_len("hi");}',
-    'app/bad.l': 'module app.bad;pub extern int host_len(string s);' }, /host extern string/);
-  rejected({ 'app/main.l': 'module app.main;import app.bad;int main(){return app::bad::host_name().length;}',
-    'app/bad.l': 'module app.bad;pub extern string host_name();' }, /host extern string/);
+  const hostLen = program({ 'app/main.l': 'module app.main;import app.bad;int main(){return app::bad::host_len("hi");}',
+    'app/bad.l': 'module app.bad;pub extern int host_len(string s);' }, 70);
+  assert.match(source(hostLen, 70, 'run').stderr, /unbound host function/);
+  const hostName = program({ 'app/main.l': 'module app.main;import app.bad;int main(){return app::bad::host_name().length;}',
+    'app/bad.l': 'module app.bad;pub extern string host_name();' }, 70);
+  assert.match(source(hostName, 70, 'run').stderr, /unbound host function/);
   rejected(ga('pub extern int host_f(int a);pub extern int host_f(int a,int b);int main(){return host_f(1);}'),
     /duplicate host function name/);
   for (const stream of [1, 2]) {

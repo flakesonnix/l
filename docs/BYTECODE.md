@@ -103,7 +103,8 @@ content. Indexing strings and narrowing integers to bytes are checked at
 runtime.
 
 Arrays and struct fields occupy 32-bit cells, including `byte` values.
-Strings use opaque pool-index cells. No address or memory layout is
+Strings use opaque pool-index or dynamic-encoded cells (the latter
+for host-produced strings; see Host calls). No address or memory layout is
 exposed to L. The VM allows 10 million instructions, call depth 256 and
 128 MiB of managed working memory per execution. These are bootstrap
 limits, not general language limits.
@@ -128,18 +129,47 @@ Bind host functions by linked name (`pkg::module::name`) before execution;
 `HostFn` is `int32_t (*)(HostCall *)`, returning 0 on success. `HostCall`
 carries `program` (the `Program *`), `args` (flattened `int32_t` cells in
 declaration order; structs occupy field-count cells), `arg_cells`,
-`result` (`NULL` for `void`, otherwise width cells to fill) and
-`userdata`. Returning nonzero traps the VM (70, "host function failed");
+`result` (`NULL` for `void`, otherwise width cells to fill),
+`userdata`, and opaque `impl` (a VM context passed only back into the
+`string_view`/`intern_string` helpers; never retain the `HostCall *`
+itself after returning — it points at stack state). Tagged result cells
+are `>= 2^31`: store them with `memcpy`, not assignment. Returning
+nonzero traps the VM (70, "host function failed");
 a host with no binding traps 70 "unbound host function". `args`,
 `result` and `program` are valid only during the call: copy anything
-needed and do not retain the pointers. Strings are not supported in host
-signatures yet; the compiler rejects string parameters and results.
-Embedders may set `ctx->step_limit` (0 = default 10M) before execution
-for long-lived programs. Time inside a host function does not count
+needed and do not retain the pointers. Embedders may set
+`ctx->step_limit` (0 = default 10M) before execution for long-lived
+programs. Time inside a host function does not count
 toward the step budget (like observer work), so callers must bound it.
 VM traps `longjmp` through active frames, as elsewhere: a host function
 must return normally (or nonzero) — it must not `longjmp` itself, and
 must not let a trap unwind through C++ objects or similar cleanup.
+
+String parameters and results are supported and occupy one cell each,
+like other scalars (string struct fields likewise). A parameter cell
+is a pool index for a pooled string, or a dynamic-encoded cell when a
+string produced by an earlier host result is passed through. Resolve
+such a cell only via
+`call->string_view(call, cell, &bytes, &len)`: on success (return 0)
+`bytes` and the explicit `len` give the string's bytes — length is
+explicit, no terminator is assumed, and embedded NULs are legal. The
+bytes are borrowed and valid only during the call; copy anything
+needed beyond it rather than retaining the pointer.
+
+For a `string` result, copy bytes into VM-owned storage with
+`call->intern_string(call, bytes, len)` and store the returned encoded
+cell in `result[0]`. The bytes are copied at call time, so the host
+owns them only for that call. The encoded cell stays valid for the
+rest of the execution, and the VM resolves pool and dynamic strings
+uniformly everywhere (length, index, equality and writes).
+`intern_string` returns `UINT32_MAX` when `len > 65535` or when the
+execution already holds 1,024 dynamic strings; treat that as failure
+(e.g. return nonzero) rather than storing the cell as a result.
+
+Invalid cells: `string_view` returns `-1` for a cell that is neither
+a valid pool index nor a valid dynamic string. VM string operations
+(length, index, equality, write) on a bogus cell trap (70) instead of
+resolving it.
 
 ### VM execution observation
 

@@ -97,6 +97,8 @@ test: build/l lpkg
 	node tests/unit-modules.mjs ./build/l
 	node tests/unit-executable.mjs ./build/l
 	node tests/modes.mjs ./build/l
+	node tests/lnix.mjs ./build/l
+	node tests/lpkg-semver.mjs ./build/l
 	$(CC) $(CPPFLAGS) $(CFLAGS) -DL_NO_MAIN $(SOURCES) tests/frontend.c $(LDFLAGS) -o build/frontend-test
 	./build/frontend-test
 	$(CC) $(CPPFLAGS) $(CFLAGS) -DL_NO_MAIN $(SOURCES) tests/faults.c $(LDFLAGS) -Wl,--wrap=calloc,--wrap=fopen,--wrap=fread,--wrap=ferror,--wrap=fclose,--wrap=stat,--wrap=readlink -o build/faults-test
@@ -107,6 +109,8 @@ test: build/l lpkg
 	./build/observer-test
 	$(CC) $(CPPFLAGS) $(CFLAGS) -DL_NO_MAIN $(SOURCES) tests/hostcall.c $(LDFLAGS) -o build/hostcall-test
 	./build/hostcall-test
+	$(CC) $(CPPFLAGS) $(CFLAGS) -DL_NO_MAIN $(SOURCES) tests/hostfs.c $(LDFLAGS) -o build/hostfs-test
+	./build/hostfs-test
 	$(MAKE) fuzz
 
 fuzz:
