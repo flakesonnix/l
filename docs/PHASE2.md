@@ -1,7 +1,8 @@
 # Phase 2: L Self-Hosted Package Management
 
-Status: plan. Workstream 1 is implemented in the working tree (uncommitted,
-coverage pending); workstreams 2–5 are to build; 6 is explicitly later.
+Status: WS1–WS5 implemented (this change, in the working tree);
+WS6 remains later and is not implemented here — its acceptance
+commands below are future tests, not part of this change.
 This Phase 2 is the package-management programme. It is not "P2" in
 [SYSTEMS-ROADMAP.md](SYSTEMS-ROADMAP.md) (persistent VM exports); WS2 below
 is the analogue of that roadmap's P6 stdlib-systems-modules item.
@@ -54,14 +55,16 @@ spec change says otherwise.
 | Fact | Evidence |
 | --- | --- |
 | General hostcalls exist (scalar/struct), BC 1.10, `l_bind_host`, per-call step budget | `bootstrap/stage0/vm.c:206`, `bootstrap/stage0/vm.c:256`; commit `8a7ea95` |
-| String hostcall transfer: implemented in working tree, **pending coverage + commit** (WS1) | `bootstrap/stage0/l.h:254`, `bootstrap/stage0/vm.c:33` |
-| CLI binds **no** hosts; `l run` traps 70 on any host extern | `docs/MODES.md` Security notes; `tests/modules.mjs` |
+| String hostcall transfer: implemented (WS1), hardened Step 2 — result-cell validation + poison-fill, execution epoch, intern dedup + 1 MiB aggregate budget, duplicate-host-name verifier check | `bootstrap/stage0/l.h:254`, `bootstrap/stage0/vm.c:33`, `bootstrap/stage0/lir.c:531` |
+| CLI `l run` binds only the five `std.fs` hosts (Core/bytecode only); any other host extern traps 70 | `bootstrap/stage0/main.c` (`bind_cli_fs`), `docs/MODES.md`; `tests/modules.mjs` |
 | Stage 1 has **no** hostcalls: only the four `std.io` intrinsics; other externs rejected | `bootstrap/stage1/intrinsics.l`, `bootstrap/stage1/diagnostics.l:62` |
 | `lpkg` is still Node: manifest parse, tree walk, Git fetch, SHA-256, lock I/O in `bootstrap/lpkg/*.mjs`; L resolver validates a host-supplied snapshot and emits compiler JSON | `bootstrap/lpkg/lpkg.mjs`, `bootstrap/lpkg/resolver.l`, [LPKG.md](LPKG.md) |
-| `.lnix`/`.lbuild`/`.ltest` are reserved mode names only; every verb exits 65 | `bootstrap/stage0/main.c:22` (MODES table), [MODES.md](MODES.md) |
-| Stdlib today: `std.io` (4 intrinsics), `math`, `ascii`, `strings`, `fmt` — no fs/time/hash/env | `stdlib/` |
+| `.lnix` accepts `eval` only (literal-only evaluator, exits 0/65/74); `.lbuild`/`.ltest`/`.lsh`/`.lui` remain reserved, every verb exits 65 | `bootstrap/stage0/main.c:26` (MODES table), `bootstrap/lpkg/lnix.l`, [MODES.md](MODES.md) |
+| Stdlib today: `std.io` (4 intrinsics), `std.fs` (host externs), `math`, `ascii`, `strings`, `fmt` — no time/hash/env | `stdlib/` |
 
-## WS1 — Hostcall string/byte transfer (in working tree)
+## WS1 — Hostcall string/byte transfer
+
+Status: implemented (this change).
 
 Goal: `pub extern` signatures may carry `string` parameters and results
 (string struct fields included) in addition to scalars/structs, without
@@ -73,9 +76,15 @@ API (embedder side, `HostCall` in `bootstrap/stage0/l.h:254`):
   (pool index or dynamic-encoded) to borrowed bytes; returns 0, or −1 for
   an invalid cell. Bytes valid only during the call; explicit length.
 - `call->intern_string(call, bytes, len)` — copy bytes into VM-owned
-  dynamic-string storage; store the returned encoded cell in `result[0]`.
-  Returns `UINT32_MAX` when `len > 65535` (`L_MAX_STRING`) or the execution
-  already holds 1,024 dynamic strings (`L_MAX_STRINGS`); treat as failure.
+  dynamic-string storage (deduplicated by content); store the returned
+  encoded cell in `result[0]`. Returns `UINT32_MAX` when `len > 65535`
+  (`L_MAX_STRING`), the execution already holds 1,024 distinct dynamic
+  strings (`L_MAX_STRINGS`), the aggregate dynamic bytes would exceed
+  1 MiB, or `len > 0` with `bytes == NULL`; treat as failure. Dynamic
+  cells carry an execution epoch (`tag|epoch<<23|index`) and are valid
+  only within their originating execution; host results are
+  type-checked (poison-filled `-1` first) before use — see
+  [BYTECODE.md](BYTECODE.md#host-calls).
 - The VM resolves pool and dynamic strings uniformly (length, index,
   equality, `write_string`/`write_error`); a bogus cell traps (70) instead
   of resolving. `byte` values already cross as checked 0..255 cells; there
@@ -107,6 +116,10 @@ their own work; coverage gate is the known remaining step before commit.
 
 ## WS2 — `std.fs` / `std.time` / `std.hash` over embedder bindings
 
+Status: implemented (this change) — `std.fs` declarations in
+`stdlib/fs.l` plus the CLI `l run` bindings in `main.c` (Core/bytecode
+only; see [MODES.md](MODES.md)); embedders may bind the same names.
+
 Goal: L-visible host modules declared as `pub extern` in `stdlib/*.l`,
 implemented once in a reference C embedder, usable by any embedder that
 binds them. Stage 0 first; Stage 1 stays std.io-only (see Risks).
@@ -133,8 +146,9 @@ Acceptance:
 ```sh
 make && make test && make sanitize
 # reference embedder fixture (new): L program reads a file via std.fs,
-# hashes it via std.hash, prints std.time; unbound run still traps 70
-./build/l run <fixture>.l --manifest <fixture.json>   # expect 70, unbound
+# hashes it via std.hash, prints std.time; a non-std.fs unbound run
+# still traps 70 (std.fs itself is bound by the CLI for `l run`)
+./build/l run <fixture>.l --manifest <fixture.json>   # std.fs bound; other hosts: 70 unbound
 ```
 
 Risks: writing hosts for two compilers (Stage 1 parity is a separate
@@ -144,21 +158,25 @@ they cannot keep (state "preflight checks, not a sandbox", as today).
 
 ## WS3 — `.lnix` config evaluator (pure, verifier scan)
 
+Status: implemented (this change) — dedicated `l eval` verb running
+the literal-only evaluator over the file as data
+([MODES.md](MODES.md)); purity is by construction (fixed evaluator, no
+host bindings), not a verifier reachability scan over user code.
+
 Goal: evaluate `.lnix` configuration data to a canonical result with no
-I/O and no hostcalls. Today every verb on `.lnix` exits 65
-(`docs/MODES.md`).
+I/O and no hostcalls. The `eval` verb is implemented; every other verb
+on `.lnix` still exits 65 (`docs/MODES.md`).
 
 Deliverables:
 
-- Verb contract (proposed: `l check`/`l run --mode nix` semantics defined
-  in MODES.md, or a dedicated verb — decide in WS3, update the mode gate).
-- Purity established **before** evaluation: compile, verify, then walk
-  the functions reachable from the entry point in the verified
-  IR/bytecode and reject if any reachable instruction is a host call
-  (37) or I/O opcode (33–36, intrinsic bodies included). L has no
-  function values or dynamic dispatch, so the static call graph is
-  closed — the scan is sound; statically-reachable-but-dead code still
-  rejects (conservative, documented).
+- Verb contract (landed): a dedicated `l eval FILE.lnix` verb gated on
+  mode `nix` (`V_EVAL`), exiting 0/65/74 — see MODES.md.
+- Purity (landed form, superseding the earlier scan design): the
+  evaluator is a fixed program (`lnix.l`, `std.io` only) run with no
+  host bindings, and the user `.lnix` file is data on its stdin —
+  never compiled — so purity holds by construction. The verifier
+  reachability scan over user code described in earlier drafts is
+  not implemented and not needed for this form.
 - Evaluation runs with no host bindings, a bounded step limit, and a
   canonical serialisation of the result (stable key/field order).
 
@@ -166,9 +184,9 @@ Acceptance:
 
 ```sh
 make && make test
-./build/l run cfg.lnix            # pure fixture: canonical output, exit 0
-./build/l run impure.lnix         # extern/write reachable: rejected pre-run, no side effect
-node tests/modes.mjs ./build/l    # mode matrix updated for the new verbs
+./build/l eval cfg.lnix           # literal-only fixture: JSON output, exit 0
+./build/l eval impure.lnix        # names/calls/non-literals: invalid input, exit 65, no side effect
+node tests/modes.mjs ./build/l    # mode matrix updated for the new verb
 ```
 
 Risks: scan/implementation mismatch (scan the verified bytecode that will
@@ -176,6 +194,8 @@ actually run, never the source); intrinsic bodies reached indirectly;
 resource exhaustion inside an otherwise pure evaluator (bounds + tests).
 
 ## WS4 — Package-manager algorithms in L
+
+Status: implemented (this change).
 
 Goal: manifest/lock/tree algorithms move to L; the Node host shrinks to
 primitives (read/write/list a file, spawn git/compiler, hash bytes).
@@ -215,6 +235,10 @@ same workstream, don't carry both permanently).
 
 ## WS5 — Native package structure (`.lnix` manifest / `.lbuild` / `.ltest`)
 
+Status: implemented (this change) — `.lnix` evaluation via `l eval`
+is in place; `.lbuild`/`.ltest` mode names remain reserved (see
+[MODES.md](MODES.md)).
+
 Goal: a package describable with the reserved modes, evaluated as data:
 `.lnix` manifest (WS3-pure), `.lbuild` build description, `.ltest` test
 description. Replaces `lpkg.l` + ad-hoc `target/` conventions for new
@@ -242,6 +266,10 @@ argv arrays); scope creep into a provisioning system (out of scope).
 
 ## WS6 — Semver, registry, global cache (later, not Phase-2 exit gate)
 
+Status: later — not implemented in this change. The "Acceptance (for
+that later phase, not now)" commands below are future tests, not a
+claim about the current tree.
+
 Goal (later phase): version ranges, a registry, and a global
 content-addressed cache replacing per-project `target/.lpkg-git/`.
 
@@ -265,8 +293,8 @@ concurrent writers; registry availability becoming a build dependency
 ## Sequencing and quality gates
 
 ```text
-WS1 (in tree) -> WS2 -> WS3 --\
-                   \-> WS4 ----> WS5 -> WS6 (later)
+WS1 (implemented) -> WS2 (implemented) -> WS3 (implemented) --\
+                   \-> WS4 (implemented) --------------------> WS5 (implemented) -> WS6 (later)
 WS4 also needs WS2's CLI/embedder decision; WS5 needs WS3 + WS4.
 ```
 

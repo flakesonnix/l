@@ -200,6 +200,10 @@ accepted.push(
   ['wide signature', file(main('42'),
     `let wide = fn(${Array.from({ length: 1019 }, (_, i) => `a${i}: int`).join(',')}): int => a1018;`,
   ), 42],
+  ['general host extern declared but uncalled', file(
+    'pub extern int host_add(int x, int y);',
+    main('42'),
+  ), 42],
 );
 const rejected = [
   ['entry parameter', 'fn(x: int): int => x', entryError],
@@ -309,6 +313,7 @@ rejected.push(
   ['function annotation arity', file(main('42'), 'let helper: fn(): int = fn(x: int): int => x;'), 'type mismatch'],
   ['function annotation result', file(main('42'), 'let helper: fn(): bool = fn(): int => 42;'), 'type mismatch'],
   ['too many functions', file(main('42'), ...helpers), 'compiler limit exceeded'],
+  ['enum parameter extern rejected', file('let Shade = 42;', 'pub extern int host_pick(Shade value);', main('42')), expectedTypeName],
   ['invalid source', program(''), 'invalid source'],
   ['no header', main('42'), 'invalid source'],
 );
@@ -339,6 +344,17 @@ for (const variant of variants) {
   const trapRun = spawnSync(compiler, ['run', trapOutput], { encoding: 'utf8' });
   assert.equal(trapRun.status, 70, trapRun.stderr);
   assert.match(trapRun.stderr, /integer overflow/);
+  ++commands;
+
+  const hostSource = file('pub extern int host_add(int x, int y);', main('host_add(20, 22)'));
+  const hostEmit = emit(variant, hostSource);
+  assert.equal(hostEmit.status, 0, hostEmit.stderr.toString());
+  const hostOutput = resolve(work, `${variants.indexOf(variant)}-host.lbc`);
+  writeFileSync(hostOutput, hostEmit.stdout);
+  assert.equal(command(0, ['check', hostOutput]).stderr, '');
+  const hostRun = spawnSync(compiler, ['run', hostOutput], { encoding: 'utf8' });
+  assert.equal(hostRun.status, 70, hostRun.stderr);
+  assert.match(hostRun.stderr, /unbound host function/);
   ++commands;
 
   for (const [name, source, error, location] of rejected) {

@@ -8,6 +8,7 @@
    app.hostbogus to hostbogus.l (hyphenated stems cannot be module names). */
 #define HOSTSTRINGS_ENTRY "tests/hoststrings.l"
 #define HOSTBOGUS_ENTRY "tests/hostbogus.l"
+#define HOSTRESULTS_ENTRY "tests/hostresults.l"
 #define HOSTCALL_MANIFEST "tests/hostcall-package.json"
 #define HOSTCALL_OUT "build/hostcall-out.lbc"
 /* Exact linked names, verified with `./build/l inspect` on the compiled fixture. */
@@ -19,6 +20,13 @@
 #define HOST_SHOUT_STRINGS_NAME "hostcall::app::hoststrings::host_shout"
 #define HOST_LEN_STRINGS_NAME "hostcall::app::hoststrings::host_len"
 #define HOST_BOGUS_NAME "hostcall::app::hostbogus::host_bogus"
+#define HOST_BOOL_NAME "hostcall::app::hostresults::host_bool"
+#define HOST_BYTE_NAME "hostcall::app::hostresults::host_byte"
+#define HOST_KIND_NAME "hostcall::app::hostresults::host_kind"
+#define HOST_CELL_NAME "hostcall::app::hostresults::host_cell"
+#define HOST_STR_NAME "hostcall::app::hostresults::host_str"
+
+static int32_t retained_cell; /* Last dynamic cell captured by host_shout_capture. */
 
 typedef struct { int32_t count; int32_t value; } NoteState;
 
@@ -69,10 +77,13 @@ static bool try_read_bytecode(Context *ctx, const unsigned char *bytes, size_t s
     *out = read_bytecode(ctx, bytes, size);
     return true;
 }
-static bool try_execute(Context *ctx, const Program *p, int32_t *out) {
+static bool try_execute_io(Context *ctx, const Program *p, FILE *input, FILE *output, FILE *error, int32_t *out) {
     if (setjmp(ctx->failure)) return false;
-    *out = execute_program_io(ctx, p, stdin, stdout, stderr);
+    *out = execute_program_io(ctx, p, input, output, error);
     return true;
+}
+static bool try_execute(Context *ctx, const Program *p, int32_t *out) {
+    return try_execute_io(ctx, p, stdin, stdout, stderr, out);
 }
 
 static int32_t host_add_dummy(HostCall *call) {
@@ -130,6 +141,11 @@ static int32_t host_shout(HostCall *call) {
     memcpy(&call->result[0], &cell, sizeof(cell));
     return 0;
 }
+static int32_t host_shout_capture(HostCall *call) {
+    int32_t rc = host_shout(call);
+    if (rc == 0 && call && call->result) retained_cell = call->result[0];
+    return rc;
+}
 /* Userdata is an int mode selecting a bogus string result/failure (see case_bogus). */
 static int32_t host_bogus(HostCall *call) {
     if (!call || !call->result || call->arg_cells != 0 || !call->userdata) return 1;
@@ -153,7 +169,8 @@ static int32_t host_bogus(HostCall *call) {
         if (!call->intern_string) return 1;
         bool seen_sentinel = false;
         for (uint32_t i = 0; i < 2000; ++i) {
-            if (call->intern_string(call, (const unsigned char *)"x", 1) == UINT32_MAX) {
+            unsigned char bytes[2] = {(unsigned char)(i >> 8), (unsigned char)i};
+            if (call->intern_string(call, bytes, 2) == UINT32_MAX) {
                 seen_sentinel = true;
                 break;
             }
@@ -170,8 +187,177 @@ static int32_t host_bogus(HostCall *call) {
         if (!call->intern_string) return 1;
         return call->intern_string(call, (const unsigned char *)"x", L_MAX_STRING + 1) == UINT32_MAX ? 1 : 0;
     }
+    case 6: {
+        /* retained_cell was interned by a previous execution; its epoch is
+           foreign here, so string_view must fail and this returns failure. */
+        if (!call->string_view) return 1;
+        const unsigned char *bytes = NULL;
+        uint32_t length = 0;
+        if (call->string_view(call, retained_cell, &bytes, &length) == -1) return 1;
+        call->result[0] = retained_cell;
+        return 0;
+    }
+    case 7: {
+        if (!call->intern_string) return 1;
+        uint32_t first = call->intern_string(call, (const unsigned char *)"abc", 3);
+        if (first == UINT32_MAX) return 1;
+        uint32_t second = call->intern_string(call, (const unsigned char *)"abc", 3);
+        if (second == UINT32_MAX || second != first) return 1;
+        memcpy(&call->result[0], &first, sizeof(first));
+        return 0;
+    }
+    case 8: {
+        if (!call->intern_string) return 1;
+        unsigned char *buffer = malloc(L_MAX_STRING);
+        if (!buffer) return 1;
+        memset(buffer, 'A', L_MAX_STRING);
+        uint32_t first = UINT32_MAX;
+        bool seen_sentinel = false;
+        for (uint32_t i = 0; i < 20; ++i) {
+            buffer[0] = (unsigned char)i;
+            uint32_t cell = call->intern_string(call, buffer, L_MAX_STRING);
+            if (cell == UINT32_MAX) { seen_sentinel = true; break; }
+            if (i == 0) first = cell;
+        }
+        free(buffer);
+        if (seen_sentinel) return 1;
+        memcpy(&call->result[0], &first, sizeof(first));
+        return 0;
+    }
+    case 9: {
+        if (!call->intern_string) return 1;
+        if (call->intern_string(call, NULL, 5) != UINT32_MAX) return 1;
+        uint32_t empty = call->intern_string(call, NULL, 0);
+        if (empty == UINT32_MAX) return 1;
+        memcpy(&call->result[0], &empty, sizeof(empty));
+        return 0;
+    }
+    case 10: {
+        if (!call->intern_string) return 1;
+        uint32_t cell = call->intern_string(call, (const unsigned char *)"abc", 3);
+        if (cell == UINT32_MAX) return 1;
+        uint32_t corrupt = (cell & ~UINT32_C(0x7fffff)) | 9999;
+        memcpy(&call->result[0], &corrupt, sizeof(corrupt));
+        return 0;
+    }
+    case 11: {
+        if (!call->intern_string) return 1;
+        uint32_t first = call->intern_string(call, (const unsigned char *)"", 0);
+        if (first == UINT32_MAX) return 1;
+        uint32_t second = call->intern_string(call, (const unsigned char *)"", 0);
+        if (second == UINT32_MAX || second != first) return 1;
+        memcpy(&call->result[0], &second, sizeof(second));
+        return 0;
+    }
+    case 12: {
+        if (!call->intern_string) return 1;
+        bool seen_sentinel = false;
+        for (uint32_t i = 0; i < 1100; ++i) {
+            unsigned char bytes[2] = {(unsigned char)(i >> 8), (unsigned char)i};
+            if (call->intern_string(call, bytes, 2) == UINT32_MAX) {
+                seen_sentinel = true;
+                break;
+            }
+        }
+        return seen_sentinel ? 1 : 0;
+    }
+    case 13: {
+        if (!call->intern_string || !call->string_view) return 1;
+        uint32_t cell = call->intern_string(call, (const unsigned char *)"abc", 3);
+        if (cell == UINT32_MAX) return 1;
+        uint32_t corrupt = (cell & ~UINT32_C(0x7fffff)) | 9999;
+        const unsigned char *bytes = NULL;
+        uint32_t length = 0;
+        return call->string_view(call, (int32_t)corrupt, &bytes, &length) == -1 ? 1 : 0;
+    }
     default:
         return 1;
+    }
+}
+/* hostresults fixture hosts: good implementations plus one bad value per
+   result type. Cell flattens to [ok, s, v]. */
+static int32_t fill_string_cell(HostCall *call, int32_t *dst, const unsigned char *bytes, uint32_t length) {
+    if (!call->intern_string) return 1;
+    uint32_t cell = call->intern_string(call, bytes, length);
+    if (cell == UINT32_MAX) return 1;
+    memcpy(dst, &cell, sizeof(cell));
+    return 0;
+}
+static int32_t host_bool_good(HostCall *call) {
+    if (!call || !call->result) return 1;
+    call->result[0] = 1;
+    return 0;
+}
+static int32_t host_bool_bad(HostCall *call) {
+    if (!call || !call->result) return 1;
+    call->result[0] = 2;
+    return 0;
+}
+static int32_t host_byte_good(HostCall *call) {
+    if (!call || !call->result) return 1;
+    call->result[0] = 200;
+    return 0;
+}
+static int32_t host_byte_bad(HostCall *call) {
+    if (!call || !call->result) return 1;
+    call->result[0] = 256;
+    return 0;
+}
+static int32_t host_kind_good(HostCall *call) {
+    if (!call || !call->result) return 1;
+    call->result[0] = 1;
+    return 0;
+}
+static int32_t host_kind_bad(HostCall *call) {
+    if (!call || !call->result) return 1;
+    call->result[0] = 7;
+    return 0;
+}
+static int32_t host_cell_good(HostCall *call) {
+    if (!call || !call->result) return 1;
+    call->result[0] = 1;
+    if (fill_string_cell(call, &call->result[1], (const unsigned char *)"ab", 2)) return 1;
+    call->result[2] = 7;
+    return 0;
+}
+static int32_t host_cell_ok_bad(HostCall *call) {
+    if (host_cell_good(call)) return 1;
+    call->result[0] = 5;
+    return 0;
+}
+static int32_t host_cell_str_bad(HostCall *call) {
+    if (!call || !call->result) return 1;
+    call->result[0] = 1;
+    call->result[1] = 999999;
+    call->result[2] = 7;
+    return 0;
+}
+static int32_t host_str_good(HostCall *call) {
+    if (!call || !call->result) return 1;
+    return fill_string_cell(call, &call->result[0], (const unsigned char *)"xyz", 3);
+}
+static int32_t host_str_bad(HostCall *call) {
+    if (!call || !call->result) return 1;
+    call->result[0] = 999999;
+    return 0;
+}
+static int32_t host_str_zero_fill(HostCall *call) {
+    (void)call;
+    return 0;
+}
+static void bind_results(Context *ctx, HostFn bool_fn, HostFn byte_fn, HostFn kind_fn, HostFn cell_fn, HostFn str_fn) {
+    l_bind_host(ctx, HOST_BOOL_NAME, bool_fn, NULL);
+    l_bind_host(ctx, HOST_BYTE_NAME, byte_fn, NULL);
+    l_bind_host(ctx, HOST_KIND_NAME, kind_fn, NULL);
+    l_bind_host(ctx, HOST_CELL_NAME, cell_fn, NULL);
+    l_bind_host(ctx, HOST_STR_NAME, str_fn, NULL);
+}
+static void check_results_hosts(const Program *p) {
+    static const char *const names[] = {HOST_BOOL_NAME, HOST_BYTE_NAME, HOST_KIND_NAME, HOST_CELL_NAME, HOST_STR_NAME};
+    check(p && p->host_count == 5, "results case: fixture program does not declare five hosts");
+    for (uint32_t n = 0; n < 5; ++n) {
+        check(!strcmp(p->hosts[n].name, names[n]), "results case: host linked name differs");
+        check(p->hosts[n].parameter_count == 0, "results case: host parameter count differs");
     }
 }
 static void bind_all(Context *ctx, NoteState *note, HostFn add_fn) {
@@ -275,7 +461,7 @@ static void case_strings(void) {
     destroy(ctx);
 }
 
-static void case_bogus_mode(int32_t mode) {
+static void case_bogus_mode(int32_t mode, bool expect_trap, int32_t expect_result) {
     Context *ctx = new_context();
     Program *p = NULL;
     int32_t result = 0;
@@ -284,16 +470,119 @@ static void case_bogus_mode(int32_t mode) {
     check(!strcmp(p->hosts[0].name, HOST_BOGUS_NAME), "bogus case: host_bogus linked name differs");
     check(p->hosts[0].parameter_count == 0, "bogus case: host_bogus parameter count differs");
     l_bind_host(ctx, HOST_BOGUS_NAME, host_bogus, &mode);
-    check(!try_execute(ctx, p, &result), "bogus case: execution unexpectedly succeeded");
-    check(ctx->status == 70, "bogus case: status is not 70");
+    bool ok = try_execute(ctx, p, &result);
+    if (expect_trap) {
+        check(!ok, "bogus case: execution unexpectedly succeeded");
+        check(ctx->status == 70, "bogus case: status is not 70");
+    } else {
+        check(ok, "bogus case: execution trapped");
+        check(result == expect_result, "bogus case: result differs");
+    }
     destroy(ctx);
 }
 
 static void case_bogus(void) {
     /* 0: invalid dynamic cell, 1: invalid pool cell, 2: string_view failure
        returned as a host failure, 3: intern_string cap (UINT32_MAX sentinel,
-       returned as a host failure). Each must trap with status 70. */
-    for (int32_t mode = 0; mode < 6; ++mode) case_bogus_mode(mode);
+       returned as a host failure), 4: dynamic-tagged invalid index via
+       string_view, 5: over-length intern. Each must trap with status 70.
+       6 is reserved for case_epoch. 7: dedup returns the same cell (result
+       3). 8: 1MiB dyn byte budget exhausted at sentinel. 9: NULL/5 sentinel
+       then NULL/0 valid empty string (result 0). */
+    for (int32_t mode = 0; mode < 6; ++mode) case_bogus_mode(mode, true, 0);
+    case_bogus_mode(7, false, 3);
+    case_bogus_mode(8, true, 0);
+    case_bogus_mode(9, false, 0);
+    case_bogus_mode(10, true, 0);
+    case_bogus_mode(11, false, 0);
+    case_bogus_mode(12, true, 0);
+    case_bogus_mode(13, true, 0);
+}
+
+static void case_results_good(void) {
+    Context *ctx = new_context();
+    Program *p = NULL;
+    int32_t result = 0;
+    check(try_compile(ctx, HOSTRESULTS_ENTRY, &p), "results case: fixture failed to compile");
+    check_results_hosts(p);
+    bind_results(ctx, host_bool_good, host_byte_good, host_kind_good, host_cell_good, host_str_good);
+    check(try_execute(ctx, p, &result), "results case: execution trapped");
+    check(result == 42, "results case: result is not 42");
+    destroy(ctx);
+}
+
+static void case_results_trap(int which) {
+    HostFn bool_fn = host_bool_good, byte_fn = host_byte_good, kind_fn = host_kind_good,
+           cell_fn = host_cell_good, str_fn = host_str_good;
+    switch (which) {
+    case 0: bool_fn = host_bool_bad; break;
+    case 1: byte_fn = host_byte_bad; break;
+    case 2: kind_fn = host_kind_bad; break;
+    case 3: cell_fn = host_cell_ok_bad; break;
+    case 4: cell_fn = host_cell_str_bad; break;
+    case 5: str_fn = host_str_bad; break;
+    case 6: str_fn = host_str_zero_fill; break;
+    default: failed("results case: unknown bad-host selector");
+    }
+    Context *ctx = new_context();
+    Program *p = NULL;
+    int32_t result = 0;
+    check(try_compile(ctx, HOSTRESULTS_ENTRY, &p), "results trap case: fixture failed to compile");
+    check_results_hosts(p);
+    bind_results(ctx, bool_fn, byte_fn, kind_fn, cell_fn, str_fn);
+    check(!try_execute(ctx, p, &result), "results trap case: execution unexpectedly succeeded");
+    check(ctx->status == 70, "results trap case: status is not 70");
+    destroy(ctx);
+}
+
+static void case_results(void) {
+    case_results_good();
+    /* 0: bool=2, 1: byte=256, 2: enum=7, 3: struct ok=5, 4: struct string
+       cell=999999, 5: string cell=999999, 6: string zero-fill (poison -1).
+       Each rebinds one host on a fresh context and must trap with 70. */
+    for (int which = 0; which < 7; ++which) case_results_trap(which);
+}
+
+static void case_epoch(void) {
+    Context *ctx = new_context();
+    Program *p = NULL;
+    int32_t result = 0;
+    check(try_compile(ctx, HOSTSTRINGS_ENTRY, &p), "epoch case: strings fixture failed to compile");
+    retained_cell = 0;
+    l_bind_host(ctx, HOST_SHOUT_STRINGS_NAME, host_shout_capture, NULL);
+    l_bind_host(ctx, HOST_LEN_STRINGS_NAME, host_len, NULL);
+    check(try_execute(ctx, p, &result), "epoch case: strings execution trapped");
+    check(result == 42, "epoch case: strings result is not 42");
+    check(retained_cell != 0, "epoch case: no dynamic cell was captured");
+    /* Same context, second program: mode 6 resolves the cell captured under
+       the previous execution's epoch; string_view must fail (-1). */
+    Program *bogus = NULL;
+    check(try_compile(ctx, HOSTBOGUS_ENTRY, &bogus), "epoch case: bogus fixture failed to compile on the same context");
+    int32_t mode = 6;
+    l_bind_host(ctx, HOST_BOGUS_NAME, host_bogus, &mode);
+    check(!try_execute(ctx, bogus, &result), "epoch case: foreign-epoch cell unexpectedly succeeded");
+    check(ctx->status == 70, "epoch case: status is not 70");
+    destroy(ctx);
+}
+
+static void case_epoch_wrap(void) {
+    Context *ctx = new_context();
+    Program *p = NULL;
+    FILE *input = tmpfile(), *output = tmpfile(), *error = tmpfile();
+    check(input && output && error, "epoch-wrap case: cannot create temporary streams");
+    check(try_compile(ctx, HOSTSTRINGS_ENTRY, &p), "epoch-wrap case: fixture failed to compile");
+    l_bind_host(ctx, HOST_SHOUT_STRINGS_NAME, host_shout, NULL);
+    l_bind_host(ctx, HOST_LEN_STRINGS_NAME, host_len, NULL);
+    /* 260 executions drive dyn_epoch through 255 back to 1; no crash, all 42. */
+    for (int n = 0; n < 260; ++n) {
+        int32_t result = 0;
+        check(try_execute_io(ctx, p, input, output, error, &result), "epoch-wrap case: execution trapped");
+        check(result == 42, "epoch-wrap case: result is not 42");
+    }
+    fclose(input);
+    fclose(output);
+    fclose(error);
+    destroy(ctx);
 }
 
 static void check_corrupt_read(const unsigned char *bytes, size_t size, const char *what) {
@@ -361,6 +650,9 @@ int main(void) {
     case_step_limit();
     case_strings();
     case_bogus();
+    case_results();
+    case_epoch();
+    case_epoch_wrap();
     case_roundtrip();
     puts("hostcall: ok");
     return 0;

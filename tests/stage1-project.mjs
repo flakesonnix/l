@@ -641,24 +641,30 @@ pair('stream-read-is-not-constant', {
 pair('stream-import-is-not-implicit', {
   'src/main.l': main('', 'std::io::read_byte()'),
 }, { ...ioProject, error: /unknown binding/, reference: /unknown qualified name/ });
-{
-  // Documented divergence: general host externs are Stage 0 only (BC 1.10);
-  // the Stage 1 compiler still rejects externs outside std.io.
-  const name = 'extern-outside-std-io';
-  projects++;
-  const stage1Folder = resolve(work, name, 'stage1');
-  const stage0Folder = resolve(work, name, 'stage0');
-  const manifest = writeProject(stage1Folder, {
-    'src/main.l': 'module app.main;\npub extern int read_byte(); pub let main = fn(): int => 42;',
-  }, ownRoots, []);
-  const legacyManifest = writeProject(stage0Folder, {
-    'src/main.l': 'module app.main;\npub extern int read_byte(); int main(){return 42;}',
-  }, ownRoots, []);
-  const stage1 = run(process.execPath, [adapter, '--vm', vm, '--driver', driver, '--manifest', manifest, 'app.main'], 65);
-  assert.match(stage1.stderr.toString(), /extern requires a supported public std\.io signature/, name);
-  const stage0 = run(vm, ['run', resolve(stage0Folder, 'src/main.l'), '--manifest', legacyManifest], 42);
-  assert.equal(stage0.stderr.length, 0, name);
-}
+// General host externs lower through the same wrapper + trailer in both
+// compilers; the plain CLI binds no hosts, so a called extern traps 70 in
+// both runners while an uncalled one still emits its trailer entry.
+pair('extern-outside-std-io', {
+  'src/main.l': [
+    'module app.main;',
+    'pub extern int host_add(int a, int b); pub let main = fn(): int => host_add(20, 22);',
+    'pub extern int host_add(int a,int b); int main(){return host_add(20,22);}',
+  ],
+}, { trap: /unbound host function/ });
+pair('extern-outside-std-io-uncalled', {
+  'src/main.l': [
+    'module app.main;',
+    'pub extern int host_add(int a, int b); pub let main = fn(): int => 42;',
+    'pub extern int host_add(int a,int b); int main(){return 42;}',
+  ],
+});
+pair('extern-must-be-public', {
+  'src/main.l': [
+    'module app.main;',
+    'extern int host_add(int a, int b); pub let main = fn(): int => host_add(20, 22);',
+    'extern int host_add(int a,int b); int main(){return host_add(20,22);}',
+  ],
+}, { error: /extern requires a supported public std\.io signature/, reference: /extern declarations must be public/ });
 for (const declaration of ['extern int read_byte();', 'pub extern string read_byte();',
   'pub extern void write_byte(int value);', 'pub extern void write_string(string a, string b);',
   'pub extern void unsupported(string value);']) {

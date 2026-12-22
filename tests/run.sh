@@ -293,6 +293,69 @@ grep -Fq 'invalid module declaration' "$work/stderr"
 rm -rf "${work}-mode"
 status 0 sh -c 'cd "$1" && "$2" check a --manifest "$1/package.json"' sh "$work" "$compiler"
 
+# CLI std.fs bindings (`l run` only): distinct return codes 1..14 per failing
+# phase, 42 iff all pass. `module fs;` (not input) so this .l entry sits at
+# its mapped source-root path $work/fs.l.
+cat >"$work/fs-package.json" <<EOF
+{"version":1,"package":"test","module_roots":[{"package":"test","prefix":"","path":"."},{"package":"stdlib","prefix":"std","path":"$root/stdlib"}],"dependencies":[{"from":"test","to":"stdlib"}]}
+EOF
+{
+    printf 'module fs;\nimport std.fs as fs;\nint main(){\n'
+    printf '%s\n' \
+        'if(fs::fs_open("nope/x.txt")!=-1)return 1;' \
+        'if(fs::fs_exists("nope")!=0)return 2;' \
+        'int h=fs::fs_open("build/cli-fs-test.txt");' \
+        'if(h<1)return 3;' \
+        'if(fs::fs_write_string(h,"hello")!=0)return 4;' \
+        'if(fs::fs_write_string(h,"")!=0)return 5;' \
+        'if(fs::fs_close(h)!=0||fs::fs_close(h)!=-2)return 6;' \
+        'if(fs::fs_exists("build/cli-fs-test.txt")!=1)return 7;' \
+        'h=fs::fs_open("build/cli-fs-test.txt");' \
+        'if(h<1||fs::fs_read_byte(h)!=104||fs::fs_read_byte(h)!=101||fs::fs_read_byte(h)!=108||fs::fs_read_byte(h)!=108||fs::fs_read_byte(h)!=111||fs::fs_read_byte(h)!=-1||fs::fs_read_byte(999)!=-2||fs::fs_read_byte(0)!=-2)return 8;' \
+        'if(fs::fs_write_string(999,"x")!=-2||fs::fs_close(h)!=0)return 9;' \
+        'if(fs::fs_open("a\0b")!=-1)return 10;' \
+        'if(fs::fs_open("")!=-1||fs::fs_exists("")!=0)return 11;' \
+        'if(fs::fs_exists("a\0b")!=0)return 15;'
+    printf 'if(fs::fs_open("'
+    head -c 2000 /dev/zero | tr '\0' 'x'
+    printf '")!=-1)return 12;\n'
+    printf '%s\n' 'int f=fs::fs_open("/dev/full");'
+    printf '%s' 'if(f<1||fs::fs_write_string(f,"x")!=-1||fs::fs_write_string(f,"'
+    head -c 65535 /dev/zero | tr '\0' 'x'
+    printf '")!=-1||fs::fs_close(f)!=0)return 13;\n'
+    printf '%s\n' \
+        'int hs[16];' \
+        'for(int i=0;i<16;i++){hs[i]=fs::fs_open("build/cli-fs-test.txt");if(hs[i]<1)return 14;}' \
+        'if(fs::fs_open("build/cli-fs-test.txt")!=-1)return 14;' \
+        'for(int i=0;i<16;i++){if(fs::fs_close(hs[i])!=0)return 14;}' \
+        'return 42;'
+    printf '}\n'
+} >"$work/fs.l"
+rm -f "$root/build/cli-fs-test.txt"
+status 42 "$compiler" run "$work/fs.l" --manifest "$work/fs-package.json"
+printf 'hello' >"$work/fs.expected"
+cmp "$work/fs.expected" "$root/build/cli-fs-test.txt"
+rm -f "$root/build/cli-fs-test.txt"
+
+# `l eval` executes the sibling lnix.lbc: 0 valid / 65 invalid / 74 missing.
+printf 'module eval;\nint main(){return 42;}\n' >"$work/eval.l"
+status 65 "$compiler" eval "$work/eval.l"
+grep -Fq "(mode 'l')" "$work/stderr"
+status 74 "$compiler" eval "$work/missing.lnix"
+if [ -f "$root/build/lnix.lbc" ]; then
+    printf '{ name = "demo"; n = -42; on = true; }\n' >"$work/eval.lnix"
+    status 0 "$compiler" eval "$work/eval.lnix"
+    printf '{"name":"demo","n":-42,"on":true}\n' >"$work/eval.expected"
+    cmp "$work/eval.expected" "$work/stdout"
+    printf '{ bad = ; }\n' >"$work/eval-bad.lnix"
+    status 65 "$compiler" eval "$work/eval-bad.lnix"
+    grep -Fq 'lpkg:' "$work/stderr"
+    : >"$work/eval-empty.lnix"
+    status 65 "$compiler" eval "$work/eval-empty.lnix"
+else
+    echo "note: $root/build/lnix.lbc missing; skipping lnix eval cases" >&2
+fi
+
 # The same declared source bytes at different absolute paths must produce identical artifacts.
 mkdir "$work/relocated"
 cp "$root/examples/answer.l" "$work/relocated/answer.l"

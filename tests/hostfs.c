@@ -6,6 +6,11 @@
 
 #define HOSTFS_ENTRY "tests/hostfs.l"
 #define HOSTFS_MANIFEST "tests/hostcall-package.json"
+#define HOSTFS_WRONG_ENTRY "tests/hostwrong.l"
+#define HOSTFS_WRONG_MANIFEST "tests/hostfs-wrong0-package.json"
+#define HOSTFS_WRONGVOID_ENTRY "tests/hostwrongvoid.l"
+#define HOSTFS_WRONGVOID_MANIFEST "tests/hostfs-wrongvoid-package.json"
+#define HOSTFS_OPENONLY_ENTRY "tests/hostopen.l"
 #define HOSTFS_PATH "build/hostfs-test.txt"
 #define HOSTFS_MISSING_PATH "build/hostfs-test.txt.missing"
 /* Exact linked names, verified with `./build/l inspect` on the compiled fixture. */
@@ -42,10 +47,10 @@ static void destroy(Context *ctx) {
 }
 
 /* Each helper establishes its own setjmp so a trap longjmps to a live frame. */
-static bool try_compile(Context *ctx, const char *entry, Program **out) {
+static bool try_compile(Context *ctx, const char *manifest, const char *entry, Program **out) {
     ctx->filename = entry;
     if (setjmp(ctx->failure)) return false;
-    ModuleConfig *config = read_manifest(ctx, HOSTFS_MANIFEST);
+    ModuleConfig *config = read_manifest(ctx, manifest);
     size_t length = 0;
     unsigned char *bytes = read_file(ctx, entry, &length);
     Ast *ast = load_modules(ctx, config, entry, bytes, length);
@@ -192,7 +197,7 @@ static void case_success(void) {
     /* Start clean so a stale longer file cannot leak past the EOF check. */
     remove(HOSTFS_PATH);
     remove(HOSTFS_MISSING_PATH);
-    check(try_compile(ctx, HOSTFS_ENTRY, &p), "success case: fixture failed to compile");
+    check(try_compile(ctx, HOSTFS_MANIFEST, HOSTFS_ENTRY, &p), "success case: fixture failed to compile");
     check_hosts(p);
     bind_all(ctx, state);
     check(ctx->host_count == 5, "success case: binding count is not five");
@@ -261,7 +266,7 @@ static void case_missing_binding(void) {
     int32_t result = 0;
     remove(HOSTFS_PATH);
     remove(HOSTFS_MISSING_PATH);
-    check(try_compile(ctx, HOSTFS_ENTRY, &p), "missing-binding case: fixture failed to compile");
+    check(try_compile(ctx, HOSTFS_MANIFEST, HOSTFS_ENTRY, &p), "missing-binding case: fixture failed to compile");
     check_hosts(p);
     check(!try_execute(ctx, p, &result), "missing-binding case: execution unexpectedly succeeded");
     check(ctx->status == 70, "missing-binding case: status is not 70");
@@ -270,10 +275,83 @@ static void case_missing_binding(void) {
     remove(HOSTFS_MISSING_PATH);
 }
 
+/* Fake fs_open() takes no argument: the CLI handler's arg_cells guard
+   must trap (status 70), not crash. */
+static void case_wrong0(void) {
+    Context *ctx = new_context();
+    Program *p = NULL;
+    int32_t result = 0;
+    check(try_compile(ctx, HOSTFS_WRONG_MANIFEST, HOSTFS_WRONG_ENTRY, &p), "wrong0 case: fixture failed to compile");
+    l_bind_cli_fs(ctx);
+    check(!try_execute(ctx, p, &result), "wrong0 case: execution unexpectedly succeeded");
+    check(ctx->status == 70, "wrong0 case: status is not 70");
+    destroy(ctx);
+}
+
+/* Fake fs_open returns void: call->result is NULL, so the CLI handler's
+   result guard must trap (status 70), not crash. */
+static void case_wrongvoid(void) {
+    Context *ctx = new_context();
+    Program *p = NULL;
+    int32_t result = 0;
+    check(try_compile(ctx, HOSTFS_WRONGVOID_MANIFEST, HOSTFS_WRONGVOID_ENTRY, &p), "wrongvoid case: fixture failed to compile");
+    l_bind_cli_fs(ctx);
+    check(!try_execute(ctx, p, &result), "wrongvoid case: execution unexpectedly succeeded");
+    check(ctx->status == 70, "wrongvoid case: status is not 70");
+    destroy(ctx);
+}
+
+/* Wrong signatures for the remaining CLI handlers: each guard must trap. */
+static void case_wrong_others(void) {
+    static const char *const manifests[] = {
+        "tests/hostfs-wrongread-package.json", "tests/hostfs-wrongwrite-package.json",
+        "tests/hostfs-wrongclose-package.json", "tests/hostfs-wrongexists-package.json",
+    };
+    static const char *const entries[] = {
+        "tests/hostwrongread.l", "tests/hostwrongwrite.l",
+        "tests/hostwrongclose.l", "tests/hostwrongexists.l",
+    };
+    for (unsigned n = 0; n < sizeof(manifests) / sizeof(*manifests); ++n) {
+        Context *ctx = new_context();
+        Program *p = NULL;
+        int32_t result = 0;
+        check(try_compile(ctx, manifests[n], entries[n], &p), "wrong-others: fixture failed to compile");
+        l_bind_cli_fs(ctx);
+        check(!try_execute(ctx, p, &result), "wrong-others: execution unexpectedly succeeded");
+        check(ctx->status == 70, "wrong-others: status is not 70");
+        destroy(ctx);
+    }
+}
+
+/* The open-only fixture leaves its CLI handle open. Rebinding must close
+   the leftover handle, and the same program must run again on the same
+   context. */
+static void case_rebind(void) {
+    Context *ctx = new_context();
+    Program *p = NULL;
+    int32_t result = 0;
+    remove(HOSTFS_PATH);
+    check(try_compile(ctx, HOSTFS_MANIFEST, HOSTFS_OPENONLY_ENTRY, &p), "rebind case: fixture failed to compile");
+    l_bind_cli_fs(ctx);
+    check(try_execute(ctx, p, &result), "rebind case: first execution trapped");
+    check(result == 42, "rebind case: first result is not 42");
+    l_bind_cli_fs(ctx);
+    check(try_execute(ctx, p, &result), "rebind case: second execution trapped");
+    check(result == 42, "rebind case: second result is not 42");
+    /* Close the handle left open by the second run before destroying. */
+    l_bind_cli_fs(ctx);
+    destroy(ctx);
+    remove(HOSTFS_PATH);
+}
+
 int main(void) {
     case_success();
     case_invalid_handles();
     case_missing_binding();
+    case_wrong0();
+    case_wrongvoid();
+    case_wrong_others();
+    case_rebind();
     remove(HOSTFS_PATH);
     remove(HOSTFS_MISSING_PATH);
     puts("hostfs: ok");

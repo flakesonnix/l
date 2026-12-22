@@ -23,28 +23,19 @@ void write_number(int value) {
     }
 }
 
-void write_low_byte(int value) {
-    int low = value % 256;
-    if (low < 0) low = low + 256;
-    io::write_byte(byte(low));
-}
-
 void write_int(int value) {
     int body = value;
     int high = 0;
     if (body < 0) { body = body + 2147483647 + 1; high = 128; }
-    write_low_byte(body);
-    body = body / 256;
-    write_low_byte(body);
-    body = body / 256;
-    write_low_byte(body);
-    body = body / 256;
-    write_low_byte(body + high);
-}
-
-void write_short(int value) {
-    write_low_byte(value);
-    write_low_byte(value / 256);
+    for (int i = 0; i < 3; i++) {
+        int low = body % 256;
+        if (low < 0) low = low + 256;
+        io::write_byte(byte(low));
+        body = body / 256;
+    }
+    int last = (body + high) % 256;
+    if (last < 0) last = last + 256;
+    io::write_byte(byte(last));
 }
 
 void emit_function(int function) {
@@ -70,27 +61,15 @@ void emit_function(int function) {
     }
 }
 
-void emit_record(int id) {
-    int length = records::name_length(id);
-    write_int(length);
-    for (int i = 0; i < length; i++) io::write_byte(byte(records::name_byte(id, i)));
-    int count = records::fields(id);
-    write_int(count);
-    for (int field = 0; field < count; field++) {
-        int size = records::field_length(id, field);
-        write_int(size);
-        for (int i = 0; i < size; i++) io::write_byte(byte(records::field_byte(id, field, i)));
-        write_int(records::field_type_at(id, field));
-    }
-}
-
 pub void emit_bytecode(int entry) {
     io::write_byte(byte(76));
     io::write_byte(byte(66));
     io::write_byte(byte(67));
     io::write_byte(byte(0));
-    write_short(1);
-    write_short(10);
+    io::write_byte(byte(1));
+    io::write_byte(byte(0));
+    io::write_byte(byte(10));
+    io::write_byte(byte(0));
     int count = compiler::function_length();
     write_int(count);
     write_int(entry);
@@ -100,14 +79,36 @@ pub void emit_bytecode(int entry) {
     write_int(0); // Enums.
     int strings_count = strings::count();
     write_int(strings_count);
-    for (int id = 0; id < records_count; id++) emit_record(id);
+    for (int id = 0; id < records_count; id++) {
+        int length = records::name_length(id);
+        write_int(length);
+        for (int i = 0; i < length; i++) io::write_byte(byte(records::name_byte(id, i)));
+        int count = records::fields(id);
+        write_int(count);
+        for (int field = 0; field < count; field++) {
+            int size = records::field_length(id, field);
+            write_int(size);
+            for (int i = 0; i < size; i++) io::write_byte(byte(records::field_byte(id, field, i)));
+            write_int(records::field_type_at(id, field));
+        }
+    }
     for (int id = 0; id < strings_count; id++) {
         int length = strings::length(id);
         write_int(length);
         for (int i = 0; i < length; i++) io::write_byte(byte(strings::byte_at(id, i)));
     }
     for (int function = 0; function < count; function++) emit_function(function);
-    write_int(0); // Host table trailer (none emitted by Stage 1).
+    int hosts = compiler::host_length();
+    write_int(hosts);
+    for (int host = 0; host < hosts; host++) {
+        int length = compiler::host_at(host, 0, 0);
+        write_int(length);
+        for (int i = 0; i < length; i++) io::write_byte(byte(compiler::host_at(host, i, 3)));
+        write_int(compiler::host_at(host, 0, 1));
+        int parameters = compiler::host_at(host, 0, 2);
+        write_int(parameters);
+        for (int i = 0; i < parameters; i++) write_int(compiler::host_at(host, i, 4));
+    }
 }
 
 pub void report_error(int line, int column, string message) {

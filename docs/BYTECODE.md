@@ -89,6 +89,9 @@ argument vector must match the declared parameters, a `void` result
 requires `dst == L_NONE` and any other result requires an exactly typed
 `dst`. The host table is limited to 256 hosts (`L_MAX_HOSTS`), at most
 1,024 parameters per host, and value types only (`void` result aside).
+Duplicate host names in one program are rejected by the verifier
+("duplicate host function name"), for compiled programs and for loaded
+bytecode alike.
 Initialized, exactly typed globals don't initialize local storage. Array
 access needs an initialized array and a dominating `int` index. The VM also checks each element access at
 runtime, independent of any earlier `bounds_check`.
@@ -106,8 +109,10 @@ Arrays and struct fields occupy 32-bit cells, including `byte` values.
 Strings use opaque pool-index or dynamic-encoded cells (the latter
 for host-produced strings; see Host calls). No address or memory layout is
 exposed to L. The VM allows 10 million instructions, call depth 256 and
-128 MiB of managed working memory per execution. These are bootstrap
-limits, not general language limits.
+128 MiB of managed working memory per execution. Dynamic (host-produced)
+strings per execution are further limited to 1,024 distinct entries of at
+most 65,535 bytes each and 1 MiB of aggregate bytes (see Host calls).
+These are bootstrap limits, not general language limits.
 
 ## Embedding
 
@@ -135,7 +140,13 @@ declaration order; structs occupy field-count cells), `arg_cells`,
 itself after returning — it points at stack state). Tagged result cells
 are `>= 2^31`: store them with `memcpy`, not assignment. Returning
 nonzero traps the VM (70, "host function failed");
-a host with no binding traps 70 "unbound host function". `args`,
+a host with no binding traps 70 "unbound host function". Binding is by
+name only — `l_bind_host` carries no signature, and the bytecode's own
+host declaration is the marshalling contract — so a host must check
+`arg_cells` against the flattened cell count it expects for its
+parameters before interpreting `args`, and must resolve string cells
+via `string_view` (below) rather than treating a cell as an index or
+length. `args`,
 `result` and `program` are valid only during the call: copy anything
 needed and do not retain the pointers. Embedders may set
 `ctx->step_limit` (0 = default 10M) before execution for long-lived
@@ -159,15 +170,47 @@ needed beyond it rather than retaining the pointer.
 For a `string` result, copy bytes into VM-owned storage with
 `call->intern_string(call, bytes, len)` and store the returned encoded
 cell in `result[0]`. The bytes are copied at call time, so the host
-owns them only for that call. The encoded cell stays valid for the
-rest of the execution, and the VM resolves pool and dynamic strings
-uniformly everywhere (length, index, equality and writes).
-`intern_string` returns `UINT32_MAX` when `len > 65535` or when the
-execution already holds 1,024 dynamic strings; treat that as failure
-(e.g. return nonzero) rather than storing the cell as a result.
+owns them only for that call. Interning deduplicates by content: if
+the execution already holds a dynamic string with the same length and
+bytes, the existing cell is returned and no new slot or byte budget is
+consumed. The VM resolves pool and dynamic strings uniformly
+everywhere (length, index, equality and writes).
+
+Dynamic cells are encoded as `tag|epoch<<23|index`: bit 31 is the
+tag, bits 30..23 are an 8-bit execution epoch, and bits 22..0 are the
+dynamic-table index. The epoch is incremented on the `Context` at the
+start of each execution (wrapping 255→1), so a dynamic cell is valid
+only within the execution that produced it; a retained cell from
+another execution has a foreign epoch and is invalid — `string_view`
+returns `-1` for it and VM string operations trap (70) on it — even
+if its index happens to be in range in the current execution.
+
+`intern_string` returns `UINT32_MAX` when `len > 65535`, when the
+execution already holds 1,024 distinct dynamic strings, when the new
+bytes would take the execution's aggregate dynamic-string bytes over
+1 MiB (`L_MAX_STRING_BYTES`, dedup hits exempt above), or when
+`len > 0` and `bytes` is `NULL` (`NULL` with `len == 0` is a valid
+empty string). Treat the sentinel as failure (e.g. return nonzero)
+rather than storing the cell as a result.
+
+Result cells are type-checked before the VM copies them into the
+destination register(s): the VM walks the declared result type —
+recursing into struct fields — and traps (70) unless `bool` cells are
+0..1, `byte` cells are 0..255, `enum` cells are declared members of
+their enum, and `string` cells resolve (pool index in range, or a
+dynamic cell with the current epoch and an in-range index). Result
+cells are poison-filled with `-1` before the host runs, so a host
+that leaves a typed (`bool`/`byte`/`enum`/`string`) result unfilled
+traps at the callsite instead of silently aliasing a zero/pool cell
+(the one typed exception is an enum declaring `-1` as a member,
+where the poison itself validates). `int` cells admit every 32-bit
+value including the `-1` poison, so
+an unfilled `int` result is indistinguishable from a filled one —
+hosts must fill every result cell they declare.
 
 Invalid cells: `string_view` returns `-1` for a cell that is neither
-a valid pool index nor a valid dynamic string. VM string operations
+a valid pool index nor a valid dynamic string (including a
+foreign-epoch dynamic cell). VM string operations
 (length, index, equality, write) on a bogus cell trap (70) instead of
 resolving it.
 

@@ -48,6 +48,7 @@ typedef struct {
     int status;
     unsigned nesting;
     uint64_t step_limit; /* 0 = L_MAX_STEPS; embedders may raise it for long-lived programs. */
+    uint32_t dyn_epoch; /* Execution generation for dynamic string cells; 0 = none yet. */
     HostBinding *hosts;
     uint32_t host_count;
     size_t host_capacity;
@@ -315,6 +316,7 @@ int32_t execute_program(Context *, const Program *);
 int32_t execute_program_io(Context *, const Program *, FILE *, FILE *, FILE *);
 int32_t execute_program_observed(Context *, const Program *, FILE *, FILE *, FILE *, VmObserver, void *);
 void l_bind_host(Context *, const char *, HostFn, void *);
+void l_bind_cli_fs(Context *); /* Binds the std.fs CLI hosts (stdlib::std::fs::*); closes any previously bound CLI files. */
 int l_main(int, char **);
 
 #endif

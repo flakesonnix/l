@@ -76,6 +76,7 @@ enum {
     GLOBAL_LOAD_LOCAL_UNINITIALIZED, GLOBAL_STORE_NOT_DOMINATING,
     HOST_VALID, HOST_LIMIT, HOST_RESULT, HOST_PARAM_LIMIT, HOST_PARAM_TYPE, HOST_INDEX, HOST_ARITY, HOST_OFFSET,
     HOST_OFFSET_FAR, HOST_VOID_VALUE, HOST_RESULT_TYPE, HOST_ARG_TYPE, HOST_ARG_INDEX, HOST_UNBOUND, HOST_VOID_OK,
+    HOST_DUP_NAME,
     CASE_COUNT
 };
 
@@ -522,6 +523,9 @@ static void mutate(Fixture *x, int which) {
     case HOST_RESULT_TYPE: x->hosts[0].result = TY_BOOL; break;
     case HOST_ARG_TYPE: x->registers[0][0] = TY_BOOL; x->code[0][0].a = 1; break;
     case HOST_ARG_INDEX: x->arguments[0] = L_NONE; break;
+    case HOST_DUP_NAME:
+        x->program.host_count = 2;
+        x->hosts[1] = x->hosts[0]; break;
     case HOST_VOID_OK:
         x->hosts[0].result = TY_VOID;
         f->register_count = 1; f->argument_count = 0; f->code_count = 2;

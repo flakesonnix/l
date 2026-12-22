@@ -6,19 +6,25 @@
  * -1 at EOF, -2 for an invalid handle, -3 on read error; fs_write_string returns 0 on
  * success, -1 on error, and -2 for an invalid handle; fs_close returns 0
  * on success and -2 for an invalid handle; fs_exists returns 1 or 0.
- * The CLI binds no hosts (calls trap as unbound) until an embedder
- * provides them. Stage1 mirror deferred: the Stage1 compiler has no
- * general hostcalls yet.
+ * CLI note: `l run` binds these five hosts for Core/bytecode programs
+ * (embedders may bind the same names themselves via l_bind_host), but
+ * its read_byte maps EOF and read error alike to -1; a reference or
+ * embedder host may distinguish them (-3 on read error). Its
+ * write_string fflushes after every call, so a flush failure surfaces
+ * on that call as -1. Stage1 mirror deferred: the Stage1 compiler has
+ * no general hostcalls yet.
  */
 module std.fs;
 
 /* Opens a file at path; returns an opaque handle, or -1 on failure. */
 pub extern int fs_open(string path);
 
-/* Reads one byte (0..255), or -1 at EOF / -2 for an invalid handle. */
+/* Reads one byte (0..255), or -1 at EOF (CLI bindings: also on read
+   error) / -2 for an invalid handle / -3 on read error (reference host). */
 pub extern int fs_read_byte(int handle);
 
-/* Writes data to handle; returns 0 ok, -1 error, -2 invalid handle. */
+/* Writes data to handle (CLI bindings fflush per call); returns 0 ok,
+   -1 error, -2 invalid handle. */
 pub extern int fs_write_string(int handle, string data);
 
 /* Closes handle; returns 0 ok, -2 invalid handle. */

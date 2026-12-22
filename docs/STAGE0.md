@@ -166,8 +166,12 @@ embedder helpers `string_view` (borrowed bytes during the call) and
 `intern_string` (copied, VM-owned bytes) handle them — see
 [Host calls](BYTECODE.md#host-calls). Its host name is the linked
 name (`pkg::module::name`), and a duplicate host name in one program is
-rejected at compile time. The CLI (`l run`) binds no hosts, so calling one
-traps (70, "unbound host function"); embedders bind hosts with
+rejected at compile time and by the bytecode verifier. Host `string`
+results are type-checked before use (with `bool`/`byte`/enum and struct
+fields), and dynamic string cells carry an execution epoch, so a cell
+from another execution is invalid. The CLI (`l run`) binds only the
+`std.fs` hosts (see [MODES](MODES.md)); calling any other host there
+traps (70, "unbound host function"), and embedders bind hosts with
 `l_bind_host` (see [Host calls](BYTECODE.md#host-calls)).
 
 Transparent scalar aliases are resolved first; parameter names and `const`

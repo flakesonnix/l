@@ -15,6 +15,8 @@ int __real_ferror(FILE *);
 int __real_fclose(FILE *);
 int __real_stat(const char *, struct stat *);
 ssize_t __real_readlink(const char *, char *, size_t);
+FILE *__real_tmpfile(void);
+size_t __real_fwrite(const void *, size_t, size_t, FILE *);
 static bool fail_allocation;
 static int fail_read;
 static bool fail_close;
@@ -22,6 +24,8 @@ static unsigned close_skip;
 static const char *fail_stat_path;
 static int fail_stat_error;
 static int fail_readlink;
+static int fail_tmpfile;
+static int fail_fwrite;
 static FILE *io_stream;
 static const char *allocation_path;
 static FILE *allocation_file;
@@ -73,6 +77,14 @@ int __wrap_stat(const char *path, struct stat *info) {
 ssize_t __wrap_readlink(const char *path, char *buf, size_t size) {
     if (fail_readlink) return -1;
     return __real_readlink(path, buf, size);
+}
+FILE *__wrap_tmpfile(void) {
+    if (fail_tmpfile) return NULL;
+    return __real_tmpfile();
+}
+size_t __wrap_fwrite(const void *data, size_t size, size_t count, FILE *file) {
+    if (fail_fwrite) return 0;
+    return __real_fwrite(data, size, count, file);
 }
 
 static Ast *frontend(Context *ctx, const char *source) {
@@ -327,6 +339,30 @@ static void pkg_readlink_failure(Context *ctx) {
     if (l_main(2, (char *[]){"l", "pkg"}) != 74) exit(1);
     fail_readlink = 0;
 }
+static void eval_readlink_failure(Context *ctx) {
+    (void)ctx;
+    put_file("build/faults-eval.lnix", "1\n");
+    fail_readlink = 1;
+    if (l_main(3, (char *[]){"l", "eval", "build/faults-eval.lnix"}) != 74) exit(1);
+    fail_readlink = 0;
+    remove("build/faults-eval.lnix");
+}
+static void eval_tmpfile_failure(Context *ctx) {
+    (void)ctx;
+    put_file("build/faults-eval.lnix", "1\n");
+    fail_tmpfile = 1;
+    if (l_main(3, (char *[]){"l", "eval", "build/faults-eval.lnix"}) != 74) exit(1);
+    fail_tmpfile = 0;
+    remove("build/faults-eval.lnix");
+}
+static void eval_fwrite_failure(Context *ctx) {
+    (void)ctx;
+    put_file("build/faults-eval.lnix", "1\n");
+    fail_fwrite = 1;
+    if (l_main(3, (char *[]){"l", "eval", "build/faults-eval.lnix"}) != 74) exit(1);
+    fail_fwrite = 0;
+    remove("build/faults-eval.lnix");
+}
 static void bad_expr_analyze(Context *ctx) {
     Ast *ast = frontend(ctx, "int main(){return 0;}");
     ast->functions->body->body->expr->kind = (ExprKind)99;
@@ -551,6 +587,7 @@ int main(void) {
     }
     check(output_stat_failure, 0); check(manifest_stat_failure, 0); check(source_stat_failure, 0);
     check(pkg_readlink_failure, 0);
+    check(eval_readlink_failure, 0); check(eval_tmpfile_failure, 0); check(eval_fwrite_failure, 0);
     check(bad_expr_analyze, 65); check(bad_stmt_analyze, 65);
     check(bad_expr_lower, 65); check(bad_stmt_lower, 65); check(low_literal, 65);
     check(bad_constant_kind, 65); check(bad_constant_unary, 65); check(bad_constant_binary, 65);

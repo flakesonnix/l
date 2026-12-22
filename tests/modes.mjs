@@ -40,11 +40,19 @@ mkdirSync(buildDir, { recursive: true });
 const work = mkdtempSync(resolve(buildDir, 'modes.'));
 
 try {
+  // lnix.lbc beside `l` (dev) and under libexec/lpkg/ (installed): build it
+  // with the vm under test if `make lpkg` has not already produced it.
+  const lnixLbc = join(buildDir, 'lnix.lbc');
+  if (!existsSync(lnixLbc)) {
+    succeed(run(binary, ['compile', join(lpkgDir, 'lnix.l'), '--manifest', join(lpkgDir, 'package.json'), '-o', lnixLbc]), 'build lnix.lbc');
+  }
+
   // DEV layout: `l` beside a symlink to the checkout's lpkg adapter.
   const stage = join(work, 'stage');
   mkdirSync(stage, { recursive: true });
   copyExecutable(binary, join(stage, 'l'));
   symlinkSync(join(lpkgDir, 'lpkg.mjs'), join(stage, 'lpkg'));
+  copyFileSync(lnixLbc, join(stage, 'lnix.lbc'));
 
   let result = succeed(run(join(stage, 'l'), ['pkg', '--version'], { cwd: stage }), 'dev: pkg --version');
   assert.match(result.stdout.toString(), /^lpkg /, 'dev: pkg --version stdout');
@@ -54,6 +62,10 @@ try {
 
   expectStatus(run(join(stage, 'l'), ['pkg'], { cwd: stage }), 64, 'dev: pkg (no args)');
   expectStatus(run(join(stage, 'l'), ['pkg', 'bogus'], { cwd: stage }), 64, 'dev: pkg bogus');
+
+  writeFileSync(join(stage, 'demo.lnix'), '{ name = "demo"; n = -42; on = true; }\n');
+  result = succeed(run(join(stage, 'l'), ['eval', join(stage, 'demo.lnix')], { cwd: stage }), 'dev: eval demo.lnix');
+  assert.equal(result.stdout.toString(), '{"name":"demo","n":-42,"on":true}\n', 'dev: eval demo.lnix stdout');
 
   // INSTALLED layout: `l` in bin/, a `node` wrapper for lpkg in bin/, and the
   // adapter sources plus VERSION under libexec/lpkg/.
@@ -67,12 +79,17 @@ try {
     copyFileSync(join(lpkgDir, name), join(stage2Libexec, name));
   }
   copyFileSync(join(lpkgDir, 'VERSION'), join(stage2Libexec, 'VERSION'));
+  copyFileSync(lnixLbc, join(stage2Libexec, 'lnix.lbc'));
   const wrapper = join(stage2Bin, 'lpkg');
   writeFileSync(wrapper, `#!/bin/sh\nexec node "${join(stage2Libexec, 'lpkg.mjs')}" "$@"\n`, { mode: 0o755 });
   chmodSync(wrapper, 0o755);
 
   result = succeed(run(join(stage2Bin, 'l'), ['pkg', '--version'], { cwd: stage2 }), 'installed: pkg --version');
   assert.match(result.stdout.toString(), /^lpkg /, 'installed: pkg --version stdout');
+
+  writeFileSync(join(stage2, 'demo.lnix'), '{ name = "demo"; n = -42; on = true; }\n');
+  result = succeed(run(join(stage2Bin, 'l'), ['eval', join(stage2, 'demo.lnix')], { cwd: stage2 }), 'installed: eval demo.lnix');
+  assert.equal(result.stdout.toString(), '{"name":"demo","n":-42,"on":true}\n', 'installed: eval demo.lnix stdout');
 
   // MISSING layout: `l` alone, with no sibling lpkg to execute.
   const stage3 = join(work, 'stage3');
@@ -86,6 +103,12 @@ try {
     `missing: pkg new x: expected "cannot execute" on stderr\n${result.stderr}`,
   );
   assert.ok(!existsSync(join(stage3, 'x')), 'missing: pkg new x: x should not be created');
+  checks++;
+
+  writeFileSync(join(stage3, 'demo.lnix'), '{ name = "demo"; n = -42; on = true; }\n');
+  result = run(join(stage3, 'l'), ['eval', join(stage3, 'demo.lnix')], { cwd: stage3 });
+  assert.equal(result.status, 74, `missing: eval demo.lnix: expected exit 74, got ${result.status}\n${result.stderr}`);
+  assert.match(result.stderr.toString(), /cannot find lnix\.lbc/, 'missing: eval demo.lnix stderr');
   checks++;
 
   console.log(`modes: ${checks} checks passed`);

@@ -1,0 +1,18 @@
+// Example literal application configuration (.lnix).
+// Literal data only: a record of strings, signed integers, booleans,
+// a nested record, and lists.
+{
+  name = "demo-app";
+  version = "0.1.0";
+  workers = 4;
+  priority = -42;
+  enabled = true;
+  debug = false;
+  server = {
+    host = "localhost";
+    port = 8080;
+    use_tls = false;
+  };
+  tags = ["dev", "example",];
+  ports = [8000, 8001, 8002];
+}

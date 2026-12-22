@@ -19,6 +19,7 @@ for (let i = 0; i < sources.length; ++i) {
     ...(sources[i] === 'main.c' ? ['-Dmain=l_entry'] : []), '-c', `bootstrap/stage0/${sources[i]}`, '-o', objects[i]]);
 }
 invoke(cc, ['--coverage', ...objects, 'tests/entry.c', '-o', resolve(directory, 'l')]);
+invoke(resolve(directory, 'l'), ['compile', resolve(root, 'bootstrap/lpkg/lnix.l'), '--manifest', resolve(root, 'bootstrap/lpkg/package.json'), '-o', resolve(directory, 'lnix.lbc')]);
 invoke('sh', ['tests/run.sh', resolve(directory, 'l')]);
 invoke('node', ['tests/modules.mjs', resolve(directory, 'l')]);
 invoke('node', ['tests/replacement.mjs', resolve(directory, 'l')]);
@@ -41,7 +42,7 @@ invoke(resolve(directory, 'frontend-test'), []);
 for (const name of ['faults', 'verifier', 'observer', 'hostcall', 'hostfs', 'fuzz']) {
   if (!existsSync(resolve(root, `tests/${name}.c`))) continue;
   invoke(cc, ['-std=c11', '-Wall', '-Wextra', '-Wpedantic', '-Werror', '--coverage', ...objects,
-    `tests/${name}.c`, ...(name === 'faults' ? ['-Wl,--wrap=calloc,--wrap=fopen,--wrap=fread,--wrap=ferror,--wrap=fclose,--wrap=stat,--wrap=readlink'] : []),
+    `tests/${name}.c`, ...(name === 'faults' ? ['-Wl,--wrap=calloc,--wrap=fopen,--wrap=fread,--wrap=ferror,--wrap=fclose,--wrap=stat,--wrap=readlink,--wrap=tmpfile,--wrap=fwrite'] : []),
     '-o', resolve(directory, `${name}-test`)]);
   invoke(resolve(directory, `${name}-test`), []);
 }

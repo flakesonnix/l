@@ -528,6 +528,8 @@ void verify(Context *ctx, const Program *p) {
         if (h->parameter_count > L_MAX_SLOTS) invalid(ctx, "invalid host parameter count");
         for (uint32_t j = 0; j < h->parameter_count; ++j)
             if (!value_type(p, h->parameters[j])) invalid(ctx, "invalid host parameter type");
+        for (uint32_t k = 0; k < n; ++k)
+            if (!strcmp(p->hosts[k].name, h->name)) invalid(ctx, "duplicate host function name");
     }
     if (p->enum_count > L_MAX_ENUMS) invalid(ctx, "too many enums");
     for (uint32_t n = 0; n < p->enum_count; ++n) {
