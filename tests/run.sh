@@ -604,7 +604,9 @@ status 65 sh -c 'cd "$1" && exec "$2" pkg add --git https://example.com/x.git --
 route_expect 'add a/b'
 mkdir -p "$root/build/coverage-installed/bin" "$root/build/coverage-installed/libexec/lpkg" "$root/src"
 cp "$compiler" "$root/build/coverage-installed/bin/l"
-cp "$root/build/lpkg-native.lbc" "$root/build/coverage-installed/libexec/lpkg/lpkg-native.lbc"
+native_lbc="$(dirname "$compiler")/lpkg-native.lbc"
+[ -f "$native_lbc" ] || native_lbc="$root/build/lpkg-native.lbc"
+cp "$native_lbc" "$root/build/coverage-installed/libexec/lpkg/lpkg-native.lbc"
 printf '{\n  version = 1;\n  name = "hello";\n  prefix = "hello";\n  source = "src";\n  dependencies = [];\n}\n' >"$root/lpkg.l"
 printf 'module hello.main;\npub let main = fn(): int => 42;\n' >"$root/src/main.l"
 status 0 "$root/build/coverage-installed/bin/l" pkg install
