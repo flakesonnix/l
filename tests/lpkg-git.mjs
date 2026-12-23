@@ -107,7 +107,7 @@ process.exitCode = call.status ?? 1;
 `, { mode: 0o755 });
   const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, LPKG_TEST_PATH: process.env.PATH };
   function cli(args, status = 0, cwd = app) {
-    const result = run(process.execPath, [lpkg, ...args], cwd, status, env);
+    const result = run(lpkg, args, cwd, status, env);
     checks++;
     return result;
   }

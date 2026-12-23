@@ -21,7 +21,7 @@ function command(exe, args, expected, options = {}) {
 }
 
 function cli(args, expected = 0, cwd = projects, input) {
-  return command(process.execPath, [lpkg, ...args], expected, { cwd, input });
+  return command(lpkg, args, expected, { cwd, input });
 }
 
 function source(packagePath, module, body) {
