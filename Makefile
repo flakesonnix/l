@@ -71,7 +71,8 @@ lpkg: build/lpkg build/lpkg.lbc build/lnix.lbc build/lpkg-native.lbc build/stage
 
 build/lpkg: bootstrap/lpkg/lpkg.mjs
 	mkdir -p build
-	ln -sf ../bootstrap/lpkg/lpkg.mjs $@
+	printf '#!/bin/sh\nexec node "$$(dirname "$$0")/../bootstrap/lpkg/lpkg.mjs" "$$@"\n' >$@
+	chmod +x $@
 
 build/lpkg.lbc: build/l bootstrap/lpkg/resolver.l bootstrap/lpkg/package.json stdlib/io.l
 	./build/l compile bootstrap/lpkg/resolver.l --manifest bootstrap/lpkg/package.json -o $@
