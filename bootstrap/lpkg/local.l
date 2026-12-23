@@ -79,8 +79,19 @@
 // ">=0.0.0"), downloads <base>/<name>/<file> unless the content-
 // addressed caches already hold the bundle sha256, verifies the bundle
 // with hash_file, extracts the framed bundle (two passes: validate
-// every entry name/length first, then write files) into the global
-// cache, and copies it to .lpkg/cache/<sha256>. That relative tree is
+// every entry name/length first - duplicate names and trailing data
+// after the terminator are rejected - then re-verify
+// hash_file(bundlePath) == sha256 immediately before pass 2) into a
+// fresh temporary extraction directory ".tmp-extract" under the
+// global cache root (mkdir'd per install; stale files from prior
+// failed runs are overwritten per-entry via fs_open_write, as there
+// is no delete host), checking per entry that the realpath of its
+// parent directory stays under the realpath of the extraction dir
+// ("archive entry escapes destination"), then renames the temp dir
+// onto the global cache entry <cache>/<sha256> (a rename failure,
+// e.g. the entry appeared in a race, is "lpkg: cannot install cache
+// entry: <sha256>") and copies it to .lpkg/cache/<sha256>. That
+// relative tree is
 // the package directory for BFS (its lpkg.l is read from there); lock
 // origin.path is ".lpkg/cache/<sha256>" and lock sha256 is the usual
 // source hash over the extracted tree. --offline (anywhere in the tail
@@ -602,6 +613,19 @@ bool canon_inside_slice(int base_start, int base_len, string cand) {
     }
     if (cand.length == base_len) return true;
     return int(cand[base_len]) == 47;
+}
+
+// Same byte-prefix containment check for two dynamic strings: cand
+// equals base or lies under it at a "/" boundary (used for the
+// extraction destination realpath vs an entry parent realpath).
+bool str_inside_str(string base, string cand) {
+    if (base.length == 0) return false;
+    if (cand.length < base.length) return false;
+    for (int i = 0; i < base.length; i++) {
+        if (int(cand[i]) != int(base[i])) return false;
+    }
+    if (cand.length == base.length) return true;
+    return int(cand[base.length]) == 47;
 }
 
 bool is_space(int c) {
@@ -2410,6 +2434,20 @@ int report_unsafe_entry() {
     return 65;
 }
 
+int report_duplicate_entry() {
+    io::write_error("lpkg: duplicate archive entry: ");
+    for (int i = 0; i < ent_len; i++) io::write_error(byte_str(int(ent_name[i])));
+    io::write_error("\n");
+    return 65;
+}
+
+int report_escapes_entry() {
+    io::write_error("lpkg: archive entry escapes destination: ");
+    for (int i = 0; i < ent_len; i++) io::write_error(byte_str(int(ent_name[i])));
+    io::write_error("\n");
+    return 65;
+}
+
 int read_u16le(int h) {
     int lo = fs::fs_read_byte(h);
     if (lo < 0) return -1;
@@ -2470,6 +2508,21 @@ int bundle_pass1(string path) {
             fs::fs_close(h);
             return report_unsafe_entry();
         }
+        for (int j = 0; j < count; j++) {
+            string prev_str = fs::fs_read_at(path, ent_off_arr[j], ent_off_len_arr[j]);
+            if (prev_str.length != nl) continue;
+            bool same = true;
+            for (int i = 0; i < nl; i++) {
+                if (int(prev_str[i]) != int(ent_name[i])) {
+                    same = false;
+                    break;
+                }
+            }
+            if (same) {
+                fs::fs_close(h);
+                return report_duplicate_entry();
+            }
+        }
         int cl = read_u32le(h);
         if (cl < 0) {
             fs::fs_close(h);
@@ -2497,6 +2550,11 @@ int bundle_pass1(string path) {
             bundle_off++;
         }
     }
+    int extra = fs::fs_read_byte(h);
+    if (extra != -1) {
+        fs::fs_close(h);
+        return error65("trailing data after archive end");
+    }
     fs::fs_close(h);
     return 0;
 }
@@ -2504,6 +2562,7 @@ int bundle_pass1(string path) {
 int bundle_pass2(string path, string dest) {
     int h = fs::fs_open(path);
     if (h < 1) return error65("cannot read bundle");
+    string dest_real = fs::fs_realpath(dest);
     int ent_idx = 0;
     while (true) {
         int nl = read_u16le(h);
@@ -2568,6 +2627,12 @@ int bundle_pass2(string path, string dest) {
             fs::fs_close(h);
             return report_unsafe_entry();
         }
+        string parent_real = fs::fs_realpath(dirpath);
+        if (dest_real.length == 0 || parent_real.length == 0
+                || !str_inside_str(dest_real, parent_real)) {
+            fs::fs_close(h);
+            return report_escapes_entry();
+        }
         string outpath = fs::fs_join(dest, name_str);
         if (outpath.length == 0) {
             fs::fs_close(h);
@@ -2603,9 +2668,16 @@ int bundle_pass2(string path, string dest) {
     return 0;
 }
 
-int bundle_extract_all(string path, string dest) {
+int bundle_extract_all(string path, string dest, string expected_sha, int name_s, int name_l) {
     int st = bundle_pass1(path);
     if (st != 0) return st;
+    string hv2 = hash::hash_file(path);
+    if (hv2.length == 0 || hv2 != expected_sha) {
+        io::write_error("lpkg: sha256 mismatch for ");
+        write_stderr_slice(name_s, name_l);
+        io::write_error("\n");
+        return 65;
+    }
     return bundle_pass2(path, dest);
 }
 
@@ -2831,9 +2903,29 @@ int resolve_registry_dep(int name_s, int name_l, int name_raw_s, int name_raw_l,
     s_str = hv;
     lpath = fs::fs_join(".lpkg/cache", s_str);
     gpath = fs::fs_join(gc, s_str);
-    fs::fs_mkdir(gpath);
-    int ex = bundle_extract_all(bundle_path, gpath);
+    string tmpdir = "";
+    if (gc.length > 0) tmpdir = fs::fs_join(gc, ".tmp-extract");
+    if (tmpdir.length == 0 || gpath.length == 0) {
+        io::write_error("lpkg: cannot install cache entry: ");
+        io::write_error(s_str);
+        io::write_error("\n");
+        return 65;
+    }
+    fs::fs_mkdir(tmpdir);
+    int ex = bundle_extract_all(bundle_path, tmpdir, s_str, name_s, name_l);
     if (ex != 0) return ex;
+    if (fs::fs_is_dir(gpath) == 1) {
+        io::write_error("lpkg: cannot install cache entry: ");
+        io::write_error(s_str);
+        io::write_error("\n");
+        return 65;
+    }
+    if (fs::fs_rename(tmpdir, gpath) != 0) {
+        io::write_error("lpkg: cannot install cache entry: ");
+        io::write_error(s_str);
+        io::write_error("\n");
+        return 65;
+    }
     ensure_lpkg_cache();
     if (!copy_tree(gpath, lpath)) return error65("cannot copy cached package");
     reg_dest_str = lpath;

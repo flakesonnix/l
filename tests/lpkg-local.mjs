@@ -402,6 +402,30 @@ try {
     const metaWrong = metadataFor([
       { version: '9.9.9', sha256: sha999, file: 'wrongsha-9.9.9.lpkgx' },
     ]);
+    const jsonManifest = version =>
+      `{\n  version = 1;\n  name = "json";\n  prefix = "json";\n  pkg_version = "${version}";\n  source = "src";\n  dependencies = [];\n}\n`;
+    const dupBundle = frameBundle([
+      { name: 'lpkg.l', content: jsonManifest('1.0.0') },
+      { name: 'src/lib.l', content: 'module lib.lib;\n' },
+      { name: 'src/lib.l', content: 'module lib.lib;\n// duplicate\n' },
+    ]);
+    const dupSha = sha256Hex(dupBundle);
+    const metaDup = metadataFor([
+      { version: '1.0.0', sha256: dupSha, file: 'dup-1.0.0.lpkgx' },
+    ]);
+    const trailBundle = Buffer.concat([pkgBundle('1.0.0'), Buffer.from('junk')]);
+    const trailSha = sha256Hex(trailBundle);
+    const metaTrail = metadataFor([
+      { version: '1.0.0', sha256: trailSha, file: 'trail-1.0.0.lpkgx' },
+    ]);
+    const evilBundle = frameBundle([
+      { name: 'lpkg.l', content: jsonManifest('1.0.0') },
+      { name: 'evil/pwned.l', content: 'module evil.pwned;\n' },
+    ]);
+    const evilSha = sha256Hex(evilBundle);
+    const metaEvil = metadataFor([
+      { version: '1.0.0', sha256: evilSha, file: 'evil-1.0.0.lpkgx' },
+    ]);
     function sendBuf(res, code, body) {
       const buf = Buffer.isBuffer(body) ? body : Buffer.from(body);
       res.writeHead(code, { 'Content-Length': buf.length });
@@ -452,6 +476,30 @@ try {
       }
       if (path === '/wrongsha/wrongsha-9.9.9.lpkgx') {
         sendBuf(res, 200, bundle100);
+        return;
+      }
+      if (path === '/dupjson') {
+        sendBuf(res, 200, metaDup);
+        return;
+      }
+      if (path === '/dupjson/dup-1.0.0.lpkgx') {
+        sendBuf(res, 200, dupBundle);
+        return;
+      }
+      if (path === '/trailjson') {
+        sendBuf(res, 200, metaTrail);
+        return;
+      }
+      if (path === '/trailjson/trail-1.0.0.lpkgx') {
+        sendBuf(res, 200, trailBundle);
+        return;
+      }
+      if (path === '/eviljson') {
+        sendBuf(res, 200, metaEvil);
+        return;
+      }
+      if (path === '/eviljson/evil-1.0.0.lpkgx') {
+        sendBuf(res, 200, evilBundle);
         return;
       }
       sendBuf(res, 404, 'not found');
@@ -506,6 +554,12 @@ try {
       assert.ok(existsSync(join(regApp, '.lpkg', 'cache', sha110, 'src', 'json.l')),
         'extracted src/json.l missing');
       checks++;
+      assert.ok(existsSync(join(globalCache, sha110)),
+        'global cache entry missing after tmp-extract rename');
+      checks++;
+      assert.equal(existsSync(join(globalCache, '.tmp-extract')), false,
+        '.tmp-extract must be renamed away on successful install');
+      checks++;
       const regLockText = readFileSync(join(regApp, 'lpkg.lock'), 'utf8');
       assert.match(regLockText,
         new RegExp(`path = "\\.lpkg/cache/${sha110}";`), 'lock origin path for registry package');
@@ -551,6 +605,12 @@ try {
       assert.match(readFileSync(join(plainApp, 'lpkg.lock'), 'utf8'),
         new RegExp(`path = "\\.lpkg/cache/${sha110}";`), 'plain `-- install` lock origin path');
       checks++;
+      assert.ok(existsSync(join(plainCache, sha110)),
+        'plain global cache entry missing after tmp-extract rename');
+      checks++;
+      assert.equal(existsSync(join(plainCache, '.tmp-extract')), false,
+        'plain .tmp-extract must be renamed away on successful install');
+      checks++;
 
       // (b) add command: rewrites lpkg.l, then installs.
       const addApp = join(work, 'registry-add', 'app');
@@ -591,6 +651,59 @@ try {
       checks++;
       assert.equal(existsSync(join(tamperApp, '.lpkg', 'cache', sha999)), false,
         'tampered bundle cache dir must not exist');
+      checks++;
+
+      // (d2) Duplicate bundle entries: two "src/lib.l" entries, correct
+      // overall sha in metadata; extraction is via tmp+rename only on
+      // success, so the global cache dir for the sha must not appear.
+      const dupApp = join(work, 'registry-dup', 'app');
+      write(dupApp, 'lpkg.l',
+        '{\n  version = 1;\n  name = "app";\n  prefix = "app";\n  source = "src";\n' +
+        `  dependencies = [{ name = "dupjson"; range = "^1.0.0"; registry = "${base}"; }];\n}\n`);
+      write(dupApp, 'src/main.l', 'module app.main;\n');
+      const dupRes = await localA(['install'], dupApp, 65, 'duplicate bundle entry rejected');
+      assert.match(dupRes.stderr, /duplicate archive entry/);
+      checks++;
+      assert.match(dupRes.stderr, /src\/lib\.l/);
+      checks++;
+      assert.equal(existsSync(join(globalCache, dupSha)), false,
+        'duplicate-entry bundle cache dir must not exist');
+      checks++;
+
+      // (d3) Trailing garbage after the archive terminator (sha
+      // matches the garbage bundle, so only the framing check fires).
+      const trailApp = join(work, 'registry-trail', 'app');
+      write(trailApp, 'lpkg.l',
+        '{\n  version = 1;\n  name = "app";\n  prefix = "app";\n  source = "src";\n' +
+        `  dependencies = [{ name = "trailjson"; range = "^1.0.0"; registry = "${base}"; }];\n}\n`);
+      write(trailApp, 'src/main.l', 'module app.main;\n');
+      const trailRes = await localA(['install'], trailApp, 65, 'trailing bundle data rejected');
+      assert.match(trailRes.stderr, /trailing data/);
+      checks++;
+      assert.equal(existsSync(join(globalCache, trailSha)), false,
+        'trailing-data bundle cache dir must not exist');
+      checks++;
+
+      // (d4) Pre-planted symlink in the temp extraction dir: entry
+      // "evil/pwned.l" must be rejected by parent containment and
+      // nothing may be written through the symlink.
+      const outside = join(work, 'outside');
+      mkdirSync(outside, { recursive: true });
+      mkdirSync(join(globalCache, '.tmp-extract'), { recursive: true });
+      symlinkSync(outside, join(globalCache, '.tmp-extract', 'evil'));
+      const evilApp = join(work, 'registry-evil', 'app');
+      write(evilApp, 'lpkg.l',
+        '{\n  version = 1;\n  name = "app";\n  prefix = "app";\n  source = "src";\n' +
+        `  dependencies = [{ name = "eviljson"; range = "^1.0.0"; registry = "${base}"; }];\n}\n`);
+      write(evilApp, 'src/main.l', 'module app.main;\n');
+      const evilRes = await localA(['install'], evilApp, 65, 'symlink-escaping bundle entry rejected');
+      assert.match(evilRes.stderr, /archive entry escapes destination/);
+      checks++;
+      assert.equal(existsSync(join(outside, 'pwned.l')), false,
+        'symlink attack must not write outside the extraction dir');
+      checks++;
+      assert.equal(existsSync(join(globalCache, evilSha)), false,
+        'escaping bundle cache dir must not exist');
       checks++;
 
       // (e) Unknown package name: metadata 404.
@@ -756,9 +869,30 @@ try {
         'httpcheck port dot');
       await httpcheck('http://localhost:9/x', httpOut, undefined, 49,
         'httpcheck localhost closed port');
+      await httpcheck('http://10.0.0.1:9/x', httpOut, undefined, 49,
+        'httpcheck RFC1918 10/8 closed');
+      await httpcheck('http://192.168.0.1:9/x', httpOut, undefined, 49,
+        'httpcheck RFC1918 192.168 closed');
+      await httpcheck('http://172.16.0.1:9/x', httpOut, undefined, 49,
+        'httpcheck RFC1918 172.16 closed');
+      await httpcheck('http://172.15.0.1:9/x', httpOut, undefined, 48,
+        'httpcheck 172.15 policy reject');
+      await httpcheck('http://172.1a.0.1:9/x', httpOut, undefined, 48,
+        'httpcheck 172 nondigit octet');
+      await httpcheck(`http://[${'a'.repeat(300)}]/x`, httpOut, undefined, 48,
+        'httpcheck bracket host too long');
+      await httpcheck('http://[::1]:9', httpOut, undefined, 49,
+        'httpcheck bracket port no path');
+      await httpcheck('http://[::1]:abc/x', httpOut, undefined, 48,
+        'httpcheck bracket bad port');
+      await httpcheck('http://[::1]/x', httpOut, undefined, 49,
+        'httpcheck bracket default port');
       await httpcheck(`http://127.0.0.1:${port}`, httpOut, undefined, 48,
         'httpcheck no path');
-      await httpcheck('http://nonexistent.invalid/x', httpOut, undefined, 49,
+      // *.localhost passes the plain-HTTP host policy, so this reaches
+      // resolution/connect and fails as transport (-1 -> 49); a public
+      // name such as nonexistent.invalid is now policy-rejected (48).
+      await httpcheck('http://nonexistent.localhost/x', httpOut, undefined, 49,
         'httpcheck dns failure');
       await httpcheck('http://127.0.0.1/a b', httpOut, undefined, 48,
         'httpcheck space in url');
@@ -770,6 +904,39 @@ try {
         'httpcheck dest missing dir');
       await httpcheck(`${base}/hello`, '/dev/full', undefined, 49,
         'httpcheck dest /dev/full');
+
+      // (i2) Plain-HTTP host policy: reject (-2 -> 48) for non-local hosts,
+      // transport failure (-1 -> 49) for allowed local ones. Live RFC1918
+      // probes for 10./192.168 are skipped (unroutable connect may hang);
+      // 127.0.0.1:9 below proves loopback policy-pass. A live
+      // 172.16.0.1:9 probe was also dropped: on the dev host it returned
+      // 49 only after 10.3s (>5s budget), slowing the suite.
+      await httpcheck('http://8.8.8.8/x', httpOut, undefined, 48,
+        'httpcheck policy public ip blocked');
+      await httpcheck('http://example.com/x', httpOut, undefined, 48,
+        'httpcheck policy public name blocked');
+      await httpcheck('http://127.0.0.1:9/x', httpOut, undefined, 49,
+        'httpcheck policy loopback allowed closed');
+      await httpcheck('http://foo.localhost:9/x', httpOut, undefined, 49,
+        'httpcheck policy *.localhost allowed');
+      await httpcheck('http://foo.local:9/x', httpOut, undefined, 49,
+        'httpcheck policy *.local allowed');
+      await httpcheck('http://172.32.0.1:9/x', httpOut, undefined, 48,
+        'httpcheck policy 172.32 outside 172.16/12 blocked');
+      await httpcheck('http://172.16/x', httpOut, undefined, 48,
+        'httpcheck policy 172.16 no second dot blocked');
+
+      // (i3) IPv6 bracket hosts.
+      await httpcheck('http://[::1]:9/x', httpOut, undefined, 49,
+        'httpcheck ipv6 ::1 closed port');
+      await httpcheck('http://[::1/hello', httpOut, undefined, 48,
+        'httpcheck ipv6 no closing bracket');
+      await httpcheck('http://[]/x', httpOut, undefined, 48,
+        'httpcheck ipv6 empty brackets');
+      await httpcheck('http://[::1]x/hello', httpOut, undefined, 48,
+        'httpcheck ipv6 garbage after bracket');
+      await httpcheck('http://[::1]', httpOut, undefined, 49,
+        'httpcheck ipv6 no path no port default 80 closed');
 
       // (j) HTTPS: verified success, handshake failure, verify failure.
       {
@@ -821,13 +988,18 @@ try {
             '-days', '365', '-nodes', '-subj', '/CN=lpkg-test-ca', '-batch']);
           openssl(['req', '-newkey', 'rsa:2048', '-keyout', 'srv.key', '-out', 'srv.csr',
             '-nodes', '-subj', '/CN=127.0.0.1', '-batch']);
-          writeFileSync(join(tlsDir, 'ext.cnf'), 'subjectAltName=IP:127.0.0.1\n');
+          writeFileSync(join(tlsDir, 'ext.cnf'), 'subjectAltName=IP:127.0.0.1,DNS:localhost\n');
           openssl(['x509', '-req', '-in', 'srv.csr', '-CA', 'ca.crt', '-CAkey', 'ca.key',
             '-CAcreateserial', '-out', 'srv.crt', '-days', '365', '-extfile', 'ext.cnf']);
+          let capturedSniServername = null;
           const tlsServer = https.createServer(
             {
               key: readFileSync(join(tlsDir, 'srv.key')),
               cert: readFileSync(join(tlsDir, 'srv.crt')),
+              SNICallback: (servername, cb) => {
+                capturedSniServername = servername;
+                cb(null);
+              },
             },
             (req, res) => {
               req.socket.on('error', () => {});
@@ -868,12 +1040,27 @@ try {
                 'httpcheck https 200');
               assert.equal(readFileSync(httpOut, 'utf8'), 'hello');
               checks++;
+              capturedSniServername = null;
+              await httpcheck(`https://localhost:${tlsServer.address().port}/hello`, httpOut,
+                { ...process.env, L_TLS_LIB: tlsLib, SSL_CERT_FILE: caCrt }, 50,
+                'httpcheck https localhost 200');
+              assert.equal(readFileSync(httpOut, 'utf8'), 'hello');
+              checks++;
+              assert.equal(capturedSniServername, 'localhost',
+                'TLS SNI servername captured by server callback');
+              checks++;
               await httpcheck(`https://127.0.0.1:${port}/hello`, httpOut,
                 { ...process.env, L_TLS_LIB: tlsLib, SSL_CERT_FILE: caCrt }, 49,
                 'httpcheck tls handshake failure (plain http server)');
               await httpcheck(`${tlsBase}/hello`, httpOut,
                 { ...process.env, L_TLS_LIB: tlsLib, SSL_CERT_FILE: '/dev/null' }, 49,
                 'httpcheck tls verify failure');
+              await httpcheck('https://[::1]/x', httpOut,
+                { ...process.env, L_TLS_LIB: tlsLib }, 49,
+                'httpcheck bracket https default port');
+              await httpcheck('https://[::1]', httpOut,
+                { ...process.env, L_TLS_LIB: tlsLib }, 49,
+                'httpcheck bracket https bare');
               await httpcheck('https://127.0.0.1/hello', httpOut,
                 { ...process.env, L_TLS_LIB: tlsLib, SSL_CERT_FILE: caCrt }, 49,
                 'httpcheck https default port closed');
@@ -904,11 +1091,12 @@ void *SSL_CTX_new(void *m) { (void)m; return (void *)1; }
 void *SSL_new(void *c) { (void)c; return stub_mode() == 'n' ? NULL : (void *)2; }
 int SSL_set_fd(void *s, int fd) { (void)s; (void)fd; return 1; }
 int SSL_set1_host(void *s, const char *h) { (void)s; (void)h; return 1; }
+long SSL_ctrl(void *s, int cmd, long larg, void *parg) { (void)s; (void)cmd; (void)larg; (void)parg; return 1; }
 void SSL_set_verify(void *c, int v, void *cb) { (void)c; (void)v; (void)cb; }
 int SSL_CTX_set_default_verify_paths(void *c) { (void)c; return 1; }
 int SSL_connect(void *s) { return s ? 1 : 0; }
 int SSL_read(void *s, void *b, int n) { (void)s; (void)b; (void)n; return -1; }
-int SSL_write(void *s, const void *b, int n) { (void)s; (void)b; return n; }
+int SSL_write(void *s, const void *b, int n) { (void)s; (void)b; int mode = stub_mode(); if (mode == 'w') return -1; if (mode == 'p') return 1; return n; }
 void SSL_free(void *s) { (void)s; }
 void SSL_CTX_free(void *c) { (void)c; }
 `);
@@ -919,6 +1107,14 @@ void SSL_CTX_free(void *c) { (void)c; }
         await httpcheck(`https://127.0.0.1:${port}/hello`, httpOut,
           { ...process.env, L_TLS_LIB: stubSo, STUBSSL_MODE: 'x' }, 49,
           'httpcheck tls read failure (stub)');
+        await httpcheck(`https://127.0.0.1:${port}/hello`, httpOut,
+          { ...process.env, L_TLS_LIB: stubSo, STUBSSL_MODE: 'w' }, 49,
+          'httpcheck tls write failure (stub)');
+        // One byte per SSL_write: the write loop iterates (sent<len) and
+        // then the always-failing stub read ends the request with 49.
+        await httpcheck(`https://127.0.0.1:${port}/hello`, httpOut,
+          { ...process.env, L_TLS_LIB: stubSo, STUBSSL_MODE: 'p' }, 49,
+          'httpcheck tls partial write (stub)');
         const httpcheck2Lbc = join(root, 'build', 'httpcheck2.lbc');
         expect(spawnSync(vm, [
           'compile', join(root, 'tests', 'httpcheck2.l'),

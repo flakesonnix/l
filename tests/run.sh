@@ -517,6 +517,11 @@ int main(){
 '
 } >"$work/fsjoin.l"
 status 42 "$compiler" run "$work/fsjoin.l" --manifest "$work/fs-package.json"
+mkdir -p "$work/fakebin"
+cp "$compiler" "$work/fakebin/l"
+printf '#!/bin/sh\nkill -SEGV $$\n' >"$work/fakebin/lpkg"
+chmod +x "$work/fakebin/lpkg"
+status 74 sh -c 'cd "$1" && exec "$2" pkg add ../lib' sh "$root" "$work/fakebin/l"
 
 cat >"$work/httpnul.l" <<'EOF'
 module httpnul;
@@ -524,6 +529,40 @@ import std.http as http;
 int main(){ if(http::http_get_file("http://127.0.0.1/\0x","build/httpnul-out.txt")!=-2)return 1; return 42; }
 EOF
 status 42 "$compiler" run "$work/httpnul.l" --manifest "$work/fs-package.json"
+
+# Native `l pkg` routing in place (execs sibling lpkg-native.lbc beside $compiler).
+mkdir -p "$work/routeproj/src"
+cat >"$work/routeproj/lpkg.l" <<'EOF'
+{
+  version = 1;
+  name = "hello";
+  prefix = "hello";
+  source = "src";
+  dependencies = [];
+}
+EOF
+printf 'module hello.main;\npub let main = fn(): int => 42;\n' >"$work/routeproj/src/main.l"
+status 0 sh -c 'cd "$1" && exec "$2" pkg install' sh "$work/routeproj" "$compiler"
+test -f "$work/routeproj/.lpkg/manifest.json" && test -f "$work/routeproj/lpkg.lock"
+status 65 sh -c 'cd "$1" && exec "$2" pkg add json --registry http://127.0.0.1:9' sh "$work/routeproj" "$compiler"
+grep -Fq 'name = "json"' "$work/routeproj/lpkg.l"
+route_expect() {
+    if [ -e "$(dirname "$compiler")/lpkg" ]; then want=65; else want=74; fi
+    status "$want" sh -c 'cd "$1" && compiler=$2 && shift 2 && exec "$compiler" pkg "$@"' sh "$work/routeproj" "$compiler" $1
+}
+if [ -e "$(dirname "$compiler")/lpkg" ]; then want_root=65; else want_root=74; fi
+status "$want_root" sh -c 'cd "$1" && exec "$2" pkg add ../lib' sh "$root" "$compiler"
+route_expect 'add ../lib'
+route_expect 'add --git https://example.com/x.git --rev 0000000000000000000000000000000000000000'
+route_expect 'add a/b'
+mkdir -p "$root/build/coverage-installed/bin" "$root/build/coverage-installed/libexec/lpkg" "$root/src"
+cp "$compiler" "$root/build/coverage-installed/bin/l"
+cp "$root/build/lpkg-native.lbc" "$root/build/coverage-installed/libexec/lpkg/lpkg-native.lbc"
+printf '{\n  version = 1;\n  name = "hello";\n  prefix = "hello";\n  source = "src";\n  dependencies = [];\n}\n' >"$root/lpkg.l"
+printf 'module hello.main;\npub let main = fn(): int => 42;\n' >"$root/src/main.l"
+status 0 "$root/build/coverage-installed/bin/l" pkg install
+test -f "$root/.lpkg/manifest.json"
+rm -rf "$root/build/coverage-installed" "$root/.lpkg" "$root/lpkg.l" "$root/lpkg.lock" "$root/src"
 
 # CLI std.strings str_slice / std.fs fs_read_at (`l run` only): distinct
 # return codes per failing check, 42 iff all pass.

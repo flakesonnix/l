@@ -46,6 +46,8 @@
             installPhase = ''
               runHook preInstall
               install -Dm755 build/l "$out/bin/l"
+              mkdir -p "$out/libexec/lpkg"
+              cp build/lpkg-native.lbc "$out/libexec/lpkg/"
               mkdir -p "$out/share/l"
               mkdir -p "$out/share/l/bootstrap"
               cp -r README.md docs examples spec stdlib "$out/share/l/"
@@ -105,7 +107,7 @@
               install -Dm755 build/l "$out/bin/l"
               mkdir -p "$out/libexec/lpkg"
               cp bootstrap/lpkg/*.mjs bootstrap/lpkg/VERSION "$out/libexec/lpkg/"
-              cp build/lpkg.lbc build/lnix.lbc build/stage1-project-driver.lbc "$out/libexec/lpkg/"
+              cp build/lpkg.lbc build/lnix.lbc build/lpkg-native.lbc build/stage1-project-driver.lbc "$out/libexec/lpkg/"
               cp bootstrap/stage1/compile_project.mjs "$out/libexec/lpkg/"
               mkdir -p "$out/share/l/stdlib"
               cp -r stdlib/stage1 "$out/share/l/stdlib/"

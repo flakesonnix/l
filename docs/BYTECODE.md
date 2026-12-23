@@ -298,7 +298,7 @@ traps (70, "unbound host function"). Link names are
 | `std.hash` | `hash_update` | `int(int, string)` | `0` ok, `-1` invalid handle |
 | `std.hash` | `hash_final` | `string(int)` | 64-char lowercase hex digest, frees the handle; `""` invalid handle |
 | `std.hash` | `hash_file` | `string(string)` | 64-char lowercase hex SHA-256 of the file's contents (streamed); `""` on failure (missing/unreadable/read error, or overlong/NUL path) |
-| `std.http` | `http_get_file` | `int(string, string)` | `0` ok; `-1` transport/write failure; `-2` malformed URL or response, non-200, missing `Content-Length`; `-3` body over 16 MiB; `-4` TLS unavailable for `https://` (see HTTP semantics below) |
+| `std.http` | `http_get_file` | `int(string, string)` | `0` ok; `-1` transport/write failure; `-2` malformed URL or response, non-200, missing `Content-Length`, or plain `http://` to a non-local host (see HTTP policy below); `-3` body over 16 MiB; `-4` TLS unavailable for `https://` (see HTTP semantics below) |
 | `std.strings` | `str_slice` | `string(string, int, int)` | bytes `[start, start+length)` of the first string as a new string; `""` when the range is out of bounds (negative start/length, or past the end) |
 
 Filesystem paths longer than the CLI's 1024-byte buffer or containing
@@ -314,13 +314,41 @@ is opened; the destination is created/truncated only after the headers
 validate, but a mid-body transport/write failure is `-1` and can leave
 a partial file (the registry client downloads to a temporary bundle
 path and verifies it with `hash_file` before use — see
-[REGISTRY.md](REGISTRY.md)). Plain sockets serve `http://`; `https://`
-uses a `libssl` loaded once via `dlopen` (no link-time dependency and
-no symbol lookup exposed to L): `L_TLS_LIB` overrides the library path
-(when set, exactly that path is tried), otherwise `libssl.so.3`,
-`libssl.so.60` and two Nix store fallbacks are tried, and all nine
-required symbols must resolve or the call returns `-4` before
-connecting. There is no `L_NO_TLS` environment switch in `main.c`.
+[REGISTRY.md](REGISTRY.md)).
+
+HTTP policy: plain `http://` is allowed only for local hosts —
+loopback (`127.*`, `::1`, `localhost`/`*.localhost`), RFC1918
+(`10.*`, `172.16.*`–`172.31.*`, `192.168.*`) and `*.local` hosts
+(`cli_is_local_host` in `main.c`, checked syntactically by
+prefix/suffix on the URL host — the name is not resolved for the
+check). Plain `http://` to any other host is `-2` before connecting;
+`https://` is required otherwise (there is no plaintext downgrade).
+
+Connect limitation: name resolution tries only the **first** address
+returned by `getaddrinfo` (`cli_connect` in `main.c`); if that socket
+or `connect` fails the call is `-1`, with no fallback to later
+addresses (no happy-eyeballs).
+
+IPv6 URLs: bracketed literals are accepted (`http://[::1]/…`,
+`http://[::1]:8080/…`, likewise `https://`); the brackets are stripped
+into the internal host (so resolution, the local-host check, SNI and
+hostname verification see the bare address, and `::1` counts as
+loopback above). A malformed bracket, empty literal or bad port is
+`-2`. Non-loopback IPv6 over plain `http://` still fails the policy
+`-2` above.
+
+TLS: plain sockets serve (local) `http://`; `https://` uses a `libssl`
+loaded once via `dlopen` (no link-time dependency and no symbol lookup
+exposed to L): `L_TLS_LIB` overrides the library path (when set,
+exactly that path is tried), otherwise `libssl.so.3`, `libssl.so.60`
+and two Nix store fallbacks are tried, and all thirteen required
+symbols must resolve or the call returns `-4` before connecting.
+There is no `L_NO_TLS` environment switch in `main.c`. On `https://`
+the host enables peer verification (`SSL_set_verify` with
+`SSL_VERIFY_PEER` semantics plus `SSL_CTX_set_default_verify_paths`),
+sets the expected hostname with `SSL_set1_host`, and sends SNI via
+`SSL_ctrl(ssl, 55, 0, host)` — `SSL_CTRL_SET_TLSEXT_HOSTNAME`, the
+`SSL_set_tlsext_host_name` equivalent (`main.c`).
 
 Tail args: tokens after the first `--` in
 `l run FILE [--manifest PACKAGE.json] -- tail...` (or the `.lbc` form)

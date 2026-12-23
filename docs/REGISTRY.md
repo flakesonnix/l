@@ -131,7 +131,7 @@ headers beyond `Host`, so registries are unauthenticated by this host
 | --- | --- |
 | `0` | Success. |
 | `-1` | Transport or write failure (connect, send/receive, TLS handshake, local file write). |
-| `-2` | Malformed URL or response, non-`200` status, or missing/invalid `Content-Length`. |
+| `-2` | Malformed URL or response, non-`200` status, missing/invalid `Content-Length`, or plain `http://` to a non-local host (see [HTTP policy](#http-policy)). |
 | `-3` | Body larger than the 16 MiB cap. |
 | `-4` | TLS unavailable: an `https://` URL but no loadable `libssl`. |
 
@@ -148,7 +148,8 @@ Semantics and caps (all enforced in `main.c`):
   destination.
 - The URL must be `http://` or `https://` with a non-empty host;
   defaults are ports 80/443. Overlong URLs, hosts, paths and header
-  blocks are rejected as malformed (`-2`).
+  blocks are rejected as malformed (`-2`). Plain `http://` to a
+  non-local host is also `-2` — see [HTTP policy](#http-policy).
 - **Failed downloads leave the temporary bundle behind.** There is no
   delete host, so when a registry download fails, the (possibly
   partial) temporary bundle file remains at its temporary path. It is
@@ -168,11 +169,51 @@ and no `dlsym` is exposed to L programs. Details from `main.c`:
 - Without `L_TLS_LIB`, the candidates tried are `libssl.so.3`,
   `libssl.so.60`, `/run/current-system/sw/lib/libssl.so.3` and
   `/run/current-system/sw/lib/libssl.so.60`.
-- All nine symbols must resolve (`TLS_client_method`, `SSL_CTX_new`,
+- All thirteen symbols must resolve (`TLS_client_method`, `SSL_CTX_new`,
   `SSL_new`, `SSL_set_fd`, `SSL_connect`, `SSL_read`, `SSL_write`,
-  `SSL_free`, `SSL_CTX_free`); the load is attempted once and cached.
-  Any failure is `-4`, returned before connecting — the host never
-  silently downgrades an `https://` URL to plaintext.
+  `SSL_free`, `SSL_CTX_free`, `SSL_set_verify`,
+  `SSL_CTX_set_default_verify_paths`, `SSL_set1_host`, `SSL_ctrl`); the
+  load is attempted once and cached. Any failure is `-4`, returned
+  before connecting — the host never silently downgrades an
+  `https://` URL to plaintext. On `https://` the host also enables
+  peer verification with default verify paths, sets the expected
+  hostname via `SSL_set1_host`, and sends SNI via
+  `SSL_ctrl(ssl, 55, 0, host)` (`SSL_CTRL_SET_TLSEXT_HOSTNAME`, the
+  `SSL_set_tlsext_host_name` equivalent) — see
+  [HTTP policy](#http-policy) and [BYTECODE.md](BYTECODE.md#cli-bindings-l-run).
+
+## HTTP policy
+
+Enforced in the `http_get_file` host itself (`cli_is_local_host` /
+`cli_http_get_file` in `main.c`), so it applies to metadata and bundle
+fetches alike — a registry URL that violates it fails the fetch with
+`-2` and there is no fallback to a weaker fetch:
+
+- **Public registries must use `https://`.** Plain `http://` to a
+  public (non-local) host is rejected with `-2` before connecting;
+  `https://` is required otherwise.
+- **`http://` is allowed only for loopback/private development
+  registries**: `localhost`/`*.localhost`, `127.*`, `::1`, RFC1918
+  (`10.*`, `172.16.*`–`172.31.*`, `192.168.*`) and `*.local` hosts
+  (checked syntactically by prefix/suffix on the URL host, not by
+  resolving it). This covers a locally hosted dev registry; it is not
+  a licence to serve production metadata over plaintext.
+- **MITM threat — `sha256` does not authenticate the metadata.**
+  The metadata record's `sha256` pins the exact bundle bytes, but
+  only *if the metadata itself is authentic*. Over plain `http://`
+  (or any unauthenticated channel) a man-in-the-middle sits between
+  the installer and the registry: it can rewrite the metadata
+  `version`/`file` fields *and* supply the matching `sha256` for a
+  malicious bundle, and the `hash_file` check below still passes —
+  the hash authenticates the bundle against the metadata, not the
+  metadata against an attacker. That is why public registries must
+  use `https://` (TLS peer verification + SNI/hostname above), and
+  why `http://` is confined to local/private hosts.
+- **Signing is future work.** There are no signatures over metadata
+  or bundles yet (see [Non-goals](#non-goals)); until signing lands,
+  transport authentication (https to public registries) plus the
+  hash pin are the trust anchors, and nothing in the hash chain
+  authenticates a registry by itself.
 
 ## Private registries
 
@@ -190,16 +231,22 @@ the default for the whole project.
 
 ## Security model
 
-- **Integrity anchor = hashes, not transport.** The metadata
-  `sha256` pins the exact bundle bytes and is checked with
-  `hash_file` before extraction; the lock then records the extracted
-  tree's source hash and the origin path `.lpkg/cache/<sha256>`. A
-  tampered or truncated bundle fails the hash check and is not
-  extracted. Plain `http://` is therefore acceptable *for integrity
-  of the pinned bytes* — but it provides no confidentiality (bundle
-  contents and metadata are visible on the wire) and does not
-  authenticate the registry, so `https://` is preferred whenever a
-  loadable `libssl` is present.
+- **Integrity anchor = hashes, not transport — with an http limit.**
+  The metadata `sha256` pins the exact bundle bytes and is checked
+  with `hash_file` before extraction; the lock then records the
+  extracted tree's source hash and the origin path
+  `.lpkg/cache/<sha256>`. A tampered or truncated bundle fails the
+  hash check and is not extracted. But the hash only binds the
+  bundle to whatever the metadata says: over an unauthenticated
+  channel a MITM can rewrite the metadata (including its `sha256`)
+  to match a malicious bundle, and that check still passes (see
+  [HTTP policy](#http-policy)). Hence the transport rule enforced in
+  the host: public registries must use `https://` (peer verification
+  + SNI); plain `http://` is allowed only for loopback/private
+  (`*.local`, RFC1918, loopback) development registries, and there
+  it provides no confidentiality (bundle contents and metadata are
+  visible on the wire) and no registry authentication. Signing
+  metadata is future work (see [Non-goals](#non-goals)).
 - **Extraction safety:** bundle entry names with a leading `/` or any
   `..` component are rejected, and only regular files are written.
 - **Preflight, not a sandbox:** as with local packages, path checks

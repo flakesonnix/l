@@ -12,7 +12,11 @@ Phase 3.3 (WS6 registry/download/cache) is implemented — registry
 flow complete in `local.l`: registry protocol, downloader,
 global + project caches, `--offline` (lock + cache) and private
 registries via `registry.lnix`/per-dependency `registry`
-(see [REGISTRY.md](REGISTRY.md) and Next steps). Remaining for 3.3:
+(see [REGISTRY.md](REGISTRY.md) and Next steps); Phase 3.4
+consolidation is in progress (native `l pkg` routing landed, git
+dependencies still Node-only/rejected in `local.l`, TLS/SNI in the
+http host landed; typed-host count unchanged at twenty-two).
+Remaining for 3.3:
 TLS success-path test coverage, multi-version coexistence, registry
 signing/publishing, git deps in `local.l`, and Stage 1 stdlib
 mirrors for env/hash/http/strings-slice.
@@ -77,7 +81,7 @@ spec change says otherwise.
 | General hostcalls exist (scalar/struct), BC 1.10, `l_bind_host` (plain, unchecked) + `l_bind_host_typed` with startup signature validation (mismatch trap 70 before entry), per-call step budget | `bootstrap/stage0/vm.c:307`, `bootstrap/stage0/vm.c:313`, `bootstrap/stage0/vm.c:348`; commit `8a7ea95` for the original `l_bind_host` |
 | String hostcall transfer: implemented (WS1), hardened Step 2 — result-cell validation + poison-fill, execution epoch, intern dedup + 1 MiB aggregate budget, duplicate-host-name verifier check; Step-2 additions: `copy_string` owned-copy helper, preallocated intern arena (no allocation during intern), `NULL` guards in `host_view`/`copy_string` | `bootstrap/stage0/l.h:271`, `bootstrap/stage0/vm.c:43`, `bootstrap/stage0/vm.c:60`, `bootstrap/stage0/vm.c:342`, `bootstrap/stage0/lir.c:532` |
 | CLI `l run` binds twenty-two typed hosts (Core/bytecode only): `std.fs` ×13 (incl. `fs_mkdir`/`fs_is_dir`/`fs_list`/`fs_join`/`fs_open_write`/`fs_realpath`/`fs_rename`/`fs_read_at`), `std.env` ×3 (`env_argc`/`env_arg` tail args after `--`, plus `env_getenv`), `std.hash` ×4 (`hash_new`/`hash_update`/`hash_final`, plus `hash_file`), `std.http` ×1 (`http_get_file`), `std.strings` ×1 (`str_slice`); any other host extern traps 70 (unbound) or 70 (typed signature mismatch, before entry) | `bootstrap/stage0/main.c` (`l_bind_cli_fs`/`l_bind_cli_env`/`l_bind_cli_hash`/`l_bind_cli_http`/`l_bind_cli_strings`), `docs/MODES.md`; `tests/modules.mjs` |
-| Stage 1 has **no** hostcalls: only the four `std.io` intrinsics; other externs rejected | `bootstrap/stage1/intrinsics.l`, `bootstrap/stage1/diagnostics.l:62` |
+| Stage 1 now emits general hostcalls: the four exact `std.io` signatures stay intrinsics, any other public extern is a host compiled to `host.call` (37) with a real serialized trailer (name/result/params); non-public externs are invalid, unbound hosts trap 70 at runtime. Single-file linked names are module-qualified only; project mode approximates the package qualifier (see stage1 README) | `bootstrap/stage1/compiler.l` (`resolve_extern`, `compile_host`, `retain_host_name`, `host_at`), `bootstrap/stage1/intrinsics.l:64`, `bootstrap/stage1/compiler_main.l:101` |
 | `lpkg` is still Node: manifest parse, tree walk, Git fetch, SHA-256, lock I/O in `bootstrap/lpkg/*.mjs`; L resolver validates a host-supplied snapshot and emits compiler JSON | `bootstrap/lpkg/lpkg.mjs`, `bootstrap/lpkg/resolver.l`, [LPKG.md](LPKG.md) |
 | Pure-L local installer `local.l` (`init`/`install`/`check` via `l run build/local.lbc -- ...`): local path deps plus Phase 3.3 registry deps (git records rejected, at most 64 packages), BFS/transitive resolution, Node-v1 `lpkg.lock`/`.lpkg/manifest.json` compat with Node-identical per-package source SHA-256; manifest/lock writes are truncate-to-temp + atomic rename (`fs_open_write`/`fs_rename`); package identity/dedup and source containment are by `fs_realpath` canonical path (manifest/lock paths stay lexical); semver-subset prep integrated (range deps `{path, range}` checked against `pkg_version` — at most 32 conjuncts/64 primitives, cores ≤ 999999, leading zeros rejected — compatible ranges dedup, conflicts error, single canonical version per package, no multi-version coexistence; ranges are not recorded in the v1 lock); Phase 3.3 adds registry resolution in `local.l`: `GET <registry>/<name>` metadata records `{version, sha256, file}`, max-satisfying selection, global content-addressed cache by bundle `sha256` (`hash_file`-verified before extraction), copy to `.lpkg/cache/<sha>`, lock `origin.path = ".lpkg/cache/<sha>"` with lock `sha256` = source hash, `--offline` via lock + cache, private registries via `registry.lnix`/per-dep `registry` ([REGISTRY.md](REGISTRY.md)) | `bootstrap/lpkg/local.l` (header), `bootstrap/lpkg/semver.l`, `stdlib/fs.l`, `stdlib/http.l` |
 | `.lnix` accepts `eval` only (literal-only evaluator, exits 0/65/74); `.lbuild`/`.ltest`/`.lsh`/`.lui` remain reserved, every verb exits 65 | `bootstrap/stage0/main.c:26` (MODES table), `bootstrap/lpkg/lnix.l`, [MODES.md](MODES.md) |
@@ -345,9 +349,12 @@ content-addressed cache.
 Deliverables (as implemented in 3.3; see REGISTRY.md for the normative
 protocol): semver subset in `local.l` selecting the maximum satisfying
 version (single canonical version per package); registry metadata
-format with hash-pinned `.lpkgx` bundles (`http` acceptable for
-integrity of the pinned bytes, `https` preferred when libssl loads;
-yanked-version handling is not part of the protocol); cache keyed by
+format with hash-pinned `.lpkgx` bundles (plain `http` only for
+loopback/RFC1918/`*.local` hosts, `https` required for public
+registries — see [REGISTRY.md](REGISTRY.md) HTTP policy; the metadata
+`sha256` does not authenticate the metadata itself, signing is
+future work; yanked-version handling is not part of the protocol);
+cache keyed by
 SHA-256 (global) plus project `.lpkg/cache/<sha>`, with hash-corruption
 checks before extraction; trust model carried over from
 [LPKG.md](LPKG.md) (never presented as a sandbox).
@@ -442,6 +449,19 @@ F1/F2/F4 were fixed in the earlier hardening; F3/F5/F6/F7 landed here:
   `str_slice` (bundle names via `read_at` offsets; no argv tricks).
   Full spec: [REGISTRY.md](REGISTRY.md). Failed downloads leave the
   temporary bundle behind (no delete host).
+- **Phase 3.4 — consolidation: in progress.** Routing landed:
+  `l pkg install` and name-form `add <name>` run the native
+  `lpkg-native.lbc` (beside `l`, else `../libexec/lpkg/lpkg-native.lbc`);
+  everything else runs the Node `lpkg` sibling, a missing native file
+  falls back to Node, and 74 only if both are missing/unexecutable
+  ([MODES.md](MODES.md) `l pkg` dispatch). Not yet consolidated: git
+  dependencies are still Node-only — `local.l` rejects git records
+  ("git dependencies are not supported by the local installer yet").
+  TLS/SNI landed in the http host (`SSL_ctrl` 55 SNI plus peer/
+  hostname verification; plain http confined to local hosts, https
+  required for public registries — see [BYTECODE.md](BYTECODE.md) and
+  [REGISTRY.md](REGISTRY.md)). Host counts unchanged: twenty-two
+  typed CLI hosts (fs ×13, env ×3, hash ×4, http ×1, strings ×1).
 - **Remaining after 3.3:** TLS success-path test coverage;
   multi-version coexistence; registry signing and publishing; git
   dependencies in `local.l`; Stage 1 stdlib mirrors for
@@ -451,7 +471,7 @@ F1/F2/F4 were fixed in the earlier hardening; F3/F5/F6/F7 landed here:
 
 ```text
 WS1 (implemented) -> WS2 (implemented) -> WS3 (implemented) --\
-                   \-> WS4 (implemented) --------------------> WS5 (implemented) -> WS6/3.3 (registry flow complete in local.l; remaining: TLS success-path tests, multi-version, signing/publishing, git deps in local.l, Stage1 stdlib mirrors for env/hash/http/strings-slice)
+                   \-> WS4 (implemented) --------------------> WS5 (implemented) -> WS6/3.3 (registry flow complete in local.l; remaining: TLS success-path tests, multi-version, signing/publishing, git deps in local.l, Stage1 stdlib mirrors for env/hash/http/strings-slice) -> 3.4 consolidation (in progress: `l pkg` routing + TLS/SNI landed, git deps still Node-only)
 WS4 also needs WS2's CLI/embedder decision; WS5 needs WS3 + WS4.
 ```
 

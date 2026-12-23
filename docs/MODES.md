@@ -191,21 +191,36 @@ Semantics and limitations:
 
 `l pkg [lpkg-args...]` delegates to the package manager; see
 [Invoking via `l pkg`](LPKG.md#invoking-via-l-pkg). In short: `l`
-resolves its own path via `readlink("/proc/self/exe")`, replaces the
-last component with `lpkg`, and `execv`s that sibling with the
-remaining arguments forwarded verbatim (`l` parses no file, manifest
-or mode for `pkg`). Because `execv` replaces the process, `lpkg`'s
-streams and exit status pass through unchanged. Failure to locate
-`l` itself, or to execute the sibling, exits 74.
+resolves its own path via `readlink("/proc/self/exe")` (`l` parses no
+file, manifest or mode for `pkg`), then routes by command (see the
+matrix). Because `execv` replaces the process, the backend's streams
+and exit status pass through unchanged. Failure to locate `l`
+itself exits 74.
+
+Routing matrix (`run_pkg` in `main.c`):
+
+| `l pkg …` command | Backend |
+| --- | --- |
+| `install …` | native: `l run <lpkg-native.lbc> -- install …` |
+| `add <name> …` where `<name>` is name-form (first char is not `.` or `-` and contains no `/`) | native, as above (`-- add …`) |
+| everything else (including path-form `add ./x`, `add -…`, `add a/b`, and all other verbs) | Node sibling `lpkg` beside `l`, remaining arguments forwarded verbatim |
+
+Native lookup, in order: `<exe-dir>/lpkg-native.lbc`, else
+`<exe-dir>/../libexec/lpkg/lpkg-native.lbc` (the installed layout).
+If neither is readable, a native-routed command falls back to the
+Node sibling; only if that sibling is also missing (or cannot be
+executed) does it exit 74 — so both-missing is 74, native-missing
+alone is not an error. If the native file is found but re-executing
+`l run` itself fails, that exits 74 with no Node fallback.
 
 Layouts:
 
 | Layout | Sibling `lpkg`? | `l pkg …` |
 | --- | --- | --- |
-| Dev checkout (`make lpkg` → `build/lpkg` beside `build/l`) | yes | works |
+| Dev checkout (`make lpkg` → `build/lpkg`, `build/lpkg-native.lbc` beside `build/l`) | yes | native for `install`/name-`add`, Node otherwise |
 | Dev checkout, bare `make` (only `build/l`) | no | 74 |
 | Nix compiler package (`bin/l` only) | no | 74 |
-| Nix `lpkg` package (`bin/l` + `bin/lpkg`) | yes | works |
+| Nix `lpkg` package (`bin/l` + `bin/lpkg`, native under `libexec/lpkg/`) | yes | works (routing as above) |
 
 ## Semantics roadmap (not implemented)
 

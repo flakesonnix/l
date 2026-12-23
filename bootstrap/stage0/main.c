@@ -8,10 +8,14 @@
 #include <string.h>
 #include <dirent.h>
 #include <dlfcn.h>
+#ifdef L_COVERAGE
+void __gcov_dump(void);
+#endif
 #include <netdb.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static int usage(void) {
@@ -57,16 +61,72 @@ static int exe_dir(char *exe, size_t capacity) {
     *slash = '\0';
     return 0;
 }
+static int run_pkg_wait(const char *path, char **argv) {
+    pid_t pid = fork();
+    if (pid < 0) return 74;
+    if (!pid) {
+        execv(path, argv);
+        int e = errno;
+        fprintf(stderr, "l: error: cannot execute '%s': %s\n", path, strerror(e));
+#ifdef L_COVERAGE
+        (void)(__gcov_dump(), _exit(74));
+#else
+        _exit(74);
+#endif
+    }
+    int status = 0;
+    (void)waitpid(pid, &status, 0);
+    int rc = WIFEXITED(status) ? WEXITSTATUS(status) : 74;
+#ifdef L_COVERAGE
+    return (__gcov_dump(), rc);
+#else
+    return rc;
+#endif
+}
 static int run_pkg(int argc, char **argv) {
-    char exe[4096];
-    if (exe_dir(exe, sizeof(exe))) { fputs("l: error: cannot locate 'l' executable to find lpkg\n", stderr); return 74; }
+    char self[4096];
+    ssize_t n = readlink("/proc/self/exe", self, sizeof(self) - 32);
+    if (n <= 0) { fputs("l: error: cannot locate 'l' executable to find lpkg\n", stderr); return 74; }
+    self[n] = '\0';
+    char dir[4096];
+    strcpy(dir, self);
+    char *slash = dir;
+    for (char *q = dir; *q; q++) if (*q == '/') slash = q;
+    *slash = '\0';
+    /* Native (in-L) backend serves `install` and name-form `add`;
+       everything else falls through to the Node lpkg sibling. */
+    bool native = false;
+    if (argc >= 3 && !strcmp(argv[2], "install")) native = true;
+    else if (argc >= 4 && !strcmp(argv[2], "add")) {
+        const char *arg = argv[3];
+        native = arg[0] != '.' && arg[0] != '-' && !strchr(arg, '/');
+    }
+    if (native) {
+        char sibling[8192], installed[8192];
+        strcpy(sibling, dir);
+        strcat(sibling, "/lpkg-native.lbc");
+        strcpy(installed, dir);
+        strcat(installed, "/../libexec/lpkg/lpkg-native.lbc");
+        const char *native_path = !access(sibling, R_OK) ? sibling
+                                  : !access(installed, R_OK) ? installed : NULL;
+        if (native_path) {
+            char **nargv = calloc((size_t)argc + 3, sizeof(char *));
+            if (!nargv) { fputs("l: error: out of memory\n", stderr); return 74; }
+            nargv[0] = self;
+            nargv[1] = "run";
+            nargv[2] = (char *)native_path;
+            nargv[3] = "--";
+            for (int i = 2; i < argc; ++i) nargv[i + 2] = argv[i];
+            nargv[argc + 2] = NULL;
+            return run_pkg_wait(self, nargv);
+        }
+    }
+    char exe[8192];
+    strcpy(exe, dir);
     strcat(exe, "/lpkg");
     memmove(&argv[1], &argv[2], (size_t)(argc - 2) * sizeof(char *));
     argv[argc - 1] = NULL; argv[0] = exe;
-    execv(exe, argv);
-    int e = errno;
-    fprintf(stderr, "l: error: cannot execute '%s': %s\n", exe, strerror(e));
-    return 74;
+    return run_pkg_wait(exe, argv);
 }
 
 
@@ -426,6 +486,8 @@ typedef int (*CliTlsSet1HostFn)(void *, const char *);
 static CliTlsSetVerifyFn cli_tls_ctx_set_verify_fn;
 static CliTlsSetCertFn cli_tls_ctx_set_default_paths_fn;
 static CliTlsSet1HostFn cli_tls_set1_host_fn;
+typedef long (*CliTlsCtrlFn)(void *, int, long, void *);
+static CliTlsCtrlFn cli_tls_ctrl_fn;
 static bool cli_tls_tried;
 static bool cli_tls_ok;
 static bool cli_tls_load(void) {
@@ -457,12 +519,14 @@ static bool cli_tls_load(void) {
     { void *sym = dlsym(lib, "SSL_set_verify"); memcpy(&cli_tls_ctx_set_verify_fn, &sym, sizeof(cli_tls_ctx_set_verify_fn)); }
     { void *sym = dlsym(lib, "SSL_CTX_set_default_verify_paths"); memcpy(&cli_tls_ctx_set_default_paths_fn, &sym, sizeof(cli_tls_ctx_set_default_paths_fn)); }
     { void *sym = dlsym(lib, "SSL_set1_host"); memcpy(&cli_tls_set1_host_fn, &sym, sizeof(cli_tls_set1_host_fn)); }
+    { void *sym = dlsym(lib, "SSL_ctrl"); memcpy(&cli_tls_ctrl_fn, &sym, sizeof(cli_tls_ctrl_fn)); }
     cli_tls_ok = (cli_tls_method_fn != NULL) + (cli_tls_ctx_new_fn != NULL) +
                  (cli_tls_new_fn != NULL) + (cli_tls_set_fd_fn != NULL) +
                  (cli_tls_connect_fn != NULL) + (cli_tls_read_fn != NULL) +
                  (cli_tls_write_fn != NULL) + (cli_tls_ssl_free_fn != NULL) +
                  (cli_tls_ctx_free_fn != NULL) + (cli_tls_ctx_set_verify_fn != NULL) +
-                 (cli_tls_ctx_set_default_paths_fn != NULL) + (cli_tls_set1_host_fn != NULL) == 12;
+                 (cli_tls_ctx_set_default_paths_fn != NULL) + (cli_tls_set1_host_fn != NULL) +
+                 (cli_tls_ctrl_fn != NULL) == 13;
     return cli_tls_ok;
 }
 static int32_t cli_tls_read_io(void *ctx, unsigned char *buf, uint32_t cap) {
@@ -470,10 +534,30 @@ static int32_t cli_tls_read_io(void *ctx, unsigned char *buf, uint32_t cap) {
     return n <= 0 ? -1 : n;
 }
 static int32_t cli_tls_write_io(void *ctx, const unsigned char *buf, uint32_t len) {
-    (void)cli_tls_write_fn(ctx, (unsigned char *)buf, (int)len);
+    uint32_t sent = 0;
+    while (sent < len) {
+        int n = cli_tls_write_fn(ctx, (unsigned char *)buf + sent, (int)(len - sent));
+        if (n <= 0) return -1;
+        sent += (uint32_t)n;
+    }
     return 0;
 }
 typedef struct { bool tls; char host[256]; char port[8]; char path[2048]; } CliUrl;
+static bool cli_parse_port(const char *begin, const char *end, char *buf, size_t cap) {
+    size_t plen = (size_t)(end - begin);
+    if (!plen || plen >= cap) return false;
+    unsigned value = 0;
+    for (size_t i = 0; i < plen; ++i) {
+        char c = begin[i];
+        if (c < '0' || c > '9') return false;
+        value = value * 10 + (unsigned)(c - '0');
+        if (value > 65535) return false;
+    }
+    if (!value) return false;
+    memcpy(buf, begin, plen);
+    buf[plen] = '\0';
+    return true;
+}
 static bool cli_parse_url(const char *url, CliUrl *out) {
     const char *p;
     if (!strncmp(url, "http://", 7)) {
@@ -483,36 +567,65 @@ static bool cli_parse_url(const char *url, CliUrl *out) {
         out->tls = true;
         p = url + 8;
     } else return false;
-    const char *slash = strchr(p, '/');
-    const char *hend = slash ? slash : p + strlen(p);
-    if (hend == p) return false;
-    const char *colon = NULL;
-    for (const char *q = p; q < hend; ++q)
-        if (*q == ':') colon = q;
-    const char *host_end = colon ? colon : hend;
-    if ((size_t)(host_end - p) >= sizeof(out->host)) return false;
-    memcpy(out->host, p, (size_t)(host_end - p));
-    out->host[host_end - p] = '\0';
-    if (colon) {
-        size_t plen = (size_t)(hend - colon - 1);
-        if (!plen || plen >= sizeof(out->port)) return false;
-        unsigned port_value = 0;
-        for (size_t i = 0; i < plen; ++i) {
-            char c = colon[1 + i];
-            if (c < '0' || c > '9') return false;
-            port_value = port_value * 10 + (unsigned)(c - '0');
-            if (port_value > 65535) return false;
-        }
-        if (!port_value) return false;
-        memcpy(out->port, colon + 1, plen);
-        out->port[plen] = '\0';
+    const char *path;
+    if (*p == '[') {
+        const char *close = strchr(p, ']');
+        if (!close || close == p + 1) return false;
+        size_t hlen = (size_t)(close - p - 1);
+        if (hlen >= sizeof(out->host)) return false;
+        memcpy(out->host, p + 1, hlen);
+        out->host[hlen] = '\0';
+        const char *after = close + 1;
+        if (*after == ':') {
+            const char *slash = strchr(after, '/');
+            const char *pend = slash ? slash : after + strlen(after);
+            if (!cli_parse_port(after + 1, pend, out->port, sizeof(out->port))) return false;
+            path = slash ? slash : "/";
+        } else if (*after == '/') {
+            strcpy(out->port, out->tls ? "443" : "80");
+            path = after;
+        } else if (!*after) {
+            strcpy(out->port, out->tls ? "443" : "80");
+            path = "/";
+        } else return false;
     } else {
-        strcpy(out->port, out->tls ? "443" : "80");
+        const char *slash = strchr(p, '/');
+        const char *hend = slash ? slash : p + strlen(p);
+        if (hend == p) return false;
+        const char *colon = NULL;
+        for (const char *q = p; q < hend; ++q)
+            if (*q == ':') colon = q;
+        const char *host_end = colon ? colon : hend;
+        if ((size_t)(host_end - p) >= sizeof(out->host)) return false;
+        memcpy(out->host, p, (size_t)(host_end - p));
+        out->host[host_end - p] = '\0';
+        if (colon) {
+            if (!cli_parse_port(colon + 1, hend, out->port, sizeof(out->port))) return false;
+        } else {
+            strcpy(out->port, out->tls ? "443" : "80");
+        }
+        path = slash ? slash : "/";
     }
-    const char *path = slash ? slash : "/";
     if (strlen(path) >= sizeof(out->path)) return false;
     strcpy(out->path, path);
     return true;
+}
+static bool cli_is_local_host(const char *host) {
+    if (!strcmp(host, "localhost") || !strcmp(host, "::1")) return true;
+    size_t len = strlen(host);
+    if (len > 10 && !strcmp(host + len - 10, ".localhost")) return true;
+    if (len > 6 && !strcmp(host + len - 6, ".local")) return true;
+    if (!strncmp(host, "127.", 4) || !strncmp(host, "10.", 3) || !strncmp(host, "192.168.", 8)) return true;
+    if (!strncmp(host, "172.", 4)) {
+        unsigned value = 0;
+        const char *p = host + 4;
+        while (*p >= '0' && *p <= '9') {
+            value = value * 10 + (unsigned)(*p - '0');
+            ++p;
+        }
+        if (*p == '.' && value >= 16 && value <= 31) return true;
+    }
+    return false;
 }
 static int cli_connect(const CliUrl *url) {
     struct addrinfo hints = {0}, *res = NULL;
@@ -562,6 +675,7 @@ static int32_t cli_http_get_file(HostCall *call) {
     if (cli_path(call, call->args[1], path, sizeof(path)) < 0) { call->result[0] = -2; return 0; }
     CliUrl url;
     if (!cli_parse_url(urlbuf, &url)) { call->result[0] = -2; return 0; }
+    if (!url.tls && !cli_is_local_host(url.host)) { call->result[0] = -2; return 0; }
     if (url.tls && !cli_tls_load()) { call->result[0] = -4; return 0; }
     int fd = cli_connect(&url);
     if (fd < 0) return 0;
@@ -578,6 +692,7 @@ static int32_t cli_http_get_file(HostCall *call) {
             cli_tls_ctx_set_default_paths_fn(ssl_ctx);
             cli_tls_set_fd_fn(ssl, fd);
             cli_tls_set1_host_fn(ssl, url.host);
+            cli_tls_ctrl_fn(ssl, 55, 0, (void *)url.host); /* SSL_CTRL_SET_TLSEXT_HOSTNAME (SNI) */
         }
         if (cli_tls_connect_fn(ssl) != 1) goto done;
         io_ctx = ssl;
@@ -589,7 +704,7 @@ static int32_t cli_http_get_file(HostCall *call) {
         (void)snprintf(request, sizeof(request),
             "GET %s HTTP/1.1\r\nHost: %s:%s\r\nConnection: close\r\n\r\n",
             url.path, url.host, url.port);
-        (void)writefn(io_ctx, (const unsigned char *)request, (uint32_t)strlen(request));
+        if (writefn(io_ctx, (const unsigned char *)request, (uint32_t)strlen(request))) goto done;
     }
     {
         char headers[8192];

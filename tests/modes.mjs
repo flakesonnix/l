@@ -36,6 +36,14 @@ function copyExecutable(source, target) {
   chmodSync(target, 0o755);
 }
 
+function writeMinimalProject(dir) {
+  mkdirSync(join(dir, 'src'), { recursive: true });
+  writeFileSync(join(dir, 'lpkg.l'),
+    '{\n  version = 1;\n  name = "demo";\n  prefix = "demo";\n  source = "src";\n  dependencies = [];\n}\n');
+  writeFileSync(join(dir, 'src', 'main.l'),
+    'module demo.main;\n\npub let main = fn(): int => 0;\n');
+}
+
 mkdirSync(buildDir, { recursive: true });
 const work = mkdtempSync(resolve(buildDir, 'modes.'));
 
@@ -47,12 +55,20 @@ try {
     succeed(run(binary, ['compile', join(lpkgDir, 'lnix.l'), '--manifest', join(lpkgDir, 'package.json'), '-o', lnixLbc]), 'build lnix.lbc');
   }
 
+  // lpkg-native.lbc beside `l` (dev) and under libexec/lpkg/ (installed):
+  // build it with the vm under test if `make lpkg` has not already produced it.
+  const lpkgNativeLbc = join(buildDir, 'lpkg-native.lbc');
+  if (!existsSync(lpkgNativeLbc)) {
+    succeed(run(binary, ['compile', join(lpkgDir, 'local.l'), '--manifest', join(lpkgDir, 'local-package.json'), '-o', lpkgNativeLbc]), 'build lpkg-native.lbc');
+  }
+
   // DEV layout: `l` beside a symlink to the checkout's lpkg adapter.
   const stage = join(work, 'stage');
   mkdirSync(stage, { recursive: true });
   copyExecutable(binary, join(stage, 'l'));
   symlinkSync(join(lpkgDir, 'lpkg.mjs'), join(stage, 'lpkg'));
   copyFileSync(lnixLbc, join(stage, 'lnix.lbc'));
+  copyFileSync(lpkgNativeLbc, join(stage, 'lpkg-native.lbc'));
 
   let result = succeed(run(join(stage, 'l'), ['pkg', '--version'], { cwd: stage }), 'dev: pkg --version');
   assert.match(result.stdout.toString(), /^lpkg /, 'dev: pkg --version stdout');
@@ -67,6 +83,29 @@ try {
   result = succeed(run(join(stage, 'l'), ['eval', join(stage, 'demo.lnix')], { cwd: stage }), 'dev: eval demo.lnix');
   assert.equal(result.stdout.toString(), '{"name":"demo","n":-42,"on":true}\n', 'dev: eval demo.lnix stdout');
 
+  // Native routing: `install` goes to lpkg-native.lbc beside `l`; path-form
+  // and `--git` `add` fall through to the Node lpkg sibling.
+  const devProject = join(work, 'dev-project');
+  writeMinimalProject(devProject);
+  result = succeed(run(join(stage, 'l'), ['pkg', 'install'], { cwd: devProject }), 'dev: pkg install (native)');
+  assert.ok(existsSync(join(devProject, '.lpkg', 'manifest.json')), 'dev: pkg install (native): missing .lpkg/manifest.json');
+  assert.ok(existsSync(join(devProject, 'lpkg.lock')), 'dev: pkg install (native): missing lpkg.lock');
+
+  const devAddProject = join(work, 'dev-add-project');
+  writeMinimalProject(devAddProject);
+  result = run(join(stage, 'l'), ['pkg', 'add', '../lib'], { cwd: devAddProject });
+  expectStatus(result, 65, 'dev: pkg add ../lib (Node)');
+  assert.match(result.stderr.toString(), /lpkg:/, 'dev: pkg add ../lib (Node) stderr');
+  assert.match(result.stderr.toString(), /ENOENT/, 'dev: pkg add ../lib (Node) stderr (Node fs error)');
+
+  const devGitProject = join(work, 'dev-git-project');
+  writeMinimalProject(devGitProject);
+  result = run(join(stage, 'l'), ['pkg', 'add', '--git', 'https://example.com/x.git', '--rev', '0000000000000000000000000000000000000000'], { cwd: devGitProject });
+  expectStatus(result, 65, 'dev: pkg add --git https://example.com/x.git (Node)');
+  assert.match(result.stderr.toString(), /lpkg:/, 'dev: pkg add --git https://example.com/x.git (Node) stderr');
+  assert.ok(!existsSync(join(devGitProject, '.lpkg', 'manifest.json')), 'dev: pkg add --git https://example.com/x.git (Node): native manifest must not be written');
+  assert.ok(!existsSync(join(devGitProject, 'lpkg.lock')), 'dev: pkg add --git https://example.com/x.git (Node): lpkg.lock must not be written');
+
   // INSTALLED layout: `l` in bin/, a `node` wrapper for lpkg in bin/, and the
   // adapter sources plus VERSION under libexec/lpkg/.
   const stage2 = join(work, 'stage2');
@@ -80,6 +119,7 @@ try {
   }
   copyFileSync(join(lpkgDir, 'VERSION'), join(stage2Libexec, 'VERSION'));
   copyFileSync(lnixLbc, join(stage2Libexec, 'lnix.lbc'));
+  copyFileSync(lpkgNativeLbc, join(stage2Libexec, 'lpkg-native.lbc'));
   const wrapper = join(stage2Bin, 'lpkg');
   writeFileSync(wrapper, `#!/bin/sh\nexec node "${join(stage2Libexec, 'lpkg.mjs')}" "$@"\n`, { mode: 0o755 });
   chmodSync(wrapper, 0o755);
@@ -90,6 +130,12 @@ try {
   writeFileSync(join(stage2, 'demo.lnix'), '{ name = "demo"; n = -42; on = true; }\n');
   result = succeed(run(join(stage2Bin, 'l'), ['eval', join(stage2, 'demo.lnix')], { cwd: stage2 }), 'installed: eval demo.lnix');
   assert.equal(result.stdout.toString(), '{"name":"demo","n":-42,"on":true}\n', 'installed: eval demo.lnix stdout');
+
+  const installedProject = join(work, 'installed-project');
+  writeMinimalProject(installedProject);
+  result = succeed(run(join(stage2Bin, 'l'), ['pkg', 'install'], { cwd: installedProject }), 'installed: pkg install (native libexec)');
+  assert.ok(existsSync(join(installedProject, '.lpkg', 'manifest.json')), 'installed: pkg install (native libexec): missing .lpkg/manifest.json');
+  assert.ok(existsSync(join(installedProject, 'lpkg.lock')), 'installed: pkg install (native libexec): missing lpkg.lock');
 
   // MISSING layout: `l` alone, with no sibling lpkg to execute.
   const stage3 = join(work, 'stage3');
@@ -109,6 +155,14 @@ try {
   result = run(join(stage3, 'l'), ['eval', join(stage3, 'demo.lnix')], { cwd: stage3 });
   assert.equal(result.status, 74, `missing: eval demo.lnix: expected exit 74, got ${result.status}\n${result.stderr}`);
   assert.match(result.stderr.toString(), /cannot find lnix\.lbc/, 'missing: eval demo.lnix stderr');
+  checks++;
+
+  const missingProject = join(work, 'missing-project');
+  writeMinimalProject(missingProject);
+  result = run(join(stage3, 'l'), ['pkg', 'install'], { cwd: missingProject });
+  assert.equal(result.status, 74, `missing: pkg install: expected exit 74, got ${result.status}\n${result.stderr}`);
+  assert.match(result.stderr.toString(), /cannot execute/, 'missing: pkg install stderr');
+  assert.ok(!existsSync(join(missingProject, '.lpkg', 'manifest.json')), 'missing: pkg install: manifest should not be created');
   checks++;
 
   console.log(`modes: ${checks} checks passed`);

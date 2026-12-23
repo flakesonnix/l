@@ -1,3 +1,4 @@
+#define _POSIX_C_SOURCE 200809L
 #include "../bootstrap/stage0/l.h"
 
 #include <errno.h>
@@ -15,6 +16,7 @@ int __real_ferror(FILE *);
 int __real_fclose(FILE *);
 int __real_stat(const char *, struct stat *);
 ssize_t __real_readlink(const char *, char *, size_t);
+pid_t __real_fork(void);
 FILE *__real_tmpfile(void);
 size_t __real_fwrite(const void *, size_t, size_t, FILE *);
 static bool fail_allocation;
@@ -77,6 +79,12 @@ int __wrap_stat(const char *path, struct stat *info) {
 ssize_t __wrap_readlink(const char *path, char *buf, size_t size) {
     if (fail_readlink) return -1;
     return __real_readlink(path, buf, size);
+}
+
+static bool fail_fork;
+pid_t __wrap_fork(void) {
+    if (fail_fork) return -1;
+    return __real_fork();
 }
 FILE *__wrap_tmpfile(void) {
     if (fail_tmpfile) return NULL;
@@ -339,6 +347,27 @@ static void pkg_readlink_failure(Context *ctx) {
     if (l_main(2, (char *[]){"l", "pkg"}) != 74) exit(1);
     fail_readlink = 0;
 }
+static void pkg_native_calloc_failure(Context *ctx) {
+    (void)ctx;
+    fail_allocation = true;
+    if (l_main(3, (char *[]){"l", "pkg", "install"}) != 74) exit(1);
+    fail_allocation = false;
+}
+static void pkg_native_exec_failure(Context *ctx) {
+    (void)ctx;
+    char self[4096];
+    ssize_t length = __real_readlink("/proc/self/exe", self, sizeof(self) - 1);
+    if (length <= 0) exit(1);
+    self[length] = '\0';
+    if (unlink(self)) exit(1);
+    if (l_main(3, (char *[]){"l", "pkg", "install"}) != 74) exit(1);
+}
+static void pkg_fork_failure(Context *ctx) {
+    (void)ctx;
+    fail_fork = true;
+    if (l_main(3, (char *[]){"l", "pkg", "install"}) != 74) exit(1);
+    fail_fork = false;
+}
 static void eval_readlink_failure(Context *ctx) {
     (void)ctx;
     put_file("build/faults-eval.lnix", "1\n");
@@ -586,7 +615,7 @@ int main(void) {
         check(input_eof_budget, 0);
     }
     check(output_stat_failure, 0); check(manifest_stat_failure, 0); check(source_stat_failure, 0);
-    check(pkg_readlink_failure, 0);
+    check(pkg_readlink_failure, 0); check(pkg_native_calloc_failure, 0);
     check(eval_readlink_failure, 0); check(eval_tmpfile_failure, 0); check(eval_fwrite_failure, 0);
     check(bad_expr_analyze, 65); check(bad_stmt_analyze, 65);
     check(bad_expr_lower, 65); check(bad_stmt_lower, 65); check(low_literal, 65);
@@ -598,10 +627,12 @@ int main(void) {
     check(io_read_failure, 70); check(io_byte_flush_failure, 70); check(io_string_write_failure, 70);
     check(io_error_flush_failure, 70); check(io_error_write_failure, 70);
     check(io_reported_write_failure, 70); check(io_reported_read_failure, 70); check(io_empty_flush_failure, 70);
+    check(pkg_fork_failure, 0);
     char *args[] = {"l", "check", "examples/answer.l", NULL};
     fail_allocation = true;
     if (l_main(3, args) != 71) return 1;
     ++cases;
+    check(pkg_native_exec_failure, 0);
     remove("build/fault-input"); remove("build/fault-output.lbc");
     printf("fault injection: %u cases passed\n", cases);
     return 0;

@@ -1184,10 +1184,31 @@ The experimental compiler from #64 uses private `l.compiler.provisional.*`
 modules in [`provisional/`](provisional/) for the lexer, expression parser and
 module headers. Its compiler drivers do not consume the #63 binding checker's
 ASTs. They parse and check the original `fn`/`let`/`type` input and emit **1.10
-bytecode** for Stage 0's existing verifier and VM. The host trailer is emitted
-empty; general host externs are not yet supported by the Stage 1 compiler.
-They do not accept #62/#63
+bytecode** for Stage 0's existing verifier and VM. The host trailer is real:
+`compiler.l` records each host extern (name, result type and parameter types,
+up to 256 hosts, duplicate linked names rejected), lowers it to a wrapper
+emitting `host.call` (37), and `compiler_main.l` writes the trailer from that
+table via `host_length`/`host_at` (the project driver shares the same
+`emit_bytecode` path). The count is zero only when the program declares no
+hosts. General host externs are supported: any other *public* extern that is
+not one of the four exact `std.io` signatures is classified as a host
+(`intrinsics.l`), resolved with typed result/parameter annotations, and
+compiled to `host.call` instead of an intrinsic opcode — the four `std.io`
+signatures stay intrinsics and never fall through to the host path, and a
+non-public extern is invalid. At runtime such a host still needs an embedder
+binding under its linked name; with none bound it traps 70 ("unbound host
+function"), as under Stage 0. They do not accept #62/#63
 separate signatures, whitespace application or name-first `record` declarations.
+
+Host linked names (`retain_host_name` in `compiler.l`) are component-joined
+with `::`. The single-file (stdin) driver has no package, so it emits the
+module-qualified name only (`<module>::<name>`, e.g. `app::main::host_add`);
+such hosts bind only against embedders using that exact name. In project
+mode the intended form is Stage 0's `<package>::<module>::<name>`, but the
+package qualifier is approximated: `stdlib` for `std.*` modules, otherwise
+the first module component. That matches Stage 0 when the manifest package
+equals that component (the current fixtures) and for `std.*`, and diverges
+otherwise pending a package-carrying transport extension.
 
 The stdin driver accepts one module without imports. Its entry point is
 `pub let main = fn(): int => ...;`. Calls use `f(a, b)`, evaluate arguments
@@ -1295,7 +1316,11 @@ generates the manifest from an L package file.
 
 Register [`stdlib/stage1/`](../../stdlib/stage1/) under `std` and explicitly
 import `std.io`. Only its four exact public extern signatures provide
-[stream intrinsics](../../README.md#standard-stream-io); there is no general FFI.
+[stream intrinsics](../../README.md#standard-stream-io) (opcodes 33–36, never
+host calls). Other public externs are general hosts, not intrinsics: they
+compile to `host.call` (37) against the serialized trailer above and require
+a matching embedder binding at runtime — there is still no `dlsym`/dynamic
+symbol lookup available to L programs.
 An unannotated discard binding such as `let _ = io::write_string("hello"); in 0`
 evaluates the void call without introducing a variable. See the
 [echo example](../../examples/new_project/echo.l) and [CLI filters](../../examples/cli/).
