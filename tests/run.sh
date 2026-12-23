@@ -517,11 +517,54 @@ int main(){
 '
 } >"$work/fsjoin.l"
 status 42 "$compiler" run "$work/fsjoin.l" --manifest "$work/fs-package.json"
+
+# CLI std.git git_fetch/git_verify path-length caps (`l run` only):
+# 50 + result, where git_fetch returns -1 and git_verify returns 0 on
+# any cli_path failure, before any git spawn.
+cat >"$work/gitdest.l" <<'EOF'
+module gitdest;
+import std.git as git;
+import std.env as env;
+int main(){return 50 + git::git_fetch(env::env_arg(1), env::env_arg(2), env::env_arg(3));}
+EOF
+long_dest=$(head -c 2000 /dev/zero | tr '\0' 'x')
+rev40=$(head -c 40 /dev/zero | tr '\0' 'a')
+status 49 "$compiler" run "$work/gitdest.l" --manifest "$work/fs-package.json" -- "https://example.com/x.git" "$rev40" "$long_dest"
+long_rev=$(head -c 100 /dev/zero | tr '\0' 'a')
+status 49 "$compiler" run "$work/gitdest.l" --manifest "$work/fs-package.json" -- "https://example.com/x.git" "$long_rev" "$work/gitdest-dest"
+cat >"$work/gitverify.l" <<'EOF'
+module gitverify;
+import std.git as git;
+import std.env as env;
+int main(){return 50 + git::git_verify(env::env_arg(1), env::env_arg(2));}
+EOF
+status 50 "$compiler" run "$work/gitverify.l" --manifest "$work/fs-package.json" -- "$long_dest" "$rev40"
+status 50 "$compiler" run "$work/gitverify.l" --manifest "$work/fs-package.json" -- "$work/gitverify-bare" "$long_rev"
+status 50 "$compiler" run "$work/gitverify.l" --manifest "$work/fs-package.json" -- "build" "xyz"
+long_url=$(head -c 2000 /dev/zero | tr '\0' 'x')
+status 49 "$compiler" run "$work/gitdest.l" --manifest "$work/fs-package.json" -- "$long_url" "$rev40" "build/x"
+rev40_g=$(head -c 40 /dev/zero | tr '\0' 'g')
+status 49 "$compiler" run "$work/gitdest.l" --manifest "$work/fs-package.json" -- "https://example.com/x.git" "$rev40_g" "build/x"
+rev40_dash=$(head -c 40 /dev/zero | tr '\0' '-')
+status 50 "$compiler" run "$work/gitverify.l" --manifest "$work/fs-package.json" -- "build" "$rev40_dash"
+rev40_A=$(head -c 40 /dev/zero | tr '\0' 'A')
+status 50 "$compiler" run "$work/gitverify.l" --manifest "$work/fs-package.json" -- "build" "$rev40_A"
+status 50 "$compiler" run "$work/gitverify.l" --manifest "$work/fs-package.json" -- "build" "$rev40_g"
+cat >"$work/gitmat.l" <<'EOF'
+module gitmat;
+import std.git as git;
+import std.env as env;
+int main(){return 50 + git::git_materialize(env::env_arg(1), env::env_arg(2), env::env_arg(3));}
+EOF
+status 49 "$compiler" run "$work/gitmat.l" --manifest "$work/fs-package.json" -- "$long_dest" "$rev40" "$work/gitmat-dest"
+status 49 "$compiler" run "$work/gitmat.l" --manifest "$work/fs-package.json" -- "$work/gitmat-bare" "$long_rev" "$work/gitmat-dest"
+status 49 "$compiler" run "$work/gitmat.l" --manifest "$work/fs-package.json" -- "$work/gitmat-bare" "$rev40" "$long_dest"
+status 49 "$compiler" run "$work/gitmat.l" --manifest "$work/fs-package.json" -- "$work/gitmat-bare" "xyz" "$work/gitmat-dest"
 mkdir -p "$work/fakebin"
 cp "$compiler" "$work/fakebin/l"
 printf '#!/bin/sh\nkill -SEGV $$\n' >"$work/fakebin/lpkg"
 chmod +x "$work/fakebin/lpkg"
-status 74 sh -c 'cd "$1" && exec "$2" pkg add ../lib' sh "$root" "$work/fakebin/l"
+status 139 sh -c 'cd "$1" && exec "$2" pkg add ../lib' sh "$root" "$work/fakebin/l"
 
 cat >"$work/httpnul.l" <<'EOF'
 module httpnul;
@@ -552,8 +595,12 @@ route_expect() {
 }
 if [ -e "$(dirname "$compiler")/lpkg" ]; then want_root=65; else want_root=74; fi
 status "$want_root" sh -c 'cd "$1" && exec "$2" pkg add ../lib' sh "$root" "$compiler"
+# --range (no name): arg[0]=='-' and not --git, so native routing is false
+# and the Node sibling handles it (64 unknown-option; 74 if sibling absent).
+if [ -e "$(dirname "$compiler")/lpkg" ]; then want=64; else want=74; fi
+status "$want" sh -c 'cd "$1" && exec "$2" pkg add --range ^1.0.0' sh "$root" "$compiler"
 route_expect 'add ../lib'
-route_expect 'add --git https://example.com/x.git --rev 0000000000000000000000000000000000000000'
+status 65 sh -c 'cd "$1" && exec "$2" pkg add --git https://example.com/x.git --rev 0000000000000000000000000000000000000000' sh "$work/routeproj" "$compiler"
 route_expect 'add a/b'
 mkdir -p "$root/build/coverage-installed/bin" "$root/build/coverage-installed/libexec/lpkg" "$root/src"
 cp "$compiler" "$root/build/coverage-installed/bin/l"

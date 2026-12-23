@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import {
   chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync,
-  readdirSync, rmSync, symlinkSync, writeFileSync,
+  readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import { join, resolve } from 'node:path';
 
@@ -83,8 +83,8 @@ try {
   result = succeed(run(join(stage, 'l'), ['eval', join(stage, 'demo.lnix')], { cwd: stage }), 'dev: eval demo.lnix');
   assert.equal(result.stdout.toString(), '{"name":"demo","n":-42,"on":true}\n', 'dev: eval demo.lnix stdout');
 
-  // Native routing: `install` goes to lpkg-native.lbc beside `l`; path-form
-  // and `--git` `add` fall through to the Node lpkg sibling.
+  // Native routing: `install`/`tree` and name-form/`--git` `add` go to
+  // lpkg-native.lbc beside `l`; path-form `add` falls through to Node.
   const devProject = join(work, 'dev-project');
   writeMinimalProject(devProject);
   result = succeed(run(join(stage, 'l'), ['pkg', 'install'], { cwd: devProject }), 'dev: pkg install (native)');
@@ -98,13 +98,27 @@ try {
   assert.match(result.stderr.toString(), /lpkg:/, 'dev: pkg add ../lib (Node) stderr');
   assert.match(result.stderr.toString(), /ENOENT/, 'dev: pkg add ../lib (Node) stderr (Node fs error)');
 
+  // `--git` add routes native: local.l writes the git record into lpkg.l
+  // first, then installs; the real git fetch to example.com fails (65), so
+  // no manifest is required -- the record in lpkg.l proves native routing.
   const devGitProject = join(work, 'dev-git-project');
   writeMinimalProject(devGitProject);
   result = run(join(stage, 'l'), ['pkg', 'add', '--git', 'https://example.com/x.git', '--rev', '0000000000000000000000000000000000000000'], { cwd: devGitProject });
-  expectStatus(result, 65, 'dev: pkg add --git https://example.com/x.git (Node)');
-  assert.match(result.stderr.toString(), /lpkg:/, 'dev: pkg add --git https://example.com/x.git (Node) stderr');
-  assert.ok(!existsSync(join(devGitProject, '.lpkg', 'manifest.json')), 'dev: pkg add --git https://example.com/x.git (Node): native manifest must not be written');
-  assert.ok(!existsSync(join(devGitProject, 'lpkg.lock')), 'dev: pkg add --git https://example.com/x.git (Node): lpkg.lock must not be written');
+  expectStatus(result, 65, 'dev: pkg add --git https://example.com/x.git (native)');
+  assert.match(result.stderr.toString(), /lpkg:/, 'dev: pkg add --git https://example.com/x.git (native) stderr');
+  const devGitManifest = readFileSync(join(devGitProject, 'lpkg.l'), 'utf8');
+  assert.match(devGitManifest, /git = "https:\/\/example\.com\/x\.git"/, 'dev: pkg add --git (native): lpkg.l contains git record');
+  checks++;
+  assert.match(devGitManifest, /rev = "0000000000000000000000000000000000000000"/, 'dev: pkg add --git (native): lpkg.l contains rev record');
+  checks++;
+
+  // tree routes native: lock created by a native install, then `pkg tree`.
+  const devTreeProject = join(work, 'dev-tree-project');
+  writeMinimalProject(devTreeProject);
+  result = succeed(run(join(stage, 'l'), ['pkg', 'install'], { cwd: devTreeProject }), 'dev: pkg install for tree (native)');
+  result = succeed(run(join(stage, 'l'), ['pkg', 'tree'], { cwd: devTreeProject }), 'dev: pkg tree (native)');
+  assert.match(result.stdout.toString(), /^demo(\n|$)/, 'dev: pkg tree (native) stdout contains root name');
+  checks++;
 
   // INSTALLED layout: `l` in bin/, a `node` wrapper for lpkg in bin/, and the
   // adapter sources plus VERSION under libexec/lpkg/.

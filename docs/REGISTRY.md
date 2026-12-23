@@ -3,7 +3,9 @@
 Status: implemented. The registry client lives in the pure-L installer
 (`bootstrap/lpkg/local.l`); the network primitive is the `std.http`
 host (`stdlib/http.l`, CLI binding in `bootstrap/stage0/main.c`,
-`cli_http_get_file`), used by `l run` only. See
+`cli_http_get_file`), used by `l run` only. Pinned Git sources
+(Phase 3.5) live in the same installer, over the `std.git` hosts
+(`stdlib/git.l`; see [Git sources](#git-sources) below). See
 [CLI bindings](BYTECODE.md#cli-bindings-l-run) for the host table and
 [PHASE2.md](PHASE2.md) WS6 for programme status.
 
@@ -118,7 +120,9 @@ made. Resolution comes from the existing lock plus the caches (the
 project `.lpkg/cache/<sha256>` tree and/or the global
 content-addressed cache), so a locked project with a warm cache
 installs without network access. A missing lock/cache entry is an
-install failure, not a silent network fallback.
+install failure, not a silent network fallback. For Git dependencies
+the same rule applies via the locked `{git, rev}` origin and the
+cache key below (see [Git sources](#git-sources)).
 
 ## HTTP host (`http_get_file`)
 
@@ -229,6 +233,72 @@ The base URL is used verbatim as `<registry>/<name>` (metadata) and
 project mix packages from different registries; `registry.lnix` sets
 the default for the whole project.
 
+## Git sources
+
+Phase 3.5 adds pinned Git dependencies to the pure-L installer, with a
+pin model identical to the Node adapter's (`bootstrap/lpkg/git.mjs`):
+
+- **Form.** A dependency item is a record
+  `{git = "<url>"; rev = "<rev>";}`. `rev` is required — a missing rev
+  fails (65, `git dependency requires rev`). An optional
+  `path = "."` (the checkout root) is accepted; any other `path` fails
+  (65, `git subdir not supported`). An optional `range` is checked
+  against the package's `pkg_version` as for other dependency kinds.
+  `lpkg add --git <url> --rev <rev> [--range <range>]` (no positional
+  name) appends such a record to `lpkg.l`, then proceeds as install.
+- **Rev.** Exactly 40 lowercase hex digits (`0-9a-f`) — a full commit
+  ID, never a branch, tag or abbreviation. Enforced both in `local.l`
+  (`valid_rev_str`, else 65 `invalid git rev`) and again in the
+  `std.git` hosts.
+- **URL policy.** Enforced by the `git_fetch` host, not by `local.l`:
+  public `https://` only, no credentials in the URL authority, and no
+  syntactically local/private host (`localhost`/`*.localhost`,
+  `*.local`, `::1`, `127.*`, `10.*`, `192.168.*`, `172.16.*`–`172.31.*`)
+  — see [Git hosts](BYTECODE.md#cli-bindings-l-run) in BYTECODE.md.
+- **Cache key.** `S = sha256hex(url + "\0" + rev)` over the URL bytes,
+  a NUL byte, then the rev bytes — the Node adapter's key derivation
+  (`git.mjs`), so a given url/rev maps to the same key in both
+  installers. The extracted package tree lives at the global entry
+  `<cache>/<S>` (same cache-directory precedence as registry bundles,
+  above) and the project entry `.lpkg/cache/<S>`; the project entry
+  is the package directory for resolution, and transitive relative
+  dependencies resolve against it.
+- **Fetch and materialize (online).** On a cache miss the installer
+  calls `git_fetch(url, rev, <cache>/.bare-tmp)`, which creates a bare
+  repo holding exactly `rev` at `refs/lpkg/pinned` and verifies the
+  pin (`refs/lpkg/pinned^{commit}` equals `rev`), then
+  `git_materialize(bare, rev, <cache>/.tmp-extract)`, which
+  prevalidates the tree with `git ls-tree` (regular `100644`/`100755`
+  blobs only, at most 65535 bytes per file, 1024 entries and 4 MiB
+  total, no absolute/empty/`.`/`..`/`.git`/backslash path components,
+  root `lpkg.l` required — see BYTECODE.md) before checking it out.
+  The temp extract is renamed onto `<cache>/<S>` (a rename failure is
+  65, `cannot install cache entry: <S>`; if `<S>` appeared in the
+  meantime the temp tree is left behind and the existing entry is
+  used) and copied to `.lpkg/cache/<S>`. Fetch/materialize failures
+  are 65 naming the URL. The fixed temp names (`.bare-tmp`,
+  `.tmp-extract` under the global cache) make this single-threaded:
+  stale trees from prior runs are overwritten per entry.
+- **Cache hits.** A present `.lpkg/cache/<S>` directory is used
+  directly; otherwise a present global `<cache>/<S>` is copied to the
+  project cache. (Fetching verifies the pin, above; a cache hit is
+  trusted by key — the key binds the exact url+rev that populated it.)
+- **Lock.** A Git package's lock origin is `{git = "<url>"; rev =
+  "<rev>"; path = ".";}` — field order `git`, `rev`, `path`, with
+  `path = "."` for a package at the root of the pinned checkout (a
+  subpath for a relative dependency inside such a checkout) — and its
+  lock edges are `{git; rev; package}`. This is the Node v1 lock shape
+  (`origin` spreads the pin `{git, rev}` and adds `path`), so locks
+  are interchangeable between the installers. The lock `sha256` is
+  the usual per-package source hash over the materialized tree.
+  There is one rev per dependency (single-version; no multi-version
+  coexistence, as elsewhere).
+- **Offline.** `--offline` never fetches: resolution comes from the
+  lock plus the caches. The locked `{git, rev}` origin recomputes
+  `S`, and the cached tree (project `.lpkg/cache/<S>`, else global
+  `<cache>/<S>` copied across) is used; a missing entry fails (65,
+  `package not cached (offline): <name>`), with no network fallback.
+
 ## Security model
 
 - **Integrity anchor = hashes, not transport — with an http limit.**
@@ -247,6 +317,14 @@ the default for the whole project.
   it provides no confidentiality (bundle contents and metadata are
   visible on the wire) and no registry authentication. Signing
   metadata is future work (see [Non-goals](#non-goals)).
+- **Git pins:** a fetched rev is verified exactly
+  (`refs/lpkg/pinned^{commit}` equals the 40-hex `rev`) before
+  materialization, only public `https://` URLs without credentials
+  are fetched, and the pinned tree is `ls-tree`-prevalidated (above)
+  before checkout — no shell, no hooks, no submodule checkout
+  (`--no-recurse-submodules`). The cache is local trusted state keyed
+  by `sha256(url\0rev)`; do not build offline from an untrusted copy
+  of it.
 - **Extraction safety:** bundle entry names with a leading `/` or any
   `..` component are rejected, and only regular files are written.
 - **Preflight, not a sandbox:** as with local packages, path checks
@@ -265,6 +343,7 @@ the default for the whole project.
   rests on the recorded hashes above. (Later.)
 - **Publishing:** no upload/publish command; registries here are
   read-only `GET` endpoints. (Later.)
-- **Git dependencies in `local.l`:** still rejected by the pure-L
-  installer (later); registry, local path and range dependencies are
-  the supported forms.
+- **Git dependency forms:** pinned `{git, rev}` records at the
+  checkout root are supported (see [Git sources](#git-sources));
+  a git record naming a subdirectory (`path` other than `"."`) is
+  rejected (65).

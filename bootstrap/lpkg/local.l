@@ -4,12 +4,14 @@
 //   l run build/local.lbc -- init
 //   l run build/local.lbc -- install
 //   l run build/local.lbc -- check
-// The program scans its arguments for the first init|install|check token;
-// init takes an optional following directory (default "."). No command is
-// a usage error (64); every other failure is 65 with "lpkg: ..." on stderr.
+//   l run build/local.lbc -- tree
+// The program scans its arguments for the first init|install|check|add|tree
+// token; init takes an optional following directory (default "."). No
+// command is a usage error (64); every other failure is 65 with
+// "lpkg: ..." on stderr. tree reads lpkg.lock directly (no resolution).
 //
 // install/check resolve the lpkg.l graph BFS from the current directory
-// (local path dependencies only; git records are rejected), validate
+// (local path, registry and pinned git dependencies), validate
 // duplicate names/prefixes and cycles, and compute the Node-compatible
 // per-package source SHA-256 (domain "lpkg-source-hash-v1\0", files sorted
 // by relative path, u32be-framed). install additionally writes
@@ -100,6 +102,32 @@
 // registry record to lpkg.l (atomic tmp ".lpkg-tmp-lpkg" + rename),
 // then proceeds as install.
 //
+// Git dependencies: dependency items may be records
+// {git = "..."; rev = "...";} (rev required) with optional
+// path = "." and optional range checked against pkg_version like
+// other deps. A missing rev is 65 "lpkg: git dependency requires rev";
+// a path other than "." is 65 "lpkg: git subdir not supported".
+// Resolution mirrors the registry cache flow with cache key
+// S = sha256hex(url + "\0" + rev): the global entry <cache>/<S> and
+// the local entry .lpkg/cache/<S> (the package directory; transitive
+// relative deps resolve against it) are used when present. Online,
+// std.git git_fetch/git_materialize populate the fixed-name temp
+// dirs <cache>/.bare-tmp and <cache>/.tmp-extract (single-threaded;
+// stale trees are overwritten per entry), the extract is renamed
+// onto <cache>/<S> (rename failure is 65 "lpkg: cannot install cache
+// entry: <S>"; if <S> appeared in the meantime the tmp tree is left
+// behind and the existing entry is used), then copied locally.
+// Fetch/materialize failures are 65 naming the url. --offline
+// resolves from the caches via the locked git origin (lock git+rev
+// recompute S), else 65 "lpkg: package not cached (offline): <name>".
+// Lock origin for git packages is {git; rev; path} in that order
+// (path "." for the root of the checkout, a subpath for relative
+// deps inside it) and git lock edges are {git; rev; package}; lock
+// sha256 is the usual source hash over the materialized tree.
+// `add --git URL --rev REV` (no positional name) appends a git
+// record, then proceeds as install. Limits: one rev per dep
+// (single-version), fixed bare-tmp name implies single-threaded use.
+//
 // Global cache precedence: $L_CACHE_DIR, else $XDG_CACHE_HOME/lpkg,
 // else $HOME/.cache/lpkg (via std.env env_getenv).
 //
@@ -120,6 +148,7 @@ import std.strings as strings;
 import std.env as env;
 import std.hash as hash;
 import std.http as http;
+import std.git as git;
 
 const int max_packages = 64;
 const int max_edges = 512;
@@ -164,6 +193,11 @@ static int pkg_canon_len[max_packages];
 static int pkgver_start[max_packages];
 static int pkgver_len[max_packages];
 static int pkgver_has[max_packages];
+static int pkg_git_start[max_packages];
+static int pkg_git_len[max_packages];
+static int pkg_rev_start[max_packages];
+static int pkg_rev_len[max_packages];
+static int pkg_git_has[max_packages];
 
 static int edge_from[max_edges];
 static int edge_to[max_edges];
@@ -172,6 +206,10 @@ static int edge_path_len[max_edges];
 static int edge_range_start[max_edges];
 static int edge_range_len[max_edges];
 static int edge_range_has[max_edges];
+static int edge_git_start[max_edges];
+static int edge_git_len[max_edges];
+static int edge_rev_start[max_edges];
+static int edge_rev_len[max_edges];
 
 static int range_check_target[max_edges];
 static int range_check_start[max_edges];
@@ -208,6 +246,19 @@ static int cur_dep_name_raw_ok[max_edges];
 static int cur_dep_reg_raw_start[max_edges];
 static int cur_dep_reg_raw_len[max_edges];
 static int cur_dep_reg_raw_ok[max_edges];
+static int cur_dep_has_path[max_edges];
+static int cur_dep_git_start[max_edges];
+static int cur_dep_git_len[max_edges];
+static int cur_dep_rev_start[max_edges];
+static int cur_dep_rev_len[max_edges];
+static int cur_dep_has_git[max_edges];
+static int cur_dep_has_rev_arr[max_edges];
+static int cur_dep_git_raw_start[max_edges];
+static int cur_dep_git_raw_len[max_edges];
+static int cur_dep_git_raw_ok[max_edges];
+static int cur_dep_rev_raw_start[max_edges];
+static int cur_dep_rev_raw_len[max_edges];
+static int cur_dep_rev_raw_ok[max_edges];
 static int cur_url_start = 0;
 static int cur_url_len = 0;
 static int cur_has_url = 0;
@@ -247,6 +298,18 @@ static int lock_sha_arr_start[max_lock_pkgs];
 static int lock_sha_arr_len[max_lock_pkgs];
 static int lock_origin_start_arr[max_lock_pkgs];
 static int lock_origin_len_arr[max_lock_pkgs];
+static int lock_kind_arr[max_lock_pkgs];
+static int lock_git_start_arr[max_lock_pkgs];
+static int lock_git_len_arr[max_lock_pkgs];
+static int lock_rev_start_arr[max_lock_pkgs];
+static int lock_rev_len_arr[max_lock_pkgs];
+static int lock_root_start = 0;
+static int lock_root_len = 0;
+static int lock_edge_count = 0;
+static int lock_edge_from[max_edges];
+static int lock_edge_pkg_start[max_edges];
+static int lock_edge_pkg_len[max_edges];
+static int tree_path[256];
 static string reg_sel_sha_str = "";
 static string reg_dest_str = "";
 static int def_range_start = 0;
@@ -910,6 +973,18 @@ bool parse_manifest() {
                 int dep_reg_raw_start = 0;
                 int dep_reg_raw_len = 0;
                 int dep_reg_raw_ok = 0;
+                int dep_git_start = 0;
+                int dep_git_len = 0;
+                int dep_has_git = 0;
+                int dep_rev_start = 0;
+                int dep_rev_len = 0;
+                int dep_has_rev = 0;
+                int dep_git_raw_start = 0;
+                int dep_git_raw_len = 0;
+                int dep_git_raw_ok = 0;
+                int dep_rev_raw_start = 0;
+                int dep_rev_raw_len = 0;
+                int dep_rev_raw_ok = 0;
                 if (peek_byte() == 123) {
                     pos++;
                     while (true) {
@@ -929,7 +1004,9 @@ bool parse_manifest() {
                         bool is_range = buf_slice_eq(fn_start, fn_len, "range");
                         bool is_name = buf_slice_eq(fn_start, fn_len, "name");
                         bool is_reg = buf_slice_eq(fn_start, fn_len, "registry");
-                        if (!is_path && !is_range && !is_name && !is_reg) {
+                        bool is_git = buf_slice_eq(fn_start, fn_len, "git");
+                        bool is_rev = buf_slice_eq(fn_start, fn_len, "rev");
+                        if (!is_path && !is_range && !is_name && !is_reg && !is_git && !is_rev) {
                             parse_err = 20;
                             return false;
                         }
@@ -946,6 +1023,14 @@ bool parse_manifest() {
                             return false;
                         }
                         if (is_reg && dep_has_reg != 0) {
+                            parse_err = 5;
+                            return false;
+                        }
+                        if (is_git && dep_has_git != 0) {
+                            parse_err = 5;
+                            return false;
+                        }
+                        if (is_rev && dep_has_rev != 0) {
                             parse_err = 5;
                             return false;
                         }
@@ -979,6 +1064,20 @@ bool parse_manifest() {
                             dep_reg_raw_start = str_raw_start;
                             dep_reg_raw_len = str_raw_len;
                             dep_reg_raw_ok = str_raw_simple;
+                        } else if (is_git) {
+                            dep_git_start = str_start;
+                            dep_git_len = str_len;
+                            dep_has_git = 1;
+                            dep_git_raw_start = str_raw_start;
+                            dep_git_raw_len = str_raw_len;
+                            dep_git_raw_ok = str_raw_simple;
+                        } else if (is_rev) {
+                            dep_rev_start = str_start;
+                            dep_rev_len = str_len;
+                            dep_has_rev = 1;
+                            dep_rev_raw_start = str_raw_start;
+                            dep_rev_raw_len = str_raw_len;
+                            dep_rev_raw_ok = str_raw_simple;
                         } else {
                             dep_range_start = str_start;
                             dep_range_len = str_len;
@@ -991,11 +1090,30 @@ bool parse_manifest() {
                         }
                         pos++;
                     }
+                    if (dep_has_git != 0) {
+                        if (dep_has_name != 0 || dep_has_reg != 0) {
+                            parse_err = 18;
+                            return false;
+                        }
+                        if (dep_has_rev == 0) {
+                            parse_err = 22;
+                            return false;
+                        }
+                        if (dep_has_path != 0 &&
+                            !(dep_path_len == 1 && int(arena[dep_path_start]) == 46)) {
+                            parse_err = 23;
+                            return false;
+                        }
+                        dep_kind = 2;
+                    } else if (dep_has_rev != 0) {
+                        parse_err = 18;
+                        return false;
+                    }
                     if (dep_has_path != 0 && dep_has_name != 0) {
                         parse_err = 18;
                         return false;
                     }
-                    if (dep_has_path == 0 && dep_has_name == 0) {
+                    if (dep_has_path == 0 && dep_has_name == 0 && dep_has_git == 0) {
                         parse_err = 18;
                         return false;
                     }
@@ -1036,6 +1154,19 @@ bool parse_manifest() {
                 cur_dep_reg_raw_start[cur_dep_count] = dep_reg_raw_start;
                 cur_dep_reg_raw_len[cur_dep_count] = dep_reg_raw_len;
                 cur_dep_reg_raw_ok[cur_dep_count] = dep_reg_raw_ok;
+                cur_dep_has_path[cur_dep_count] = dep_has_path;
+                cur_dep_git_start[cur_dep_count] = dep_git_start;
+                cur_dep_git_len[cur_dep_count] = dep_git_len;
+                cur_dep_rev_start[cur_dep_count] = dep_rev_start;
+                cur_dep_rev_len[cur_dep_count] = dep_rev_len;
+                cur_dep_has_git[cur_dep_count] = dep_has_git;
+                cur_dep_has_rev_arr[cur_dep_count] = dep_has_rev;
+                cur_dep_git_raw_start[cur_dep_count] = dep_git_raw_start;
+                cur_dep_git_raw_len[cur_dep_count] = dep_git_raw_len;
+                cur_dep_git_raw_ok[cur_dep_count] = dep_git_raw_ok;
+                cur_dep_rev_raw_start[cur_dep_count] = dep_rev_raw_start;
+                cur_dep_rev_raw_len[cur_dep_count] = dep_rev_raw_len;
+                cur_dep_rev_raw_ok[cur_dep_count] = dep_rev_raw_ok;
                 cur_dep_count++;
                 if (!skip_space()) return false;
                 int dc = peek_byte();
@@ -1287,7 +1418,9 @@ bool read_file_to_buf(string path) {
 }
 
 int report_parse_error() {
-    if (parse_err == 20) return error65("git dependencies are not supported by the local installer yet");
+    if (parse_err == 20) return error65("unknown field in package manifest dependency");
+    if (parse_err == 22) return error65("git dependency requires rev");
+    if (parse_err == 23) return error65("git subdir not supported");
     if (parse_err == 2) return error65("unterminated string in package manifest");
     if (parse_err == 3) return error65("invalid string escape in package manifest");
     if (parse_err == 4) return error65("invalid integer in package manifest");
@@ -2029,6 +2162,14 @@ int copy_text_slice_to_arena(string s, int start, int len) {
     return base;
 }
 
+bool text_slice_eq_str(string content, int start, int len, string s) {
+    if (len != s.length) return false;
+    for (int i = 0; i < len; i++) {
+        if (int(content[start + i]) != int(s[i])) return false;
+    }
+    return true;
+}
+
 bool arena_eq_text(int a_start, int a_len, string s, int start, int len) {
     if (a_len != len) return false;
     for (int k = 0; k < len; k++) {
@@ -2082,12 +2223,17 @@ bool load_registry_url() {
 
 // Lock mode: extract per-package name, origin.path and sha256 as
 // offsets into lock_content (read via fs_read_at); values are host
-// strings via strings::str_slice(lock_content, start, len).
+// strings via strings::str_slice(lock_content, start, len). Also
+// captures the root name and per-package dependency edges (the target
+// package name slice of each {path|git|rev; package} record) for tree.
 bool load_lock() {
     if (lock_loaded != 0) return lock_has != 0;
     lock_loaded = 1;
     lock_has = 0;
     lock_count = 0;
+    lock_edge_count = 0;
+    lock_root_start = 0;
+    lock_root_len = 0;
     if (fs::fs_exists("lpkg.lock") != 1) return false;
     lock_content = fs::fs_read_at("lpkg.lock", 0, 65535);
     if (lock_content.length == 0) return false;
@@ -2117,6 +2263,8 @@ bool load_lock() {
             if (!t_skip_space()) return false;
             if (t_peek_byte() != 34) return false;
             if (!t_parse_string_raw()) return false;
+            lock_root_start = t_str_start;
+            lock_root_len = t_str_len;
         } else if (t_slice_eq(fn_start, fn_len, "packages")) {
             if (!t_skip_space()) return false;
             if (t_peek_byte() != 91) return false;
@@ -2135,6 +2283,11 @@ bool load_lock() {
                 int po_l = 0;
                 int psh_s = 0;
                 int psh_l = 0;
+                int pg_s = 0;
+                int pg_l = 0;
+                int pg_has = 0;
+                int prev_s = 0;
+                int prev_l = 0;
                 if (lock_count >= max_lock_pkgs) return false;
                 while (true) {
                     if (!t_skip_space()) return false;
@@ -2173,6 +2326,15 @@ bool load_lock() {
                                 po_s = t_str_start;
                                 po_l = t_str_len;
                             }
+                            if (t_slice_eq(of_start, of_len, "git")) {
+                                pg_s = t_str_start;
+                                pg_l = t_str_len;
+                                pg_has = 1;
+                            }
+                            if (t_slice_eq(of_start, of_len, "rev")) {
+                                prev_s = t_str_start;
+                                prev_l = t_str_len;
+                            }
                             if (!t_skip_space()) return false;
                             if (t_peek_byte() != 59) return false;
                             t_pos++;
@@ -2192,6 +2354,66 @@ bool load_lock() {
                             psh_s = t_str_start;
                             psh_l = t_str_len;
                         }
+                    } else if (t_slice_eq(pf_start, pf_len, "dependencies")) {
+                        if (!t_skip_space()) return false;
+                        if (t_peek_byte() != 91) return false;
+                        t_pos++;
+                        while (true) {
+                            if (!t_skip_space()) return false;
+                            if (t_peek_byte() == 93) {
+                                t_pos++;
+                                break;
+                            }
+                            if (t_peek_byte() != 123) return false;
+                            t_pos++;
+                            int dep_pkg_s = 0;
+                            int dep_pkg_l = 0;
+                            int dep_has_pkg = 0;
+                            while (true) {
+                                if (!t_skip_space()) return false;
+                                if (t_peek_byte() == 125) {
+                                    t_pos++;
+                                    break;
+                                }
+                                int df_start = t_pos;
+                                if (t_pos >= t_text.length || !letter(t_peek_byte())) return false;
+                                while (t_pos < t_text.length && (letter(int(t_text[t_pos])) || is_digit(int(t_text[t_pos])))) t_pos++;
+                                int df_len = t_pos - df_start;
+                                if (!t_skip_space()) return false;
+                                if (t_peek_byte() != 61) return false;
+                                t_pos++;
+                                if (!t_skip_space()) return false;
+                                if (t_peek_byte() == 34) {
+                                    if (!t_parse_string_raw()) return false;
+                                    if (t_slice_eq(df_start, df_len, "package")) {
+                                        dep_pkg_s = t_str_start;
+                                        dep_pkg_l = t_str_len;
+                                        dep_has_pkg = 1;
+                                    }
+                                } else if (!t_skip_value(0)) {
+                                    return false;
+                                }
+                                if (!t_skip_space()) return false;
+                                if (t_peek_byte() != 59) return false;
+                                t_pos++;
+                            }
+                            if (dep_has_pkg == 0) return false;
+                            if (lock_edge_count >= max_edges) return false;
+                            lock_edge_from[lock_edge_count] = lock_count;
+                            lock_edge_pkg_start[lock_edge_count] = dep_pkg_s;
+                            lock_edge_pkg_len[lock_edge_count] = dep_pkg_l;
+                            lock_edge_count++;
+                            if (!t_skip_space()) return false;
+                            int dc2 = t_peek_byte();
+                            if (dc2 == 44) {
+                                t_pos++;
+                            } else if (dc2 == 93) {
+                                t_pos++;
+                                break;
+                            } else {
+                                return false;
+                            }
+                        }
                     } else if (!t_skip_value(0)) {
                         return false;
                     }
@@ -2205,6 +2427,11 @@ bool load_lock() {
                 lock_origin_len_arr[lock_count] = po_l;
                 lock_sha_arr_start[lock_count] = psh_s;
                 lock_sha_arr_len[lock_count] = psh_l;
+                lock_kind_arr[lock_count] = pg_has;
+                lock_git_start_arr[lock_count] = pg_s;
+                lock_git_len_arr[lock_count] = pg_l;
+                lock_rev_start_arr[lock_count] = prev_s;
+                lock_rev_len_arr[lock_count] = prev_l;
                 lock_count++;
                 if (!t_skip_space()) return false;
                 int pc = t_peek_byte();
@@ -2228,6 +2455,95 @@ bool load_lock() {
     if (t_pos != t_text.length) return false;
     lock_has = 1;
     return true;
+}
+
+// ---- tree: print lpkg.lock (mirrors Node printTree) ----
+// Root name alone, then DFS pre-order in declared edge order with two
+// spaces per depth: "<name> (<origin.path>)" or "<name> (git <rev>[:7])".
+// A name already on the current DFS path prints "<name> (cycle)" and is
+// not descended into; diamonds repeat per edge.
+void write_lock_slice(int start, int len) {
+    if (len <= 0) return;
+    io::write_string(strings::str_slice(lock_content, start, len));
+}
+
+int lock_find_pkg(int start, int len) {
+    for (int i = 0; i < lock_count; i++) {
+        if (lock_name_len_arr[i] != len) continue;
+        bool eq = true;
+        for (int k = 0; k < len; k++) {
+            if (int(lock_content[lock_name_start_arr[i] + k]) != int(lock_content[start + k])) eq = false;
+        }
+        if (eq) return i;
+    }
+    return -1;
+}
+
+int tree_unknown_dep(int e) {
+    io::write_error("lpkg: unknown package dependency: ");
+    io::write_error(strings::str_slice(lock_content, lock_edge_pkg_start[e], lock_edge_pkg_len[e]));
+    io::write_error("\n");
+    return 65;
+}
+
+int tree_visit(int pkg, int depth) {
+    bool cycle = false;
+    for (int p = 0; p < depth; p++) {
+        if (tree_path[p] == pkg) cycle = true;
+    }
+    for (int i = 0; i < depth * 2; i++) io::write_string(" ");
+    write_lock_slice(lock_name_start_arr[pkg], lock_name_len_arr[pkg]);
+    if (cycle) {
+        io::write_string(" (cycle)\n");
+        return 0;
+    }
+    if (depth >= 256) return error65("invalid lpkg.lock");
+    io::write_string(" (");
+    if (lock_kind_arr[pkg] != 0) {
+        io::write_string("git ");
+        int rl = lock_rev_len_arr[pkg];
+        if (rl > 7) rl = 7;
+        write_lock_slice(lock_rev_start_arr[pkg], rl);
+    } else {
+        write_lock_slice(lock_origin_start_arr[pkg], lock_origin_len_arr[pkg]);
+    }
+    io::write_string(")\n");
+    tree_path[depth] = pkg;
+    for (int e = 0; e < lock_edge_count; e++) {
+        if (lock_edge_from[e] != pkg) continue;
+        int target = lock_find_pkg(lock_edge_pkg_start[e], lock_edge_pkg_len[e]);
+        if (target < 0) return tree_unknown_dep(e);
+        int st = tree_visit(target, depth + 1);
+        if (st != 0) return st;
+    }
+    return 0;
+}
+
+int do_tree() {
+    if (fs::fs_exists("lpkg.lock") != 1) return error65("no lockfile; run install first");
+    if (!load_lock()) return error65("invalid lpkg.lock");
+    if (lock_count == 0) return error65("invalid lpkg.lock");
+    int root_idx = 0;
+    if (lock_root_len > 0) {
+        root_idx = lock_find_pkg(lock_root_start, lock_root_len);
+        if (root_idx < 0) {
+            io::write_error("lpkg: unknown root package: ");
+            io::write_error(strings::str_slice(lock_content, lock_root_start, lock_root_len));
+            io::write_error("\n");
+            return 65;
+        }
+    }
+    write_lock_slice(lock_name_start_arr[root_idx], lock_name_len_arr[root_idx]);
+    io::write_string("\n");
+    tree_path[0] = root_idx;
+    for (int e = 0; e < lock_edge_count; e++) {
+        if (lock_edge_from[e] != root_idx) continue;
+        int target = lock_find_pkg(lock_edge_pkg_start[e], lock_edge_pkg_len[e]);
+        if (target < 0) return tree_unknown_dep(e);
+        int st = tree_visit(target, 1);
+        if (st != 0) return st;
+    }
+    return 0;
 }
 
 bool parse_metadata() {
@@ -2681,6 +2997,156 @@ int bundle_extract_all(string path, string dest, string expected_sha, int name_s
     return bundle_pass2(path, dest);
 }
 
+string git_cache_key(string url, string rev) {
+    int h = hash::hash_new();
+    if (h < 1) return "";
+    if (hash::hash_update(h, url) != 0) {
+        hash::hash_final(h);
+        return "";
+    }
+    if (hash::hash_update(h, "\0") != 0) {
+        hash::hash_final(h);
+        return "";
+    }
+    if (hash::hash_update(h, rev) != 0) {
+        hash::hash_final(h);
+        return "";
+    }
+    return hash::hash_final(h);
+}
+
+bool valid_rev_str(string rev) {
+    if (rev.length != 40) return false;
+    for (int i = 0; i < rev.length; i++) {
+        int c = int(rev[i]);
+        if (!((c >= 48 && c <= 57) || (c >= 97 && c <= 102))) return false;
+    }
+    return true;
+}
+
+int resolve_git_dep(int git_s, int git_l, int git_raw_s, int git_raw_l, int git_raw_ok,
+                    int rev_s, int rev_l, int rev_raw_s, int rev_raw_l, int rev_raw_ok) {
+    string url_str = "";
+    if (git_raw_ok != 0) {
+        url_str = strings::str_slice(cur_manifest_content, git_raw_s, git_raw_l);
+    }
+    if (url_str.length == 0) {
+        io::write_error("lpkg: cannot resolve git url: ");
+        write_stderr_slice(git_s, git_l);
+        io::write_error("\n");
+        return 65;
+    }
+    string rev_str = "";
+    if (rev_raw_ok != 0) {
+        rev_str = strings::str_slice(cur_manifest_content, rev_raw_s, rev_raw_l);
+    }
+    if (!valid_rev_str(rev_str)) {
+        io::write_error("lpkg: invalid git rev: ");
+        write_stderr_slice(rev_s, rev_l);
+        io::write_error("\n");
+        return 65;
+    }
+    string key_str = git_cache_key(url_str, rev_str);
+    if (key_str.length != 64) return error65("hash failure");
+    reg_sel_sha_str = key_str;
+    string gc = global_cache_ensure();
+    string gpath = "";
+    if (gc.length > 0) gpath = fs::fs_join(gc, key_str);
+    string lpath = fs::fs_join(".lpkg/cache", key_str);
+    if (lpath.length > 0 && fs::fs_is_dir(lpath) == 1) {
+        reg_dest_str = lpath;
+        return 0;
+    }
+    if (gpath.length > 0 && fs::fs_is_dir(gpath) == 1) {
+        ensure_lpkg_cache();
+        if (!copy_tree(gpath, lpath)) return error65("cannot copy cached package");
+        reg_dest_str = lpath;
+        return 0;
+    }
+    if (offline_flag != 0) {
+        int err_s = git_s;
+        int err_l = git_l;
+        bool err_use_lock = false;
+        bool found = false;
+        if (load_lock()) {
+            for (int i = 0; i < lock_count; i++) {
+                if (lock_kind_arr[i] == 0) continue;
+                string lock_git = strings::str_slice(lock_content, lock_git_start_arr[i], lock_git_len_arr[i]);
+                string lock_rev = strings::str_slice(lock_content, lock_rev_start_arr[i], lock_rev_len_arr[i]);
+                if (!text_slice_eq_str(lock_content, lock_git_start_arr[i], lock_git_len_arr[i], url_str)) continue;
+                if (!text_slice_eq_str(lock_content, lock_rev_start_arr[i], lock_rev_len_arr[i], rev_str)) continue;
+                string lock_key = git_cache_key(lock_git, lock_rev);
+                if (lock_key != key_str) continue;
+                err_s = lock_name_start_arr[i];
+                err_l = lock_name_len_arr[i];
+                err_use_lock = true;
+                found = true;
+                string lgpath = "";
+                if (gc.length > 0 && lock_key.length > 0) lgpath = fs::fs_join(gc, lock_key);
+                if (lgpath.length > 0 && fs::fs_is_dir(lgpath) == 1) {
+                    ensure_lpkg_cache();
+                    if (!copy_tree(lgpath, lpath)) return error65("cannot copy cached package");
+                    reg_dest_str = lpath;
+                    return 0;
+                }
+                break;
+            }
+        }
+        io::write_error("lpkg: package not cached (offline): ");
+        if (err_use_lock) {
+            write_stderr_slice(err_s, err_l);
+        } else {
+            io::write_error(url_str);
+        }
+        io::write_error("\n");
+        return 65;
+    }
+    if (gpath.length == 0 || lpath.length == 0) {
+        io::write_error("lpkg: cannot install cache entry: ");
+        io::write_error(key_str);
+        io::write_error("\n");
+        return 65;
+    }
+    string bare_dir = fs::fs_join(gc, ".bare-tmp");
+    string tmp_extract = fs::fs_join(gc, ".tmp-extract");
+    if (bare_dir.length == 0 || tmp_extract.length == 0) {
+        io::write_error("lpkg: cannot install cache entry: ");
+        io::write_error(key_str);
+        io::write_error("\n");
+        return 65;
+    }
+    if (git::git_fetch(url_str, rev_str, bare_dir) != 0) {
+        io::write_error("lpkg: git fetch failed for ");
+        io::write_error(url_str);
+        io::write_error("\n");
+        return 65;
+    }
+    if (git::git_verify(bare_dir, rev_str) != 1) {
+        io::write_error("lpkg: git fetch failed for ");
+        io::write_error(url_str);
+        io::write_error("\n");
+        return 65;
+    }
+    if (git::git_materialize(bare_dir, rev_str, tmp_extract) != 0) {
+        io::write_error("lpkg: git materialize failed for ");
+        io::write_error(url_str);
+        io::write_error("\n");
+        return 65;
+    }
+    if (fs::fs_is_dir(gpath) != 1) {
+        if (fs::fs_rename(tmp_extract, gpath) != 0) {
+            io::write_error("lpkg: cannot install cache entry: ");
+            io::write_error(key_str);
+            io::write_error("\n");
+            return 65;
+        }
+    }
+    ensure_lpkg_cache();
+    if (!copy_tree(gpath, lpath)) return error65("cannot copy cached package");
+    reg_dest_str = lpath;
+    return 0;
+}
+
 int resolve_registry_dep(int name_s, int name_l, int name_raw_s, int name_raw_l, int name_raw_ok,
                          int range_s, int range_l, int has_range,
                          int reg_raw_s, int reg_raw_l, int reg_raw_ok, int has_reg) {
@@ -2951,6 +3417,9 @@ int resolve_all() {
     sha_start[0] = 0;
     pkgver_len[0] = 0;
     pkgver_has[0] = 0;
+    pkg_git_has[0] = 0;
+    pkg_git_len[0] = 0;
+    pkg_rev_len[0] = 0;
     string root_canon = fs::fs_realpath(".");
     if (root_canon.length == 0) return error65("cannot resolve current directory");
     pkg_canon_start[0] = arena_used;
@@ -3046,6 +3515,105 @@ int resolve_all() {
         for (int d = 0; d < cur_dep_count; d++) {
             int ds = cur_dep_start[d];
             int dl = cur_dep_len[d];
+            if (cur_dep_kind[d] == 2) {
+                int ggit_s = cur_dep_git_start[d];
+                int ggit_l = cur_dep_git_len[d];
+                int grev_s = cur_dep_rev_start[d];
+                int grev_l = cur_dep_rev_len[d];
+                int grange_s = cur_dep_range_start[d];
+                int grange_l = cur_dep_range_len[d];
+                int grange_has = cur_dep_has_range[d];
+                int gst = resolve_git_dep(ggit_s, ggit_l,
+                                          cur_dep_git_raw_start[d], cur_dep_git_raw_len[d],
+                                          cur_dep_git_raw_ok[d],
+                                          grev_s, grev_l,
+                                          cur_dep_rev_raw_start[d], cur_dep_rev_raw_len[d],
+                                          cur_dep_rev_raw_ok[d]);
+                if (gst != 0) return gst;
+                string git_dir_str = reg_dest_str;
+                string git_canon_str = fs::fs_realpath(git_dir_str);
+                if (git_canon_str.length == 0 || fs::fs_is_dir(git_dir_str) != 1) {
+                    io::write_error("lpkg: dependency directory not found: ");
+                    io::write_error(git_dir_str);
+                    io::write_error("\n");
+                    return 65;
+                }
+                int dk_s = arena_used;
+                string cache_pfx = ".lpkg/cache/";
+                for (int k = 0; k < cache_pfx.length; k++) {
+                    if (!arena_put(int(cache_pfx[k]))) return error65("package data too large");
+                }
+                for (int k = 0; k < reg_sel_sha_str.length; k++) {
+                    if (!arena_put(int(reg_sel_sha_str[k]))) return error65("package data too large");
+                }
+                int dk_l = arena_used - dk_s;
+                int og_s = arena_used;
+                if (!arena_put(46)) return error65("package data too large");
+                int og_l = 1;
+                int target = -1;
+                for (int i = 0; i < pkg_count; i++) {
+                    if (str_eq_slice(git_canon_str, pkg_canon_start[i], pkg_canon_len[i])) target = i;
+                }
+                if (target < 0) {
+                    if (pkg_count >= max_packages) return error65("too many packages (max 64)");
+                    target = pkg_count;
+                    pkg_count++;
+                    dirkey_start[target] = dk_s;
+                    dirkey_len[target] = dk_l;
+                    origin_start[target] = og_s;
+                    origin_len[target] = og_l;
+                    name_len[target] = 0;
+                    prefix_len[target] = 0;
+                    source_len_arr[target] = 0;
+                    source_norm_len[target] = 0;
+                    sha_len[target] = 0;
+                    sha_start[target] = 0;
+                    pkgver_len[target] = 0;
+                    pkgver_has[target] = 0;
+                    pkg_git_has[target] = 1;
+                    pkg_git_start[target] = ggit_s;
+                    pkg_git_len[target] = ggit_l;
+                    pkg_rev_start[target] = grev_s;
+                    pkg_rev_len[target] = grev_l;
+                    pkg_canon_start[target] = arena_used;
+                    for (int k = 0; k < git_canon_str.length; k++) {
+                        if (!arena_put(int(git_canon_str[k]))) return error65("package data too large");
+                    }
+                    pkg_canon_len[target] = arena_used - pkg_canon_start[target];
+                }
+                bool dup_any = false;
+                bool dup_same_path = false;
+                for (int e = 0; e < edge_count; e++) {
+                    if (edge_from[e] == q && edge_to[e] == target) {
+                        dup_any = true;
+                        if (slices_equal(ggit_s, ggit_l, edge_path_start[e], edge_path_len[e])) dup_same_path = true;
+                    }
+                }
+                if (dup_same_path) return error65("duplicate package dependency");
+                if (grange_has != 0) {
+                    if (range_check_count >= max_edges) return error65("too many package dependencies");
+                    range_check_target[range_check_count] = target;
+                    range_check_start[range_check_count] = grange_s;
+                    range_check_len[range_check_count] = grange_l;
+                    range_check_count++;
+                }
+                if (dup_any) continue;
+                if (edge_count >= max_edges) return error65("too many package dependencies");
+                edge_from[edge_count] = q;
+                edge_to[edge_count] = target;
+                edge_path_start[edge_count] = ggit_s;
+                edge_path_len[edge_count] = ggit_l;
+                edge_range_start[edge_count] = grange_s;
+                edge_range_len[edge_count] = grange_l;
+                edge_range_has[edge_count] = grange_has;
+                edge_kind[edge_count] = 2;
+                edge_git_start[edge_count] = ggit_s;
+                edge_git_len[edge_count] = ggit_l;
+                edge_rev_start[edge_count] = grev_s;
+                edge_rev_len[edge_count] = grev_l;
+                edge_count++;
+                continue;
+            }
             if (cur_dep_kind[d] == 1) {
                 int rname_s = cur_dep_name_start[d];
                 int rname_l = cur_dep_name_len[d];
@@ -3103,6 +3671,9 @@ int resolve_all() {
                     sha_start[target] = 0;
                     pkgver_len[target] = 0;
                     pkgver_has[target] = 0;
+                    pkg_git_has[target] = 0;
+                    pkg_git_len[target] = 0;
+                    pkg_rev_len[target] = 0;
                     pkg_canon_start[target] = arena_used;
                     for (int k = 0; k < reg_canon_str.length; k++) {
                         if (!arena_put(int(reg_canon_str[k]))) return error65("package data too large");
@@ -3191,6 +3762,17 @@ int resolve_all() {
                 sha_start[target] = 0;
                 pkgver_len[target] = 0;
                 pkgver_has[target] = 0;
+                if (pkg_git_has[q] != 0) {
+                    pkg_git_has[target] = 1;
+                    pkg_git_start[target] = pkg_git_start[q];
+                    pkg_git_len[target] = pkg_git_len[q];
+                    pkg_rev_start[target] = pkg_rev_start[q];
+                    pkg_rev_len[target] = pkg_rev_len[q];
+                } else {
+                    pkg_git_has[target] = 0;
+                    pkg_git_len[target] = 0;
+                    pkg_rev_len[target] = 0;
+                }
                 pkg_canon_start[target] = arena_used;
                 for (int k = 0; k < dep_canon_str.length; k++) {
                     if (!arena_put(int(dep_canon_str[k]))) return error65("package data too large");
@@ -3769,9 +4351,19 @@ int write_lock_file() {
         w_str(h, "      source = ");
         w_lq_slice(h, source_norm_start[i], source_norm_len[i]);
         w_str(h, ";\n");
-        w_str(h, "      origin = {\n        path = ");
-        w_lq_slice(h, origin_start[i], origin_len[i]);
-        w_str(h, ";\n      };\n");
+        if (pkg_git_has[i] != 0) {
+            w_str(h, "      origin = {\n        git = ");
+            w_lq_slice(h, pkg_git_start[i], pkg_git_len[i]);
+            w_str(h, ";\n        rev = ");
+            w_lq_slice(h, pkg_rev_start[i], pkg_rev_len[i]);
+            w_str(h, ";\n        path = ");
+            w_lq_slice(h, origin_start[i], origin_len[i]);
+            w_str(h, ";\n      };\n");
+        } else {
+            w_str(h, "      origin = {\n        path = ");
+            w_lq_slice(h, origin_start[i], origin_len[i]);
+            w_str(h, ";\n      };\n");
+        }
         int cnt = 0;
         for (int e = 0; e < edge_count; e++) {
             if (edge_from[e] == i) cnt++;
@@ -3783,9 +4375,18 @@ int write_lock_file() {
             for (int e = 0; e < edge_count; e++) {
                 if (edge_from[e] != i) continue;
                 w_str(h, "        {\n");
-                w_str(h, "          path = ");
-                w_lq_slice(h, edge_path_start[e], edge_path_len[e]);
-                w_str(h, ";\n");
+                if (edge_kind[e] == 2) {
+                    w_str(h, "          git = ");
+                    w_lq_slice(h, edge_git_start[e], edge_git_len[e]);
+                    w_str(h, ";\n");
+                    w_str(h, "          rev = ");
+                    w_lq_slice(h, edge_rev_start[e], edge_rev_len[e]);
+                    w_str(h, ";\n");
+                } else {
+                    w_str(h, "          path = ");
+                    w_lq_slice(h, edge_path_start[e], edge_path_len[e]);
+                    w_str(h, ";\n");
+                }
                 w_str(h, "          package = ");
                 w_lq_slice(h, name_start[edge_to[e]], name_len[edge_to[e]]);
                 w_str(h, ";\n");
@@ -3863,8 +4464,12 @@ int do_add(int cmd_idx) {
     string add_name = "";
     string add_range = "";
     string add_reg = "";
+    string add_git = "";
+    string add_rev = "";
     int has_range = 0;
     int has_reg = 0;
+    int has_git_flag = 0;
+    int has_rev_flag = 0;
     int have_name = 0;
     for (int i = cmd_idx + 1; i < argc; i++) {
         string a = env::env_arg(i);
@@ -3874,7 +4479,7 @@ int do_add(int cmd_idx) {
         }
         if (a == "--range") {
             if (i + 1 >= argc) {
-                io::write_error("lpkg: usage: lpkg add <name> [--range <range>] [--registry <url>]\n");
+                io::write_error("lpkg: usage: lpkg add <name> [--range <range>] [--registry <url>] | lpkg add --git <url> --rev <rev> [--range <range>]\n");
                 return 64;
             }
             i++;
@@ -3884,7 +4489,7 @@ int do_add(int cmd_idx) {
         }
         if (a == "--registry") {
             if (i + 1 >= argc) {
-                io::write_error("lpkg: usage: lpkg add <name> [--range <range>] [--registry <url>]\n");
+                io::write_error("lpkg: usage: lpkg add <name> [--range <range>] [--registry <url>] | lpkg add --git <url> --rev <rev> [--range <range>]\n");
                 return 64;
             }
             i++;
@@ -3892,8 +4497,28 @@ int do_add(int cmd_idx) {
             has_reg = 1;
             continue;
         }
+        if (a == "--git") {
+            if (i + 1 >= argc) {
+                io::write_error("lpkg: usage: lpkg add <name> [--range <range>] [--registry <url>] | lpkg add --git <url> --rev <rev> [--range <range>]\n");
+                return 64;
+            }
+            i++;
+            add_git = env::env_arg(i);
+            has_git_flag = 1;
+            continue;
+        }
+        if (a == "--rev") {
+            if (i + 1 >= argc) {
+                io::write_error("lpkg: usage: lpkg add <name> [--range <range>] [--registry <url>] | lpkg add --git <url> --rev <rev> [--range <range>]\n");
+                return 64;
+            }
+            i++;
+            add_rev = env::env_arg(i);
+            has_rev_flag = 1;
+            continue;
+        }
         if (a.length > 0 && int(a[0]) == 45) {
-            io::write_error("lpkg: usage: lpkg add <name> [--range <range>] [--registry <url>]\n");
+            io::write_error("lpkg: usage: lpkg add <name> [--range <range>] [--registry <url>] | lpkg add --git <url> --rev <rev> [--range <range>]\n");
             return 64;
         }
         if (have_name == 0) {
@@ -3901,8 +4526,18 @@ int do_add(int cmd_idx) {
             have_name = 1;
         }
     }
-    if (have_name == 0 || add_name.length == 0) {
-        io::write_error("lpkg: usage: lpkg add <name> [--range <range>] [--registry <url>]\n");
+    if (has_git_flag != 0) {
+        if (have_name != 0 || has_rev_flag == 0 || has_reg != 0 ||
+            add_git.length == 0 || add_rev.length == 0) {
+            io::write_error("lpkg: usage: lpkg add <name> [--range <range>] [--registry <url>] | lpkg add --git <url> --rev <rev> [--range <range>]\n");
+            return 64;
+        }
+    } else if (has_rev_flag != 0) {
+        io::write_error("lpkg: usage: lpkg add <name> [--range <range>] [--registry <url>] | lpkg add --git <url> --rev <rev> [--range <range>]\n");
+        return 64;
+    }
+    if (has_git_flag == 0 && (have_name == 0 || add_name.length == 0)) {
+        io::write_error("lpkg: usage: lpkg add <name> [--range <range>] [--registry <url>] | lpkg add --git <url> --rev <rev> [--range <range>]\n");
         return 64;
     }
     for (int i = 0; i < add_name.length; i++) {
@@ -3944,6 +4579,23 @@ int do_add(int cmd_idx) {
             w_str(h, "    ");
             w_lq_slice(h, cur_dep_start[d], cur_dep_len[d]);
             w_str(h, ",\n");
+        } else if (cur_dep_kind[d] == 2) {
+            w_str(h, "    { git = ");
+            w_lq_slice(h, cur_dep_git_start[d], cur_dep_git_len[d]);
+            w_str(h, "; rev = ");
+            w_lq_slice(h, cur_dep_rev_start[d], cur_dep_rev_len[d]);
+            w_str(h, ";");
+            if (cur_dep_has_path[d] != 0) {
+                w_str(h, " path = ");
+                w_lq_slice(h, cur_dep_start[d], cur_dep_len[d]);
+                w_str(h, ";");
+            }
+            if (cur_dep_has_range[d] != 0) {
+                w_str(h, " range = ");
+                w_lq_slice(h, cur_dep_range_start[d], cur_dep_range_len[d]);
+                w_str(h, ";");
+            }
+            w_str(h, " },\n");
         } else if (cur_dep_kind[d] == 1) {
             w_str(h, "    { name = ");
             w_lq_slice(h, cur_dep_name_start[d], cur_dep_name_len[d]);
@@ -3971,20 +4623,34 @@ int do_add(int cmd_idx) {
             w_str(h, " },\n");
         }
     }
-    w_str(h, "    { name = ");
-    w_lq_string_value(h, add_name);
-    w_str(h, ";");
-    if (has_range != 0) {
-        w_str(h, " range = ");
-        w_lq_string_value(h, add_range);
+    if (has_git_flag != 0) {
+        w_str(h, "    { git = ");
+        w_lq_string_value(h, add_git);
+        w_str(h, "; rev = ");
+        w_lq_string_value(h, add_rev);
         w_str(h, ";");
-    }
-    if (has_reg != 0) {
-        w_str(h, " registry = ");
-        w_lq_string_value(h, add_reg);
+        if (has_range != 0) {
+            w_str(h, " range = ");
+            w_lq_string_value(h, add_range);
+            w_str(h, ";");
+        }
+        w_str(h, " }\n");
+    } else {
+        w_str(h, "    { name = ");
+        w_lq_string_value(h, add_name);
         w_str(h, ";");
+        if (has_range != 0) {
+            w_str(h, " range = ");
+            w_lq_string_value(h, add_range);
+            w_str(h, ";");
+        }
+        if (has_reg != 0) {
+            w_str(h, " registry = ");
+            w_lq_string_value(h, add_reg);
+            w_str(h, ";");
+        }
+        w_str(h, " }\n");
     }
-    w_str(h, " }\n");
     w_str(h, "  ];\n}\n");
     int cr = fs::fs_close(h);
     if (werr != 0 || cr != 0) {
@@ -4006,14 +4672,14 @@ int main() {
     int cmd_idx = -1;
     for (int i = 1; i < argc; i++) {
         string a = env::env_arg(i);
-        if (a == "init" || a == "install" || a == "check" || a == "add") {
+        if (a == "init" || a == "install" || a == "check" || a == "add" || a == "tree") {
             cmd = a;
             cmd_idx = i;
             break;
         }
     }
     if (cmd_idx < 0) {
-        io::write_error("lpkg: usage: lpkg init|install|check|add\n");
+        io::write_error("lpkg: usage: lpkg init|install|check|add|tree\n");
         return 64;
     }
     if (cmd == "init") {
@@ -4025,6 +4691,7 @@ int main() {
         return do_init(dir);
     }
     if (cmd == "add") return do_add(cmd_idx);
+    if (cmd == "tree") return do_tree();
     if (cmd == "install") return do_install();
     return do_check();
 }

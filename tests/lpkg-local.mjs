@@ -5,7 +5,7 @@ import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
 import {
-  cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync,
+  chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync,
   symlinkSync, writeFileSync,
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -106,6 +106,35 @@ try {
   checks++;
   const localSha = lockSha256(readFileSync(localLockPath, 'utf8'), 'local lock');
 
+  // tree: root alone, then the path dep indented with its origin path.
+  const localTree = local(['tree'], app, 0, 'local tree (path dep)');
+  assert.equal(localTree.stdout, 'app\n  lib (../lib)\n', 'local tree stdout');
+  checks++;
+
+  // tree without a lockfile is 65 with the install-first message.
+  const noLockDir = join(work, 'tree-nolock');
+  mkdirSync(noLockDir, { recursive: true });
+  const noLock = local(['tree'], noLockDir, 65, 'local tree without lockfile');
+  assert.match(noLock.stderr, /lpkg: no lockfile; run install first/);
+  checks++;
+
+  // tree on a hand-written cyclic lock: cycle marker, no descent, exit 0.
+  const cycleDir = join(work, 'tree-cycle');
+  mkdirSync(cycleDir, { recursive: true });
+  writeFileSync(join(cycleDir, 'lpkg.lock'),
+    '{\n  version = 1;\n  root = "a";\n  packages = [\n' +
+    '    {\n      name = "a";\n      prefix = "a";\n      source = "src";\n' +
+    '      origin = { path = "."; };\n' +
+    '      dependencies = [{ path = "../b"; package = "b"; }];\n    },\n' +
+    '    {\n      name = "b";\n      prefix = "b";\n      source = "src";\n' +
+    '      origin = { path = "../b"; };\n' +
+    '      dependencies = [{ path = "../a"; package = "a"; }];\n' +
+    `      sha256 = "${'0'.repeat(64)}";\n    },\n` +
+    '  ];\n}\n');
+  const cycleTree = local(['tree'], cycleDir, 0, 'local tree (cyclic lock)');
+  assert.equal(cycleTree.stdout, 'a\n  b (../b)\n    a (cycle)\n', 'local tree (cyclic lock) stdout');
+  checks++;
+
   // The Node installer's lock for a copy of the same fixture must pin the
   // same lib source hash.
   const copyTree = join(work, 'copy');
@@ -150,16 +179,7 @@ try {
   renameSync(hidden, join(lib, 'lpkg.l'));
   local(['check'], app, 0, 'local check after restoring dep manifest');
 
-  // Git dependency records are rejected by the local installer.
-  const gitApp = join(work, 'git-app');
-  write(gitApp, 'lpkg.l',
-    '{ version = 1; name = "app"; prefix = "app"; source = "src"; ' +
-    'dependencies = [{ git = "https://example.com/lib.git"; ' +
-    'rev = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"; }]; }\n');
-  write(gitApp, 'src/main.l', 'module app.main;\n');
-  const git = local(['install'], gitApp, 65, 'local install with git dependency');
-  assert.match(git.stderr, /git dependencies are not supported by the local installer yet/);
-  checks++;
+  // Git dependency records are exercised by the fake-git suite below.
 
   // No command is a usage error.
   const usage = local([], app, 64, 'local with no command');
@@ -1129,6 +1149,611 @@ void SSL_CTX_free(void *c) { (void)c; }
       }
     } finally {
       await stopServer();
+    }
+  }
+
+  // Git dependencies (std.git hosts): a fake `git` on PATH stands in
+  // for the transport. The C host keeps FAKEGIT_* env vars, so the
+  // harness controls fetch failures, wrong pins, sleeps and the
+  // ls-tree listing; checkout-index copies the fixture tree.
+  {
+    const gitUrl = 'https://example.com/glib.git';
+    const gitRev = 'a'.repeat(40);
+    const glibManifest =
+      '{\n  version = 1;\n  name = "glib";\n  prefix = "glib";\n' +
+      '  pkg_version = "1.2.0";\n  source = "src";\n  dependencies = [];\n}\n';
+    const glibLib = 'module glib.lib;\npub int answer() { return 42; }\n';
+    const fixtureRepo = join(work, 'glib-fixture');
+    write(fixtureRepo, 'lpkg.l', glibManifest);
+    write(fixtureRepo, 'src/lib.l', glibLib);
+    const lsTreeEntry = (path, content) => Buffer.from(
+      `100644 blob ${'0'.repeat(40)} ${Buffer.byteLength(content)}\t${path}\0`);
+    const lstreePath = join(work, 'glib-lstree');
+    writeFileSync(lstreePath, Buffer.concat([
+      lsTreeEntry('lpkg.l', glibManifest),
+      lsTreeEntry('src/lib.l', glibLib),
+    ]));
+    const fakebin = join(work, 'fakebin');
+    mkdirSync(fakebin, { recursive: true });
+    const fakeGit = join(fakebin, 'git');
+    writeFileSync(fakeGit, `#!/bin/sh
+dir=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -C) dir="$2"; shift 2 ;;
+    *) break ;;
+  esac
+done
+cmd="$1"; shift
+case "$cmd" in
+  init)
+    if [ "$FAKEGIT_FAIL_INIT" = "1" ]; then exit 3; fi
+    has_bare=0
+    for a in "$@"; do if [ "$a" = "--bare" ]; then has_bare=1; fi; done
+    if [ "$has_bare" = "0" ] && [ "$FAKEGIT_FAIL_MAT_INIT" = "1" ]; then exit 3; fi
+    last=""
+    for a in "$@"; do last="$a"; done
+    mkdir -p "$last"
+    ;;
+  fetch)
+    if [ -n "$FAKEGIT_SLEEP" ]; then sleep "$FAKEGIT_SLEEP"; fi
+    if [ "$FAKEGIT_FAIL_FETCH" = "1" ]; then exit 128; fi
+    if [ "$FAKEGIT_KILL" = "1" ]; then kill -SEGV $$; fi
+    if [ "$GIT_ALLOW_PROTOCOL" = "file" ] && [ "$FAKEGIT_FAIL_MAT_FETCH" = "1" ]; then exit 3; fi
+    last=""
+    for a in "$@"; do last="$a"; done
+    rev="\${last%%:*}"
+    printf %s "$rev" > "$dir/.fake-rev"
+    ;;
+  rev-parse)
+    if [ "$FAKEGIT_REVPARSE_FAIL" = "1" ]; then
+      exit 3
+    elif [ "$FAKEGIT_REVPARSE_NONL" = "1" ]; then
+      cat "$dir/.fake-rev"; printf 'x'
+    elif [ "$FAKEGIT_REVPARSE_SHORT" = "1" ]; then
+      printf 'abc\n'
+    elif [ "$FAKEGIT_WRONGREV" = "1" ]; then
+      printf '0000000000000000000000000000000000000000\\n'
+    else
+      cat "$dir/.fake-rev"; printf '\\n'
+    fi
+    ;;
+  ls-tree)
+    cat "$FAKEGIT_LSTREE"
+    ;;
+  read-tree)
+    if [ "$FAKEGIT_FAIL_READTREE" = "1" ]; then exit 3; fi
+    exit 0
+    ;;
+  checkout-index)
+    if [ "$FAKEGIT_FAIL_CHECKOUT" = "1" ]; then exit 3; fi
+    (cd "$dir" && cp -r "$FAKEGIT_SRC/." ./)
+    ;;
+  *)
+    echo "fake git: unknown command" >&2; exit 129 ;;
+esac
+exit 0
+`);
+    chmodSync(fakeGit, 0o755);
+    const gitGlobalCache = join(work, 'git-global-cache');
+    mkdirSync(gitGlobalCache, { recursive: true });
+    const gitEnvBase = {
+      ...process.env,
+      PATH: `${fakebin}:${process.env.PATH}`,
+      FAKEGIT_SRC: fixtureRepo,
+      FAKEGIT_LSTREE: lstreePath,
+      L_CACHE_DIR: gitGlobalCache,
+    };
+    function localGit(args, cwd, expected, label, envObj) {
+      const started = Date.now();
+      const result = spawn(vm, ['run', localLbc, '--', ...args], cwd, { env: envObj });
+      result.elapsedMs = Date.now() - started;
+      expect(result, expected, label);
+      return result;
+    }
+    const gitKey = crypto.createHash('sha256').update(gitUrl).update('\0')
+      .update(gitRev).digest('hex');
+    const gitDepManifest = (depExtra = '') =>
+      '{\n  version = 1;\n  name = "app";\n  prefix = "app";\n  source = "src";\n' +
+      `  dependencies = [{ git = "${gitUrl}"; rev = "${gitRev}";${depExtra} }];\n}\n`;
+    const gitMain = 'module app.main;\nimport glib.lib as glib;\nint main() { return glib::answer(); }\n';
+    const expectedSourceHash = files => {
+      const hash = crypto.createHash('sha256');
+      hash.update(Buffer.from('lpkg-source-hash-v1\0', 'utf8'));
+      for (const file of files.slice().sort((a, b) => (a.path < b.path ? -1 : 1))) {
+        const rel = Buffer.from(file.path, 'utf8');
+        const content = Buffer.from(file.content, 'utf8');
+        const relLen = Buffer.alloc(4); relLen.writeUInt32BE(rel.length);
+        const contentLen = Buffer.alloc(4); contentLen.writeUInt32BE(content.length);
+        hash.update(relLen); hash.update(contentLen); hash.update(rel); hash.update(content);
+      }
+      return hash.digest('hex');
+    };
+
+    // (a) Git dep happy path: fetch/materialize via fake git, run,
+    // lock origin git/rev/path and the harness-computed source hash.
+    const gitHappyApp = join(work, 'git-happy', 'app');
+    write(gitHappyApp, 'lpkg.l', gitDepManifest());
+    write(gitHappyApp, 'src/main.l', gitMain);
+    localGit(['install'], gitHappyApp, 0, 'git dep install', gitEnvBase);
+    expect(spawn(vm, ['run', 'src/main.l', '--manifest', '.lpkg/manifest.json'], gitHappyApp),
+      42, 'git app run');
+    assert.ok(existsSync(join(gitGlobalCache, gitKey, 'lpkg.l')),
+      'global git cache entry missing');
+    checks++;
+    assert.ok(existsSync(join(gitHappyApp, '.lpkg', 'cache', gitKey, 'src', 'lib.l')),
+      'local git cache entry missing');
+    checks++;
+    const gitLockText = readFileSync(join(gitHappyApp, 'lpkg.lock'), 'utf8');
+    assert.match(gitLockText, new RegExp(`git = "${gitUrl.replaceAll('/', '\\/')}";`),
+      'lock git origin url');
+    checks++;
+    assert.match(gitLockText, new RegExp(`rev = "${gitRev}";`), 'lock git origin rev');
+    checks++;
+    assert.match(gitLockText, /path = "\.";/, 'lock git origin path');
+    checks++;
+    const gitSha = lockSha256(gitLockText, 'git lock');
+    assert.equal(gitSha, expectedSourceHash([{ path: 'lib.l', content: glibLib }]),
+      'git lock sha256 differs from harness-computed source hash');
+    checks++;
+    const gitTree = localGit(['tree'], gitHappyApp, 0, 'local tree (git dep)', gitEnvBase);
+    assert.equal(gitTree.stdout, `app\n  glib (git ${gitRev.slice(0, 7)})\n`, 'local tree (git dep) stdout');
+    checks++;
+
+    // (a2) Optional range on a git dep is checked against pkg_version.
+    const gitRangeApp = join(work, 'git-range', 'app');
+    write(gitRangeApp, 'lpkg.l', gitDepManifest(' range = "^2.0.0";'));
+    write(gitRangeApp, 'src/main.l', gitMain);
+    const rangeRes = localGit(['install'], gitRangeApp, 65, 'git dep range violated', gitEnvBase);
+    assert.match(rangeRes.stderr, /does not satisfy range \^2\.0\.0/);
+    checks++;
+
+    // Parser guards: git dep without rev, and with a subdir path.
+    const noRevApp = join(work, 'git-norev', 'app');
+    write(noRevApp, 'lpkg.l',
+      '{\n  version = 1;\n  name = "app";\n  prefix = "app";\n  source = "src";\n' +
+      `  dependencies = [{ git = "${gitUrl}"; }];\n}\n`);
+    write(noRevApp, 'src/main.l', 'module app.main;\n');
+    const noRev = localGit(['install'], noRevApp, 65, 'git dep without rev', gitEnvBase);
+    assert.match(noRev.stderr, /git dependency requires rev/);
+    checks++;
+    const subdirApp = join(work, 'git-subdir', 'app');
+    write(subdirApp, 'lpkg.l', gitDepManifest(' path = "sub";'));
+    write(subdirApp, 'src/main.l', 'module app.main;\n');
+    const subdir = localGit(['install'], subdirApp, 65, 'git dep with subdir path', gitEnvBase);
+    assert.match(subdir.stderr, /git subdir not supported/);
+    checks++;
+
+    // (b) Pin mismatch: rev-parse reports a different commit.
+    const pinApp = join(work, 'git-pin', 'app');
+    write(pinApp, 'lpkg.l', gitDepManifest());
+    write(pinApp, 'src/main.l', gitMain);
+    const pinCache = join(work, 'git-cache-pin');
+    mkdirSync(pinCache, { recursive: true });
+    const pinRes = localGit(['install'], pinApp, 65, 'git pin mismatch',
+      { ...gitEnvBase, L_CACHE_DIR: pinCache, FAKEGIT_WRONGREV: '1' });
+    assert.match(pinRes.stderr, /git fetch failed/);
+    checks++;
+
+    // (b2) Short rev-parse output: pin compare length arm.
+    const shortCache = join(work, 'git-cache-short');
+    mkdirSync(shortCache, { recursive: true });
+    const shortRes = localGit(['install'], pinApp, 65, 'git short rev-parse',
+      { ...gitEnvBase, L_CACHE_DIR: shortCache, FAKEGIT_REVPARSE_SHORT: '1' });
+    assert.match(shortRes.stderr, /git fetch failed/);
+    checks++;
+
+    // (b2a) rev-parse exits nonzero: fetch fails.
+    const revparseFailCache = join(work, 'git-cache-revparse-fail');
+    mkdirSync(revparseFailCache, { recursive: true });
+    const revparseFailRes = localGit(['install'], pinApp, 65, 'git rev-parse exits nonzero',
+      { ...gitEnvBase, L_CACHE_DIR: revparseFailCache, FAKEGIT_REVPARSE_FAIL: '1' });
+    assert.match(revparseFailRes.stderr, /git fetch failed/);
+    checks++;
+
+    // (b2b) rev-parse prints rev + 'x' (41 bytes, no trailing newline).
+    const revparseNonlCache = join(work, 'git-cache-revparse-nonl');
+    mkdirSync(revparseNonlCache, { recursive: true });
+    const revparseNonlRes = localGit(['install'], pinApp, 65, 'git rev-parse without newline',
+      { ...gitEnvBase, L_CACHE_DIR: revparseNonlCache, FAKEGIT_REVPARSE_NONL: '1' });
+    assert.match(revparseNonlRes.stderr, /git fetch failed/);
+    checks++;
+
+    // (b3) Git URL without a path still fetches (fake transport).
+    const noPathApp = join(work, 'git-nopath', 'app');
+    write(noPathApp, 'lpkg.l',
+      '{\n  version = 1;\n  name = "app";\n  prefix = "app";\n  source = "src";\n' +
+      `  dependencies = [{ git = "https://example.com"; rev = "${gitRev}"; }];\n}\n`);
+    write(noPathApp, 'src/main.l', gitMain);
+    const noPathCache = join(work, 'git-cache-nopath');
+    mkdirSync(noPathCache, { recursive: true });
+    localGit(['install'], noPathApp, 0, 'git url without path',
+      { ...gitEnvBase, L_CACHE_DIR: noPathCache });
+
+    // (b4) Executable (100755) tree entry materializes fine.
+    const execLstreePath = join(work, 'glib-lstree-exec');
+    writeFileSync(execLstreePath, Buffer.concat([
+      lsTreeEntry('lpkg.l', glibManifest),
+      Buffer.from(`100755 blob ${'0'.repeat(40)} ${Buffer.byteLength(glibLib)}\tsrc/lib.l\0`),
+    ]));
+    const execApp = join(work, 'git-exec', 'app');
+    write(execApp, 'lpkg.l', gitDepManifest());
+    write(execApp, 'src/main.l', gitMain);
+    const execCache = join(work, 'git-cache-exec');
+    mkdirSync(execCache, { recursive: true });
+    localGit(['install'], execApp, 0, 'git 100755 entry',
+      { ...gitEnvBase, L_CACHE_DIR: execCache, FAKEGIT_LSTREE: execLstreePath });
+
+    // (c) Malformed rev: rejected before any fetch (no bare dir).
+    const badRevApp = join(work, 'git-badrev', 'app');
+    write(badRevApp, 'lpkg.l',
+      '{\n  version = 1;\n  name = "app";\n  prefix = "app";\n  source = "src";\n' +
+      `  dependencies = [{ git = "${gitUrl}"; rev = "xyz"; }];\n}\n`);
+    write(badRevApp, 'src/main.l', 'module app.main;\n');
+    const badRevCache = join(work, 'git-cache-badrev');
+    mkdirSync(badRevCache, { recursive: true });
+    const badRev = localGit(['install'], badRevApp, 65, 'git dep with bad rev',
+      { ...gitEnvBase, L_CACHE_DIR: badRevCache });
+    assert.match(badRev.stderr, /rev/);
+    checks++;
+    assert.equal(existsSync(join(badRevCache, '.bare-tmp')), false,
+      'bad rev must be rejected before fetch creates the bare dir');
+    checks++;
+
+    // (d) add --git URL --rev REV appends the record and installs.
+    const addGitApp = join(work, 'git-add', 'app');
+    write(addGitApp, 'lpkg.l', manifest('app', 'app', []));
+    write(addGitApp, 'src/main.l', gitMain);
+    const addCache = join(work, 'git-cache-add');
+    mkdirSync(addCache, { recursive: true });
+    const addEnv = { ...gitEnvBase, L_CACHE_DIR: addCache };
+    const mixed = localGit(['add', 'glib', '--git', gitUrl, '--rev', gitRev],
+      addGitApp, 64, 'add --git mixed with positional name', addEnv);
+    assert.match(mixed.stderr, /usage/);
+    checks++;
+    localGit(['add', '--git', gitUrl, '--rev', gitRev], addGitApp, 0, 'add --git', addEnv);
+    const addedGitText = readFileSync(join(addGitApp, 'lpkg.l'), 'utf8');
+    assert.ok(addedGitText.includes(`git = "${gitUrl}"`),
+      `add --git lpkg.l lacks git record:\n${addedGitText}`);
+    checks++;
+    assert.ok(addedGitText.includes(`rev = "${gitRev}"`),
+      `add --git lpkg.l lacks rev record:\n${addedGitText}`);
+    checks++;
+    assert.ok(existsSync(join(addGitApp, '.lpkg', 'manifest.json')),
+      'add --git manifest missing');
+    checks++;
+    assert.ok(existsSync(join(addGitApp, 'lpkg.lock')), 'add --git lock missing');
+    checks++;
+    expect(spawn(vm, ['run', 'src/main.l', '--manifest', '.lpkg/manifest.json'], addGitApp),
+      42, 'add --git app run');
+
+    // (e) Offline git: warm global cache serves without fakebin on
+    // PATH; a cold cache fails as not cached.
+    rmSync(join(gitHappyApp, '.lpkg', 'cache'), { recursive: true, force: true });
+    const offlineEnv = { ...process.env, L_CACHE_DIR: gitGlobalCache };
+    localGit(['install', '--offline'], gitHappyApp, 0, 'offline git install (warm cache)',
+      offlineEnv);
+    expect(spawn(vm, ['run', 'src/main.l', '--manifest', '.lpkg/manifest.json'], gitHappyApp),
+      42, 'offline git app run');
+    rmSync(join(gitHappyApp, '.lpkg', 'cache'), { recursive: true, force: true });
+    const coldGitCache = join(work, 'git-cache-cold');
+    mkdirSync(coldGitCache, { recursive: true });
+    const coldGit = localGit(['install', '--offline'], gitHappyApp, 65,
+      'offline git install (cold cache)',
+      { ...process.env, L_CACHE_DIR: coldGitCache });
+    assert.match(coldGit.stderr, /not cached \(offline\)/);
+    checks++;
+
+    // (f) Fetch timeout: fake fetch sleeps past L_GIT_TIMEOUT_SEC.
+    const timeoutApp = join(work, 'git-timeout', 'app');
+    write(timeoutApp, 'lpkg.l', gitDepManifest());
+    write(timeoutApp, 'src/main.l', gitMain);
+    const timeoutCache = join(work, 'git-cache-timeout');
+    mkdirSync(timeoutCache, { recursive: true });
+    const timeoutRes = localGit(['install'], timeoutApp, 65, 'git fetch timeout',
+      { ...gitEnvBase, L_CACHE_DIR: timeoutCache, FAKEGIT_SLEEP: '3', L_GIT_TIMEOUT_SEC: '1' });
+    assert.match(timeoutRes.stderr, /git fetch failed/);
+    checks++;
+    assert.ok(timeoutRes.elapsedMs < 20_000,
+      `git fetch timeout took ${timeoutRes.elapsedMs}ms`);
+    checks++;
+
+    // (g) Materialize validation: malformed ls-tree listings (each a
+    // fresh app + fresh global cache, so the warm happy-path cache
+    // cannot shortcut the fetch/materialize) must fail in
+    // git_materialize with /git materialize failed/.
+    const scrubFakeEnv = envObj => {
+      delete envObj.FAKEGIT_KILL;
+      delete envObj.FAKEGIT_SLEEP;
+      delete envObj.FAKEGIT_FAIL_FETCH;
+      delete envObj.FAKEGIT_FAIL_INIT;
+      delete envObj.FAKEGIT_FAIL_READTREE;
+      delete envObj.FAKEGIT_FAIL_CHECKOUT;
+      delete envObj.FAKEGIT_WRONGREV;
+      delete envObj.FAKEGIT_REVPARSE_FAIL;
+      delete envObj.FAKEGIT_REVPARSE_NONL;
+      delete envObj.FAKEGIT_FAIL_MAT_INIT;
+      delete envObj.FAKEGIT_FAIL_MAT_FETCH;
+      delete envObj.L_GIT_TIMEOUT_SEC;
+      return envObj;
+    };
+    const makeExtraGitApp = (slug, manifestText = gitDepManifest()) => {
+      const appDir = join(work, slug, 'app');
+      write(appDir, 'lpkg.l', manifestText);
+      write(appDir, 'src/main.l', gitMain);
+      const cacheDir = join(work, `${slug}-cache`);
+      mkdirSync(cacheDir, { recursive: true });
+      return { appDir, cacheDir };
+    };
+    {
+      const sha40 = '0'.repeat(40);
+      const validLpkg = lsTreeEntry('lpkg.l', glibManifest);
+      const validLib = lsTreeEntry('src/lib.l', glibLib);
+      const rawEntry = (mode, type, sha, size, path) =>
+        Buffer.from(`${mode} ${type} ${sha} ${size}\t${path}\0`);
+      const totalTooBig = Buffer.concat(Array.from({ length: 70 }, (_, i) =>
+        rawEntry('100644', 'blob', sha40, '60000', `f${i}.l`)));
+      const tooMany = Buffer.concat([
+        validLpkg,
+        ...Array.from({ length: 1024 }, (_, i) =>
+          rawEntry('100644', 'blob', sha40, '1', `f${i}.l`)),
+      ]);
+      const missingFinalNul = Buffer.concat([
+        validLpkg,
+        Buffer.from(`100644 blob ${sha40} ${Buffer.byteLength(glibLib)}\tsrc/lib.l`),
+      ]);
+      const lstreeVariants = [
+        ['symlink', Buffer.concat([validLpkg, rawEntry('120000', 'blob', sha40, '4', 'lib.l')])],
+        ['gitlink', Buffer.concat([validLpkg, rawEntry('160000', 'commit', sha40, '-', 'sub')])],
+        ['tree-type', Buffer.concat([validLpkg, rawEntry('040000', 'tree', sha40, '-', 'src')])],
+        ['size-dash', Buffer.concat([validLpkg, rawEntry('100644', 'blob', sha40, '-', 'x.l')])],
+        ['size-junk-suffix', Buffer.concat([validLpkg, rawEntry('100644', 'blob', sha40, '12a', 'x.l')])],
+        ['size-too-big', Buffer.concat([validLpkg, rawEntry('100644', 'blob', sha40, '70000', 'x.l')])],
+        ['total-too-big', totalTooBig],
+        ['count-too-many', tooMany],
+        ['no-lpkg', validLib],
+        ['leading-slash', Buffer.concat([validLpkg, rawEntry('100644', 'blob', sha40, '1', '/abs.l')])],
+        ['dotdot', Buffer.concat([validLpkg, rawEntry('100644', 'blob', sha40, '1', '../evil.l')])],
+        ['empty-component', Buffer.concat([validLpkg, rawEntry('100644', 'blob', sha40, '1', 'a//b.l')])],
+        ['dot-component', Buffer.concat([validLpkg, rawEntry('100644', 'blob', sha40, '1', 'a/./b.l')])],
+        ['dotgit-component', Buffer.concat([validLpkg, rawEntry('100644', 'blob', sha40, '1', '.git/config')])],
+        ['backslash-path', Buffer.concat([validLpkg, rawEntry('100644', 'blob', sha40, '1', 'a\\b.l')])],
+        ['empty-path', Buffer.concat([validLpkg, rawEntry('100644', 'blob', sha40, '1', '')])],
+        ['garbage-no-tab', Buffer.from('garbage\0')],
+        ['sp3-missing', Buffer.from('100644 blob abc\tlpkg.l\0')],
+        ['sp1-missing', Buffer.from('100644\tlpkg.l\0')],
+        ['missing-final-nul', missingFinalNul],
+        ['empty-tree', Buffer.alloc(0)],
+      ];
+      for (const [name, buf] of lstreeVariants) {
+        const { appDir, cacheDir } = makeExtraGitApp(`git-mat-${name}`);
+        const lstreeVariantPath = join(work, `glib-lstree-${name}`);
+        writeFileSync(lstreeVariantPath, buf);
+        const envObj = scrubFakeEnv({
+          ...gitEnvBase, FAKEGIT_LSTREE: lstreeVariantPath, L_CACHE_DIR: cacheDir,
+        });
+        const res = localGit(['install'], appDir, 65, `git materialize ${name}`, envObj);
+        assert.match(res.stderr, /git materialize failed/);
+        checks++;
+      }
+    }
+
+    // (h) URL/rev rejection arms (fresh app + fresh cache each).
+    {
+      const urlRevCases = [
+        ['http-url', 'http://example.com/glib.git', gitRev, /git fetch failed/],
+        ['credential-url', 'https://user@example.com/glib.git', gitRev, /git fetch failed/],
+        ['localhost-url', 'https://localhost/glib.git', gitRev, /git fetch failed/],
+        ['uppercase-rev', gitUrl, 'ABCDEF0123456789ABCDEF0123456789ABCDEF01',
+          /invalid git rev/],
+      ];
+      for (const [name, url, rev, pattern] of urlRevCases) {
+        const manifestText =
+          '{\n  version = 1;\n  name = "app";\n  prefix = "app";\n  source = "src";\n' +
+          `  dependencies = [{ git = "${url}"; rev = "${rev}"; }];\n}\n`;
+        const { appDir, cacheDir } = makeExtraGitApp(`git-urlrev-${name}`, manifestText);
+        const envObj = scrubFakeEnv({ ...gitEnvBase, L_CACHE_DIR: cacheDir });
+        const res = localGit(['install'], appDir, 65, `git url/rev ${name}`, envObj);
+        assert.match(res.stderr, pattern);
+        checks++;
+      }
+    }
+
+    // (i) L_GIT_TIMEOUT_SEC parse fallbacks: junk, zero, and over-max
+    // values all fall back to the default timeout, so the fast fake
+    // fetch still succeeds (fresh cache forces a real fetch).
+    for (const [name, value] of [
+      ['abc', 'abc'], ['zero', '0'], ['huge', '99999'],
+    ]) {
+      const { appDir, cacheDir } = makeExtraGitApp(`git-timeout-env-${name}`);
+      const envObj = scrubFakeEnv({ ...gitEnvBase, L_CACHE_DIR: cacheDir });
+      envObj.L_GIT_TIMEOUT_SEC = value;
+      localGit(['install'], appDir, 0, `git timeout env ${value}`, envObj);
+    }
+
+    // (j) Killed git child: fake fetch segfaults itself before
+    // writing the pin; the installer must fail fast with 65.
+    {
+      const { appDir, cacheDir } = makeExtraGitApp('git-kill');
+      const envObj = scrubFakeEnv({ ...gitEnvBase, L_CACHE_DIR: cacheDir });
+      envObj.FAKEGIT_KILL = '1';
+      const killRes = localGit(['install'], appDir, 65, 'git fetch killed child', envObj);
+      assert.match(killRes.stderr, /git fetch failed/);
+      checks++;
+      assert.ok(killRes.elapsedMs < 20_000,
+        `git fetch killed child took ${killRes.elapsedMs}ms`);
+      checks++;
+    }
+
+    // (k) Child-env scrub arms.
+    {
+      // PATH unset: no PATH key at all in the spawn env. The child
+      // env falls back to the default PATH, so the fakebin git is
+      // unreachable and the (fast-failing) real git fetch also
+      // fails; assert 65 only. L_GIT_TIMEOUT_SEC bounds that
+      // real fetch so the case can never hang the suite.
+      const noPath = makeExtraGitApp('git-nopath');
+      const noPathEnv = scrubFakeEnv({
+        FAKEGIT_SRC: fixtureRepo,
+        FAKEGIT_LSTREE: lstreePath,
+        L_CACHE_DIR: noPath.cacheDir,
+      });
+      noPathEnv.L_GIT_TIMEOUT_SEC = '5';
+      localGit(['install'], noPath.appDir, 65, 'git dep with PATH unset', noPathEnv);
+
+      // HOME unset: PATH still reaches fakebin, install succeeds.
+      const noHome = makeExtraGitApp('git-nohome');
+      const noHomeEnv = scrubFakeEnv({ ...gitEnvBase, L_CACHE_DIR: noHome.cacheDir });
+      delete noHomeEnv.HOME;
+      localGit(['install'], noHome.appDir, 0, 'git dep with HOME unset', noHomeEnv);
+
+      // Overlong FAKEGIT_* name (>=64 chars total): skipped by the
+      // child env scrub (name buffer), the rest of the install
+      // succeeds.
+      const longName = `FAKEGIT_${'x'.repeat(70)}`;
+      const longVar = makeExtraGitApp('git-longvar');
+      const longEnv = scrubFakeEnv({ ...gitEnvBase, L_CACHE_DIR: longVar.cacheDir });
+      longEnv[longName] = '1';
+      localGit(['install'], longVar.appDir, 0, 'git dep with overlong FAKEGIT_ var', longEnv);
+    }
+
+    // (l) Extra ls-tree parser/capture arms: malformed headers,
+    // len-2 non-dotdot and plain-dir components (happy), the
+    // >1024 count arm, and the >1MiB capture-overflow arm.
+    {
+      const sha40x = '0'.repeat(40);
+      const validLpkgX = lsTreeEntry('lpkg.l', glibManifest);
+      const rawX = (mode, type, sha, size, path) =>
+        Buffer.from(`${mode} ${type} ${sha} ${size}\t${path}\0`);
+      function lstreeInstall(name, buf, expected) {
+        const { appDir, cacheDir } = makeExtraGitApp(`git-mat2-${name}`);
+        const lstreePathX = join(work, `glib-lstree2-${name}`);
+        writeFileSync(lstreePathX, buf);
+        const envObj = scrubFakeEnv({
+          ...gitEnvBase, FAKEGIT_LSTREE: lstreePathX, L_CACHE_DIR: cacheDir,
+        });
+        const res = localGit(['install'], appDir, expected, `git materialize2 ${name}`, envObj);
+        if (expected === 65) {
+          assert.match(res.stderr, /git materialize failed/);
+          checks++;
+        }
+        return res;
+      }
+      // 1. sp2 missing: malformed first, then a valid lpkg.l line.
+      lstreeInstall('sp2-missing', Buffer.concat([
+        Buffer.from('100644 blob\tlpkg.l\0'),
+        validLpkgX,
+      ]), 65);
+      // 2. Mode field is 3 chars, not 6.
+      lstreeInstall('mode-length', Buffer.from(`644 blob ${sha40x} 10\tx.l\0`), 65);
+      // 3. Type field is "blobx" (5 chars), not "blob".
+      lstreeInstall('type-length', Buffer.from(`100644 blobx ${sha40x} 10\tx.l\0`), 65);
+      // 4. Size starts with a letter.
+      lstreeInstall('size-letter-start', Buffer.from(`100644 blob ${sha40x} x12\tx.l\0`), 65);
+      // 5. Empty size: space then tab.
+      lstreeInstall('empty-size', Buffer.from(`100644 blob ${sha40x} \tx.l\0`), 65);
+      // 6. ".x" is a len-2 component that is not "..": happy (the
+      // fake checkout only copies the fixture tree, extra listing
+      // entries are ignored).
+      lstreeInstall('dotfile-component', Buffer.concat([
+        validLpkgX,
+        rawX('100644', 'blob', sha40x, '1', '.x/y.l'),
+      ]), 0);
+      // 7. Plain "abcd" directory component: happy.
+      lstreeInstall('abcd-dir', Buffer.concat([
+        validLpkgX,
+        rawX('100644', 'blob', sha40x, '1', 'abcd/y.l'),
+      ]), 0);
+      // 8. 2000 entries: count > 1024 arm (listing stays < 1MiB).
+      lstreeInstall('count-2000', Buffer.concat([
+        validLpkgX,
+        ...Array.from({ length: 1999 }, (_, i) =>
+          rawX('100644', 'blob', sha40x, '1', `f${String(i).padStart(4, '0')}.l`)),
+      ]), 65);
+      // 9. 20000 tiny entries (~1.3MiB): capture overflows at 1MiB
+      // before the parser (and its count check) ever runs.
+      lstreeInstall('capture-overflow', Buffer.concat(
+        Array.from({ length: 20000 }, (_, i) =>
+          rawX('100644', 'blob', sha40x, '1', `f${i}.l`)),
+      ), 65);
+      // 10. Type field length 4 but not "blob" ("tree"), entry first.
+      lstreeInstall('type-not-blob', Buffer.concat([
+        rawX('100644', 'tree', sha40x, '10', 'x.l'),
+        validLpkgX,
+      ]), 65);
+      // 11. Size field "1 2": digit, space, digit.
+      lstreeInstall('size-space', Buffer.concat([
+        validLpkgX,
+        rawX('100644', 'blob', sha40x, '1 2', 'x.l'),
+      ]), 65);
+      // 12. "ab" is a len-2 component that is not "..": happy.
+      lstreeInstall('ab-dir', Buffer.concat([
+        validLpkgX,
+        rawX('100644', 'blob', sha40x, '1', 'ab/c.l'),
+      ]), 0);
+      // 13. ".x" is a len-2 component that is not "..": happy.
+      lstreeInstall('dot-x-dir', Buffer.concat([
+        validLpkgX,
+        rawX('100644', 'blob', sha40x, '1', '.x/y.l'),
+      ]), 0);
+    }
+
+    // (m) Extra git URL rejection arms (fresh manifest each).
+    {
+      for (const [name, url] of [
+        ['port-too-big', 'https://example.com:99999/x.git'],
+        ['credential', 'https://user@example.com/x.git'],
+        ['localhost', 'https://localhost/x.git'],
+      ]) {
+        const manifestText =
+          '{\n  version = 1;\n  name = "app";\n  prefix = "app";\n  source = "src";\n' +
+          `  dependencies = [{ git = "${url}"; rev = "${gitRev}"; }];\n}\n`;
+        const { appDir, cacheDir } = makeExtraGitApp(`git-url2-${name}`, manifestText);
+        const envObj = scrubFakeEnv({ ...gitEnvBase, L_CACHE_DIR: cacheDir });
+        const res = localGit(['install'], appDir, 65, `git url2 ${name}`, envObj);
+        assert.match(res.stderr, /git fetch failed/);
+        checks++;
+      }
+    }
+
+    // (n) L_GIT_TIMEOUT_SEC parse fallbacks (happy fake fetch):
+    // junk, zero, and over-max all fall back to the default.
+    for (const [name, value] of [
+      ['abc', 'abc'], ['zero', '0'], ['huge', '99999'],
+    ]) {
+      const { appDir, cacheDir } = makeExtraGitApp(`git-timeout2-${name}`);
+      const envObj = scrubFakeEnv({ ...gitEnvBase, L_CACHE_DIR: cacheDir });
+      envObj.L_GIT_TIMEOUT_SEC = value;
+      localGit(['install'], appDir, 0, `git timeout2 env ${value}`, envObj);
+    }
+
+    // (o) Child-env kept-count cap: 70 extra FAKEGIT_* vars beyond
+    // the base SRC/LSTREE pair; the scrub keeps at most 64 and the
+    // install still succeeds.
+    {
+      const { appDir, cacheDir } = makeExtraGitApp('git-manyenv');
+      const envObj = scrubFakeEnv({ ...gitEnvBase, L_CACHE_DIR: cacheDir });
+      for (let i = 0; i < 70; i++) envObj[`FAKEGIT_X${i}`] = '1';
+      localGit(['install'], appDir, 0, 'git dep with 70 FAKEGIT_X vars', envObj);
+    }
+
+    // (p) Subcommand failure arms: init fails inside git_fetch,
+    // read-tree/checkout-index fail inside git_materialize.
+    {
+      for (const [name, varName, patternText] of [
+        ['init', 'FAKEGIT_FAIL_INIT', 'git fetch failed'],
+        ['read-tree', 'FAKEGIT_FAIL_READTREE', 'git materialize failed'],
+        ['checkout-index', 'FAKEGIT_FAIL_CHECKOUT', 'git materialize failed'],
+        ['mat-init', 'FAKEGIT_FAIL_MAT_INIT', 'git materialize failed'],
+        ['mat-fetch', 'FAKEGIT_FAIL_MAT_FETCH', 'git materialize failed'],
+      ]) {
+        const { appDir, cacheDir } = makeExtraGitApp(`git-fail2-${name}`);
+        const envObj = scrubFakeEnv({ ...gitEnvBase, L_CACHE_DIR: cacheDir });
+        envObj[varName] = '1';
+        const res = localGit(['install'], appDir, 65, `git fail ${name}`, envObj);
+        assert.match(res.stderr, new RegExp(patternText));
+        checks++;
+      }
     }
   }
 

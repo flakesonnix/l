@@ -88,13 +88,13 @@ A rejected `compile` writes no output. Notes:
   The evaluator emits equivalent JSON.
 - **Purity:** the evaluator program imports only `std.io` intrinsics
   and runs with no host bindings at all — `eval` binds no `std.fs`,
-  `std.env`, `std.hash`, `std.http`, `std.strings` or any other hostcall, so it can do no file,
+  `std.env`, `std.hash`, `std.http`, `std.strings`, `std.git` or any other hostcall, so it can do no file,
   process or other I/O beyond its stdin/stdout/stderr. The user
   `.lnix` file is data fed to that fixed program; it is never compiled
   or executed as L source or bytecode. Purity is by construction (a
   fixed evaluator, data input), not a reachability scan over user code.
 - **CLI bindings for `l run`:** `l run` (source `l` mode and
-  `bytecode` mode alike, after the mode gate) binds twenty-two hosts,
+  `bytecode` mode alike, after the mode gate) binds twenty-five hosts,
   all typed (`l_bind_host_typed`), before executing: the thirteen
   `stdlib::std::fs::*` hosts (`fs_open`, `fs_read_byte`,
   `fs_write_string`, `fs_close`, `fs_exists`, `fs_mkdir`, `fs_is_dir`,
@@ -104,8 +104,12 @@ A rejected `compile` writes no output. Notes:
   `stdlib::std::hash::*` hosts (`hash_new`, `hash_update`,
   `hash_final`, `hash_file`; stdlib/hash.l), the one
   `stdlib::std::http::*` host (`http_get_file`; stdlib/http.l — the
-  registry downloader, see [REGISTRY.md](REGISTRY.md)) and the one
-  `stdlib::std::strings::*` host (`str_slice`; stdlib/strings.l). Full signatures
+  registry downloader, see [REGISTRY.md](REGISTRY.md)), the one
+  `stdlib::std::strings::*` host (`str_slice`; stdlib/strings.l) and
+  the three `stdlib::std::git::*` hosts (`git_fetch`,
+  `git_materialize`, `git_verify`; stdlib/git.l — pinned Git
+  dependencies, see [Git hosts](BYTECODE.md#cli-bindings-l-run)).
+  Full signatures
   and error values are in [CLI bindings](BYTECODE.md#cli-bindings-l-run).
   A program whose
   host trailer disagrees with a typed CLI signature traps
@@ -143,8 +147,8 @@ Capability matrix by mode:
 
 | Mode | Executing verb | CLI bindings |
 | --- | --- | --- |
-| `l` (core source) | `run` | `std.fs` (13, incl. `fs_read_at`) + `std.env` (3) + `std.hash` (4) + `std.http` (1) + `std.strings` (1, `str_slice`), all typed (22 total) |
-| `bytecode` | `run` | same as core: `std.fs` + `std.env` + `std.hash` + `std.http` + `std.strings`, all typed |
+| `l` (core source) | `run` | `std.fs` (13, incl. `fs_read_at`) + `std.env` (3) + `std.hash` (4) + `std.http` (1) + `std.strings` (1, `str_slice`) + `std.git` (3, `git_fetch`/`git_materialize`/`git_verify`), all typed (25 total) |
+| `bytecode` | `run` | same as core: `std.fs` + `std.env` + `std.hash` + `std.http` + `std.strings` + `std.git`, all typed |
 | `nix` | `eval` only | none — fixed literal-only evaluator (`std.io` only), user file is data |
 | `shell`, `test`, `build`, `ui` | none (reserved) | none — every verb exits 65 before execution |
 
@@ -193,9 +197,18 @@ Semantics and limitations:
 [Invoking via `l pkg`](LPKG.md#invoking-via-l-pkg). In short: `l`
 resolves its own path via `readlink("/proc/self/exe")` (`l` parses no
 file, manifest or mode for `pkg`), then routes by command (see the
-matrix). Because `execv` replaces the process, the backend's streams
-and exit status pass through unchanged. Failure to locate `l`
-itself exits 74.
+matrix). Dispatch is **fork+wait** (`run_pkg_wait` in `main.c`), not
+exec-replacement: the parent forks, the child `execv`s the backend,
+and the parent `waitpid`s for it (retrying on `EINTR`), so the
+backend's streams are inherited unchanged and its **exit code is
+preserved verbatim** (`WEXITSTATUS` is returned as-is). If the child
+is killed by a signal, the parent resets that signal to its default
+disposition and re-raises it in itself, so the shell observes signal
+death (128 + signal number), not an exit code. **74** occurs only on
+fork failure, on a non-`EINTR` `waitpid` failure, or when `execv` of
+the backend fails in the child (the child reports `cannot execute`
+and exits 74, which the parent propagates). Failure to locate `l`
+itself also exits 74.
 
 Routing matrix (`run_pkg` in `main.c`):
 
@@ -203,21 +216,29 @@ Routing matrix (`run_pkg` in `main.c`):
 | --- | --- |
 | `install …` | native: `l run <lpkg-native.lbc> -- install …` |
 | `add <name> …` where `<name>` is name-form (first char is not `.` or `-` and contains no `/`) | native, as above (`-- add …`) |
-| everything else (including path-form `add ./x`, `add -…`, `add a/b`, and all other verbs) | Node sibling `lpkg` beside `l`, remaining arguments forwarded verbatim |
+| `add --git <url> --rev <rev> …` (first `add` argument exactly `--git`) | native, as above (`-- add --git …`) |
+| `tree …` | native, as above (`-- tree …`) |
+| everything else (including path-form `add ./x`, `add -…` other than `--git`, `add a/b`, and all other verbs — `new`, `check`, `build`, `run`, `fetch`, `lock`, `remove`, …) | Node sibling `lpkg` beside `l`, remaining arguments forwarded verbatim |
 
 Native lookup, in order: `<exe-dir>/lpkg-native.lbc`, else
 `<exe-dir>/../libexec/lpkg/lpkg-native.lbc` (the installed layout).
 If neither is readable, a native-routed command falls back to the
 Node sibling; only if that sibling is also missing (or cannot be
 executed) does it exit 74 — so both-missing is 74, native-missing
-alone is not an error. If the native file is found but re-executing
-`l run` itself fails, that exits 74 with no Node fallback.
+alone is not an error. If the native file is found but `execv` of
+`l run` itself fails in the child, that exits 74 with no Node
+fallback.
+
+Note on `check`: the native installer (`local.l`) implements a
+resolve-and-hash `check` internally, but `l pkg check` is **not**
+routed to it — it stays on the Node sibling, whose `check` also
+compile-checks the project (see [PHASE2.md](PHASE2.md) Phase 3.5).
 
 Layouts:
 
 | Layout | Sibling `lpkg`? | `l pkg …` |
 | --- | --- | --- |
-| Dev checkout (`make lpkg` → `build/lpkg`, `build/lpkg-native.lbc` beside `build/l`) | yes | native for `install`/name-`add`, Node otherwise |
+| Dev checkout (`make lpkg` → `build/lpkg`, `build/lpkg-native.lbc` beside `build/l`) | yes | native for `install`, name- and `--git`-form `add`, and `tree`; Node otherwise |
 | Dev checkout, bare `make` (only `build/l`) | no | 74 |
 | Nix compiler package (`bin/l` only) | no | 74 |
 | Nix `lpkg` package (`bin/l` + `bin/lpkg`, native under `libexec/lpkg/`) | yes | works (routing as above) |
@@ -240,17 +261,20 @@ Layouts:
 Capability note: host calls can now transfer `string` parameters and
 results (`string_view` / `copy_string` / `intern_string`; see
 [Host calls](BYTECODE.md#host-calls)). For `l run` on Core/bytecode
-programs the CLI binds five such modules — `std.fs`, `std.env`,
-`std.hash`, `std.http` and `std.strings` — all typed (above). Process and time capabilities remain
-embedder-supplied (`l_bind_host`/`l_bind_host_typed`) with no CLI
-bindings, and `.lsh` remains a reserved name with no verb.
+programs the CLI binds six such modules — `std.fs`, `std.env`,
+`std.hash`, `std.http`, `std.strings` and `std.git` — all typed
+(25 total; above). No general process or time capability is bound for
+L programs (the `std.git` hosts' `git` spawns are host-internal);
+process/time capabilities otherwise remain embedder-supplied
+(`l_bind_host`/`l_bind_host_typed`) with no CLI bindings, and `.lsh`
+remains a reserved name with no verb.
 
 ## Security notes
 
 - Extension and `--mode` are classification only; they add no
   capabilities by themselves. CLI bindings are explicit and
   verb-gated: `l run` binds the typed `std.fs`/`std.env`/`std.hash`/
-  `std.http`/`std.strings` hosts for Core/bytecode programs (which passed the mode gate);
+  `std.http`/`std.strings`/`std.git` hosts for Core/bytecode programs (which passed the mode gate);
   reserved modes exit 65 before execution and bind nothing, `eval`
   binds nothing, and any other host function traps (70, "unbound
   host function") — a trailer mismatch against a typed CLI host traps

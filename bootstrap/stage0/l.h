@@ -332,6 +332,7 @@ void l_bind_cli_env(Context *); /* Binds std.env CLI hosts; pair with cli_argv s
 void l_bind_cli_hash(Context *); /* Binds std.hash CLI hosts; resets hash slots. */
 void l_bind_cli_http(Context *); /* Binds std.http CLI hosts (dlopen'ed libssl for https). */
 void l_bind_cli_strings(Context *); /* Binds std.strings CLI hosts (str_slice). */
+void l_bind_cli_git(Context *); /* Binds std.git CLI hosts (pinned fetch/materialize/verify). */
 int l_main(int, char **);
 
 #endif

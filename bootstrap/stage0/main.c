@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #define _XOPEN_SOURCE 700
 #include "l.h"
@@ -8,6 +9,10 @@
 #include <string.h>
 #include <dirent.h>
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <time.h>
 #ifdef L_COVERAGE
 void __gcov_dump(void);
 #endif
@@ -75,13 +80,20 @@ static int run_pkg_wait(const char *path, char **argv) {
 #endif
     }
     int status = 0;
-    (void)waitpid(pid, &status, 0);
-    int rc = WIFEXITED(status) ? WEXITSTATUS(status) : 74;
+    bool reaped = waitpid(pid, &status, 0) == pid;
+    while (!reaped && errno == EINTR) reaped = waitpid(pid, &status, 0) == pid;
+    if (!reaped) return 74;
+    if (WIFSIGNALED(status)) {
+        int sig = WTERMSIG(status);
+        signal(sig, SIG_DFL);
 #ifdef L_COVERAGE
-    return (__gcov_dump(), rc);
+        (void)(__gcov_dump(), raise(sig), 74);
 #else
-    return rc;
+        raise(sig);
+        return 74;
 #endif
+    }
+    return WEXITSTATUS(status);
 }
 static int run_pkg(int argc, char **argv) {
     char self[4096];
@@ -96,10 +108,11 @@ static int run_pkg(int argc, char **argv) {
     /* Native (in-L) backend serves `install` and name-form `add`;
        everything else falls through to the Node lpkg sibling. */
     bool native = false;
-    if (argc >= 3 && !strcmp(argv[2], "install")) native = true;
+    if (argc >= 3 && (!strcmp(argv[2], "install") || !strcmp(argv[2], "tree"))) native = true;
     else if (argc >= 4 && !strcmp(argv[2], "add")) {
         const char *arg = argv[3];
-        native = arg[0] != '.' && arg[0] != '-' && !strchr(arg, '/');
+        native = !strcmp(arg, "--git") ||
+                 (arg[0] != '.' && arg[0] != '-' && !strchr(arg, '/'));
     }
     if (native) {
         char sibling[8192], installed[8192];
@@ -118,7 +131,9 @@ static int run_pkg(int argc, char **argv) {
             nargv[3] = "--";
             for (int i = 2; i < argc; ++i) nargv[i + 2] = argv[i];
             nargv[argc + 2] = NULL;
-            return run_pkg_wait(self, nargv);
+            int rc = run_pkg_wait(self, nargv);
+            free(nargv);
+            return rc;
         }
     }
     char exe[8192];
@@ -820,6 +835,237 @@ static int32_t cli_hash_file(HostCall *call) {
     return 0;
 }
 
+/* --- std.git: targeted git spawns for pinned dependencies. No shell:
+   argv arrays via execvp with a scrubbed environment. The child
+   inherits stdout captured into a bounded buffer; stderr goes to
+   /dev/null. Timeout uses SIGALRM (handler without SA_RESTART) so a
+   blocked read wakes with EINTR and the child is killed. Result is
+   the child exit code, or -1 on spawn/timeout/overflow failure. --- */
+static unsigned char cli_git_out[1024 * 1024];
+static uint32_t cli_git_out_len;
+static volatile sig_atomic_t cli_git_timed_out;
+static void cli_git_on_alarm(int sig) {
+    (void)sig;
+    cli_git_timed_out = 1;
+}
+static int cli_git_timeout(void) {
+    const char *text = getenv("L_GIT_TIMEOUT_SEC");
+    if (!text) return 120;
+    char *end = NULL;
+    long value = strtol(text, &end, 10);
+    if (end == text || value <= 0 || value > 3600) return 120;
+    return (int)value;
+}
+static void cli_git_child_env(const char *protocol) {
+    const char *path_value = getenv("PATH");
+    const char *home_value = getenv("HOME");
+    static char *kept[64];
+    unsigned kept_count = 0;
+    for (char **e = environ; *e; ++e)
+        if (!strncmp(*e, "FAKEGIT_", 8) && kept_count < 64) kept[kept_count++] = *e;
+    clearenv();
+    setenv("PATH", path_value ? path_value : "/usr/bin:/bin", 1);
+    if (home_value) setenv("HOME", home_value, 1);
+    setenv("GIT_ALLOW_PROTOCOL", protocol, 1);
+    setenv("GIT_TERMINAL_PROMPT", "0", 1);
+    setenv("GIT_CONFIG_NOSYSTEM", "1", 1);
+    setenv("GIT_CONFIG_GLOBAL", "/dev/null", 1);
+    setenv("GIT_CONFIG_SYSTEM", "/dev/null", 1);
+    for (unsigned i = 0; i < kept_count; ++i) {
+        /* environ entries always contain '=' (execve format). */
+        char *eq = strchr(kept[i], '=');
+        char name[64];
+        size_t nlen = (size_t)(eq - kept[i]);
+        if (nlen < sizeof(name)) {
+            memcpy(name, kept[i], nlen);
+            name[nlen] = '\0';
+            setenv(name, eq + 1, 1);
+        }
+    }
+}
+static int cli_run_git(char *const argv[], const char *protocol) {
+    int fds[2];
+    if (pipe(fds)) return -1;
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(fds[0]);
+        close(fds[1]);
+        return -1;
+    }
+    if (!pid) {
+        int devnull = open("/dev/null", O_WRONLY);
+        dup2(devnull, 2);
+        close(devnull);
+        dup2(fds[1], 1);
+        close(fds[0]);
+        close(fds[1]);
+        cli_git_child_env(protocol);
+#ifdef L_COVERAGE
+        (void)(__gcov_dump(), execvp("git", argv), _exit(127));
+#else
+        execvp("git", argv);
+        _exit(127);
+#endif
+    }
+    close(fds[1]);
+    struct sigaction action = {0}, previous = {0};
+    action.sa_handler = cli_git_on_alarm;
+    sigemptyset(&action.sa_mask);
+    cli_git_timed_out = 0;
+    (void)sigaction(SIGALRM, &action, &previous);
+    alarm((unsigned)cli_git_timeout());
+    cli_git_out_len = 0;
+    bool overflow = false;
+    for (;;) {
+        unsigned char chunk[8192];
+        ssize_t n = read(fds[0], chunk, sizeof(chunk));
+        if (n < 0 && cli_git_timed_out) {
+            kill(pid, SIGKILL);
+            break;
+        }
+        if (n < 0) continue; /* EINTR (or other transient read error): retry until alarm/EOF. */
+        if (!n) break;
+        if (cli_git_out_len + (uint32_t)n > sizeof(cli_git_out)) {
+            overflow = true;
+            kill(pid, SIGKILL);
+            break;
+        }
+        memcpy(cli_git_out + cli_git_out_len, chunk, (size_t)n);
+        cli_git_out_len += (uint32_t)n;
+    }
+    alarm(0);
+    (void)sigaction(SIGALRM, &previous, NULL);
+    close(fds[0]);
+    int status = 0;
+    (void)waitpid(pid, &status, 0);
+    if (cli_git_timed_out || overflow) return -1;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+static bool cli_git_rev_valid(const char *rev) {
+    if (strlen(rev) != 40) return false;
+    for (unsigned i = 0; i < 40; ++i) {
+        char c = rev[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    }
+    return true;
+}
+static bool cli_git_verify(const char *bare, const char *rev) {
+    char *const argv[] = {"git", "-C", (char *)bare, "rev-parse", "refs/lpkg/pinned^{commit}", NULL};
+    if (cli_run_git(argv, "https")) return false;
+    return cli_git_out_len == 41 && !memcmp(cli_git_out, rev, 40) && cli_git_out[40] == '\n';
+}
+
+static bool cli_git_url_public(const char *url) {
+    CliUrl parsed;
+    if (!cli_parse_url(url, &parsed) || !parsed.tls) return false;
+    const char *auth = url + 8;
+    const char *slash = strchr(auth, '/');
+    const char *auth_end = slash ? slash : auth + strlen(auth);
+    for (const char *q = auth; q < auth_end; ++q)
+        if (*q == '@') return false;
+    return !cli_is_local_host(parsed.host);
+}
+static int32_t cli_git_fetch(HostCall *call) {
+    char url[1024], rev[64], dest[1024];
+    call->result[0] = -1;
+    if (cli_path(call, call->args[0], url, sizeof(url)) < 0) return 0;
+    if (cli_path(call, call->args[1], rev, sizeof(rev)) < 0) return 0;
+    if (cli_path(call, call->args[2], dest, sizeof(dest)) < 0) return 0;
+    if (!cli_git_rev_valid(rev)) return 0;
+    if (!cli_git_url_public(url)) return 0;
+    char *init_argv[] = {"git", "init", "--bare", "--template=", dest, NULL};
+    if (cli_run_git(init_argv, "https")) return 0;
+    char refspec[128];
+    (void)snprintf(refspec, sizeof(refspec), "%s:refs/lpkg/pinned", rev);
+    char *fetch_argv[] = {"git", "-C", dest, "fetch", "--depth=1", "--no-tags",
+                          "--no-auto-maintenance", "--no-recurse-submodules", "--", url, refspec, NULL};
+    if (cli_run_git(fetch_argv, "https")) return 0;
+    if (!cli_git_verify(dest, rev)) return 0;
+    call->result[0] = 0;
+    return 0;
+}
+static int32_t cli_git_verify_host(HostCall *call) {
+    char bare[1024], rev[64];
+    if (cli_path(call, call->args[0], bare, sizeof(bare)) < 0) { call->result[0] = 0; return 0; }
+    if (cli_path(call, call->args[1], rev, sizeof(rev)) < 0) { call->result[0] = 0; return 0; }
+    if (!cli_git_rev_valid(rev)) { call->result[0] = 0; return 0; }
+    call->result[0] = cli_git_verify(bare, rev);
+    return 0;
+}
+static int32_t cli_git_materialize(HostCall *call) {
+    char bare[1024], rev[64], dest[1024];
+    call->result[0] = -1;
+    if (cli_path(call, call->args[0], bare, sizeof(bare)) < 0) return 0;
+    if (cli_path(call, call->args[1], rev, sizeof(rev)) < 0) return 0;
+    if (cli_path(call, call->args[2], dest, sizeof(dest)) < 0) return 0;
+    if (!cli_git_rev_valid(rev)) return 0;
+    char *lstree_argv[] = {"git", "-C", bare, "ls-tree", "-r", "-z", "-l", rev, NULL};
+    if (cli_run_git(lstree_argv, "https")) return 0;
+    const unsigned char *p = cli_git_out;
+    const unsigned char *end = cli_git_out + cli_git_out_len;
+    uint32_t count = 0;
+    uint64_t total = 0;
+    bool seen_lpkg = false;
+    while (p < end) {
+        const unsigned char *tab = memchr(p, '\t', (size_t)(end - p));
+        if (!tab) return 0;
+        const unsigned char *sp1 = memchr(p, ' ', (size_t)(tab - p));
+        if (!sp1) return 0;
+        const unsigned char *sp2 = memchr(sp1 + 1, ' ', (size_t)(tab - (sp1 + 1)));
+        if (!sp2) return 0;
+        const unsigned char *sp3 = memchr(sp2 + 1, ' ', (size_t)(tab - (sp2 + 1)));
+        if (!sp3) return 0;
+        if (sp1 - p != 6 || (memcmp(p, "100644", 6) && memcmp(p, "100755", 6))) return 0;
+        if (sp2 - sp1 - 1 != 4 || memcmp(sp1 + 1, "blob", 4)) return 0;
+        const unsigned char *sz = sp3 + 1;
+        if (sz == tab || *sz < '0' || *sz > '9') return 0;
+        uint64_t fsize = 0;
+        while (sz < tab && *sz >= '0' && *sz <= '9') {
+            fsize = fsize * 10 + (uint64_t)(*sz - '0');
+            ++sz;
+        }
+        if (sz != tab || fsize > 65535) return 0;
+        total += fsize;
+        if (total > 4u * 1024u * 1024u) return 0;
+        if (++count > 1024) return 0;
+        const unsigned char *path = tab + 1;
+        const unsigned char *nul = memchr(path, 0, (size_t)(end - path));
+        if (!nul) return 0;
+        size_t plen = (size_t)(nul - path);
+        if (!plen || path[0] == '/') return 0;
+        size_t i = 0;
+        while (i <= plen) {
+            size_t j = i;
+            while (j < plen && path[j] != '/') {
+                if (path[j] == '\\') return 0;
+                ++j;
+            }
+            size_t clen = j - i;
+            if (!clen) return 0;
+            if (clen == 2 && path[i] == '.' && path[i + 1] == '.') return 0;
+            if (clen == 1 && path[i] == '.') return 0;
+            if (clen == 4 && !memcmp(path + i, ".git", 4)) return 0;
+            i = j + 1;
+        }
+        if (plen == 6 && !memcmp(path, "lpkg.l", 6)) seen_lpkg = true;
+        p = nul + 1;
+    }
+    if (!seen_lpkg) return 0;
+    char *init_argv[] = {"git", "init", dest, NULL};
+    if (cli_run_git(init_argv, "https")) return 0;
+    char refspec[128];
+    (void)snprintf(refspec, sizeof(refspec), "%s:refs/lpkg/pinned", rev);
+    char *fetch_argv[] = {"git", "-C", dest, "fetch", "--depth=1", "--no-tags",
+                          "--no-recurse-submodules", "--", bare, refspec, NULL};
+    if (cli_run_git(fetch_argv, "file")) return 0;
+    char *read_argv[] = {"git", "-C", dest, "read-tree", rev, NULL};
+    if (cli_run_git(read_argv, "https")) return 0;
+    char *co_argv[] = {"git", "-C", dest, "checkout-index", "-a", "-f", NULL};
+    if (cli_run_git(co_argv, "https")) return 0;
+    call->result[0] = 0;
+    return 0;
+}
+
 typedef struct { HostFn fn; uint32_t args; } CliHost;
 /* Single signature guard for every CLI host: crafted bytecode whose
    trailer disagrees with the bound shape traps instead of crashing. */
@@ -888,6 +1134,9 @@ static CliHost cli_host_env_getenv = {cli_env_getenv, 1};
 static CliHost cli_host_hash_file = {cli_hash_file, 1};
 static CliHost cli_host_http_get_file = {cli_http_get_file, 2};
 static CliHost cli_host_str_slice = {cli_str_slice, 3};
+static CliHost cli_host_git_fetch = {cli_git_fetch, 3};
+static CliHost cli_host_git_materialize = {cli_git_materialize, 3};
+static CliHost cli_host_git_verify = {cli_git_verify_host, 2};
 static CliHost cli_host_fs_read_at = {cli_fs_read_at, 3};
 static CliHost cli_host_hash_new = {cli_hash_new, 0};
 static CliHost cli_host_hash_update = {cli_hash_update, 2};
@@ -924,6 +1173,11 @@ void l_bind_cli_hash(Context *ctx) {
 }
 void l_bind_cli_strings(Context *ctx) {
     l_bind_host_typed(ctx, "stdlib::std::strings::str_slice", cli_dispatch, &cli_host_str_slice, TY_STRING, (Type[]){TY_STRING, TY_INT, TY_INT}, 3);
+}
+void l_bind_cli_git(Context *ctx) {
+    l_bind_host_typed(ctx, "stdlib::std::git::git_fetch", cli_dispatch, &cli_host_git_fetch, TY_INT, (Type[]){TY_STRING, TY_STRING, TY_STRING}, 3);
+    l_bind_host_typed(ctx, "stdlib::std::git::git_materialize", cli_dispatch, &cli_host_git_materialize, TY_INT, (Type[]){TY_STRING, TY_STRING, TY_STRING}, 3);
+    l_bind_host_typed(ctx, "stdlib::std::git::git_verify", cli_dispatch, &cli_host_git_verify, TY_INT, (Type[]){TY_STRING, TY_STRING}, 2);
 }
 void l_bind_cli_http(Context *ctx) {
     l_bind_host_typed(ctx, "stdlib::std::http::http_get_file", cli_dispatch, &cli_host_http_get_file, TY_INT, (Type[]){TY_STRING, TY_STRING}, 2);
@@ -1051,6 +1305,7 @@ int l_main(int argc, char **argv) {
             l_bind_cli_hash(ctx);
             l_bind_cli_http(ctx);
             l_bind_cli_strings(ctx);
+            l_bind_cli_git(ctx);
             ctx->status = (int)((uint32_t)execute_program(ctx, p) & 255u);
         }
         if (dump) {

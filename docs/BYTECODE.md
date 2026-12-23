@@ -78,8 +78,9 @@ to ordinary callable functions with fixed bodies. Host externs lower to
 `host.call` against the serialized host table (names and signatures are
 now serialized); the VM resolves them only against embedder bindings —
 L programs have no dynamic symbol lookup or `dlsym` (the CLI's HTTP host
-internally `dlopen`s `libssl` for TLS; see CLI bindings below — that is
-host-internal and not exposed to L).
+internally `dlopen`s `libssl` for TLS and its git host internally spawns
+`git`; see CLI bindings below — both are host-internal and not exposed
+to L).
 
 ## Verification and execution
 
@@ -264,17 +265,19 @@ resolving it.
 ### CLI bindings (`l run`)
 
 For `l run` only — source `l` (core) mode and `bytecode` mode alike,
-after the mode gate — the CLI binds twenty-two hosts, all typed
+after the mode gate — the CLI binds twenty-five hosts, all typed
 (`l_bind_host_typed` via `l_bind_cli_fs`/`l_bind_cli_env`/`l_bind_cli_hash`/
-`l_bind_cli_http`/`l_bind_cli_strings` in `main.c`: `std.fs` ×13,
-`std.env` ×3, `std.hash` ×4, `std.http` ×1, `std.strings` ×1), so a
+`l_bind_cli_http`/`l_bind_cli_strings`/`l_bind_cli_git` in `main.c`:
+`std.fs` ×13, `std.env` ×3, `std.hash` ×4, `std.http` ×1,
+`std.strings` ×1, `std.git` ×3 — 25 total), so a
 bytecode trailer disagreeing with a CLI shape traps
 70 (`host binding signature mismatch`) before the entry function runs.
 `check`/`compile`/`inspect` and `l eval` bind nothing; reserved modes
 are gated (65) and never reach execution. Any other host extern still
 traps (70, "unbound host function"). Link names are
 `stdlib::std::<module>::<name>`; signatures (`stdlib/fs.l`,
-`stdlib/env.l`, `stdlib/hash.l`, `stdlib/http.l`, `stdlib/strings.l`):
+`stdlib/env.l`, `stdlib/hash.l`, `stdlib/http.l`, `stdlib/strings.l`,
+`stdlib/git.l`):
 
 | Module | Host | Signature | Result / errors |
 | --- | --- | --- | --- |
@@ -299,6 +302,9 @@ traps (70, "unbound host function"). Link names are
 | `std.hash` | `hash_final` | `string(int)` | 64-char lowercase hex digest, frees the handle; `""` invalid handle |
 | `std.hash` | `hash_file` | `string(string)` | 64-char lowercase hex SHA-256 of the file's contents (streamed); `""` on failure (missing/unreadable/read error, or overlong/NUL path) |
 | `std.http` | `http_get_file` | `int(string, string)` | `0` ok; `-1` transport/write failure; `-2` malformed URL or response, non-200, missing `Content-Length`, or plain `http://` to a non-local host (see HTTP policy below); `-3` body over 16 MiB; `-4` TLS unavailable for `https://` (see HTTP semantics below) |
+| `std.git` | `git_fetch` | `int(string, string, string)` | `0` ok: a bare repo exists at `dest` holding exactly the pinned rev at `refs/lpkg/pinned`, pin verified; `-1` on any failure (invalid path cells/rev, rejected URL, or any git step failing — see Git hosts below) |
+| `std.git` | `git_materialize` | `int(string, string, string)` | `0` ok: the pinned tree from `bare` was prevalidated (`ls-tree`, below) and checked out into `dest`; `-1` on any failure (invalid rev, prevalidation failure, or any git step failing) |
+| `std.git` | `git_verify` | `int(string, string)` | `1` when `refs/lpkg/pinned^{commit}` in `bare` equals `rev`, else `0` (including an invalid `rev`/path) |
 | `std.strings` | `str_slice` | `string(string, int, int)` | bytes `[start, start+length)` of the first string as a new string; `""` when the range is out of bounds (negative start/length, or past the end) |
 
 Filesystem paths longer than the CLI's 1024-byte buffer or containing
@@ -349,6 +355,63 @@ the host enables peer verification (`SSL_set_verify` with
 sets the expected hostname with `SSL_set1_host`, and sends SNI via
 `SSL_ctrl(ssl, 55, 0, host)` — `SSL_CTRL_SET_TLSEXT_HOSTNAME`, the
 `SSL_set_tlsext_host_name` equivalent (`main.c`).
+
+Git hosts (`std.git`, `stdlib/git.l`): targeted `git` spawns for pinned
+dependencies — no shell anywhere; each step is an argv array run host-side
+via `execvp("git", …)` (`cli_run_git` in `main.c`). The child's stdout is
+captured into a 1 MiB buffer (overflow kills the child and fails the
+step), its stderr goes to `/dev/null`, and a nonzero/signalled git exit
+is a failure. Signatures are in the table above; `git_fetch` and
+`git_materialize` report `0`/`-1` in their result cell, `git_verify`
+reports `1`/`0`. All three also fail (`-1`, resp. `0`) on an invalid rev
+or an overlong/NUL path argument.
+
+- **Rev and URL policy.** A rev must be exactly 40 lowercase hex digits
+  (`cli_git_rev_valid`) — a full commit, never a branch, tag or
+  abbreviation. `git_fetch` additionally requires a public `https://`
+  URL (`cli_git_url_public`): the URL must parse as `https`, the
+  authority must contain no `@` (no embedded credentials), and the host
+  must not be local — `cli_is_local_host` rejects, syntactically,
+  `localhost`/`*.localhost`, `*.local`, `::1`, `127.*`, `10.*`,
+  `192.168.*` and `172.16.*`–`172.31.*`. The check is syntactic only:
+  the name is not resolved or pinned for it, so DNS rebinding to a
+  private address remains a residual risk (as with the Node adapter).
+- **`git_fetch(url, rev, dest)`** runs `git init --bare --template=
+  dest`, then `git fetch --depth=1 --no-tags --no-auto-maintenance
+  --no-recurse-submodules -- url rev:refs/lpkg/pinned`, then verifies
+  the pin (below). Any step failing leaves `dest` as-is (possibly a
+  partial bare repo; there is no delete host).
+- **`git_verify(bare, rev)`** runs `git rev-parse
+  refs/lpkg/pinned^{commit}` in `bare` and returns `1` only when that
+  succeeds and prints exactly `rev` (40 hex digits plus a newline).
+- **`git_materialize(bare, rev, dest)`** first prevalidates the whole
+  tree from `git ls-tree -r -z -l rev` in `bare` (`cli_git_materialize`):
+  every record must be a `100644`/`100755` `blob` with a DECIMAL size of
+  at most 65535 bytes; at most 1024 entries and 4 MiB total; every path
+  non-empty, not leading with `/`, with no empty, `.` or `..` component,
+  no `.git` component and no `\`; and a root `lpkg.l` must be present.
+  Only then does it check the tree out: `git init dest`, a depth-1
+  `--no-tags --no-recurse-submodules` fetch of
+  `rev:refs/lpkg/pinned` from the local `bare`, `git read-tree rev`,
+  and `git checkout-index -a -f`. A failure in those later steps can
+  leave a partial checkout in `dest`.
+- **Timeout.** Each individual git step runs under an `alarm()` bound by
+  **`L_GIT_TIMEOUT_SEC`** (`cli_git_timeout`): unset, with no leading
+  digits, `<= 0` or `> 3600` all fall back to the default of **120
+  seconds** (accepted range is 1–3600).
+  The `SIGALRM` handler has no `SA_RESTART`, so a blocked read wakes
+  with `EINTR`, the child is killed, and the step fails.
+- **Scrubbed child environment.** The child runs with `clearenv()`
+  followed only by: `PATH` (inherited, or `/usr/bin:/bin` when unset),
+  `HOME` (when set), `GIT_ALLOW_PROTOCOL` for the step (`https` for
+  remote fetches and local repo operations; `file` for materialize's
+  fetch from the local bare repo), `GIT_TERMINAL_PROMPT=0`,
+  `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null` and
+  `GIT_CONFIG_SYSTEM=/dev/null`. One deliberate exception, documented
+  honestly as a **test hook**: up to 64 environment variables whose
+  names start with `FAKEGIT_` are preserved through the scrub, so test
+  fixtures can configure a fake `git` (resolved via the preserved
+  `PATH`). Nothing else from the parent environment reaches the child.
 
 Tail args: tokens after the first `--` in
 `l run FILE [--manifest PACKAGE.json] -- tail...` (or the `.lbc` form)

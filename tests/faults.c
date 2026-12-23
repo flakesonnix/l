@@ -3,8 +3,10 @@
 
 #include <errno.h>
 #include <stdlib.h>
+#include <signal.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include "source.h"
 
@@ -17,6 +19,8 @@ int __real_fclose(FILE *);
 int __real_stat(const char *, struct stat *);
 ssize_t __real_readlink(const char *, char *, size_t);
 pid_t __real_fork(void);
+int __real_pipe(int *);
+pid_t __real_waitpid(pid_t, int *, int);
 FILE *__real_tmpfile(void);
 size_t __real_fwrite(const void *, size_t, size_t, FILE *);
 static bool fail_allocation;
@@ -85,6 +89,18 @@ static bool fail_fork;
 pid_t __wrap_fork(void) {
     if (fail_fork) return -1;
     return __real_fork();
+}
+static bool fail_pipe;
+static int wait_mode;
+static int wait_eintr_left;
+int __wrap_pipe(int *fds) {
+    if (fail_pipe) { errno = EMFILE; return -1; }
+    return __real_pipe(fds);
+}
+pid_t __wrap_waitpid(pid_t pid, int *status, int options) {
+    if (wait_mode == 2) { errno = ECHILD; return -1; }
+    if (wait_mode == 1 && wait_eintr_left) { --wait_eintr_left; errno = EINTR; return -1; }
+    return __real_waitpid(pid, status, options);
 }
 FILE *__wrap_tmpfile(void) {
     if (fail_tmpfile) return NULL;
@@ -368,6 +384,109 @@ static void pkg_fork_failure(Context *ctx) {
     if (l_main(3, (char *[]){"l", "pkg", "install"}) != 74) exit(1);
     fail_fork = false;
 }
+static void fault_git_program_dest(const char *dest) {
+    char cwd[4096];
+    if (!getcwd(cwd, sizeof(cwd))) exit(1);
+    char manifest[8192];
+    if (snprintf(manifest, sizeof(manifest), "{\"version\":1,\"package\":\"test\",\"module_roots\":[{\"package\":\"test\",\"prefix\":\"\",\"path\":\".\"},{\"package\":\"stdlib\",\"prefix\":\"std\",\"path\":\"%s/stdlib\"}],\"dependencies\":[{\"from\":\"test\",\"to\":\"stdlib\"}]}", cwd) >= (int)sizeof(manifest)) exit(1);
+    char source[512];
+    if (snprintf(source, sizeof(source), "module input;import std.git as git;int main(){return git::git_fetch(\"https://example.com/x.git\",\"0123456789abcdef0123456789abcdef01234567\",\"%s\");}", dest) >= (int)sizeof(source)) exit(1);
+    /* Entry .l files must sit at the mapped path for `module input` (build/input.l). */
+    put_file("build/input.l", source);
+    put_file("build/fault-git-package.json", manifest);
+}
+static void fault_git_program(void) { fault_git_program_dest("build/fault-bare"); }
+static void git_pipe_failure(Context *ctx) {
+    (void)ctx;
+    fault_git_program();
+    fail_pipe = true;
+    char *args[] = {"l", "run", "build/input.l", "--manifest", "build/fault-git-package.json"};
+    int result = l_main(5, args);
+    fail_pipe = false;
+    if (result != 255) exit(1);
+    remove("build/input.l"); remove("build/fault-git-package.json");
+}
+static void git_fork_failure(Context *ctx) {
+    (void)ctx;
+    fault_git_program();
+    fail_fork = true;
+    char *args[] = {"l", "run", "build/input.l", "--manifest", "build/fault-git-package.json"};
+    int result = l_main(5, args);
+    fail_fork = false;
+    if (result != 255) exit(1);
+    remove("build/input.l"); remove("build/fault-git-package.json");
+}
+static void git_read_eintr_noop(int sig) { (void)sig; }
+static void git_read_eintr(Context *ctx) {
+    (void)ctx;
+    char cwd[4096];
+    if (!getcwd(cwd, sizeof(cwd))) exit(1);
+    if (mkdir("build/fakebin", 0777) && errno != EEXIST) exit(1);
+    put_file("build/fakebin/git",
+        "#!/bin/sh\n"
+        "dir=\n"
+        "if [ \"$1\" = \"-C\" ]; then dir=$2; shift 2; fi\n"
+        "cmd=$1; shift\n"
+        "last=\n"
+        "for a in \"$@\"; do last=$a; done\n"
+        "case \"$cmd\" in\n"
+        "init) mkdir -p \"$last\" ;;\n"
+        "fetch) i=0; while [ $i -lt 20 ]; do kill -CHLD $PPID; sleep 0.05; i=$((i+1)); done; printf '%s\\n' \"${last%%:*}\" >\"$dir/rev\"; touch \"$dir/.ran\"; printf '%s' \"$PPID\" >\"$dir/.ppid\" ;;\n"
+        "rev-parse) cat \"$dir/rev\" ;;\n"
+        "esac\n");
+    if (chmod("build/fakebin/git", 0755)) exit(1);
+    fault_git_program_dest("build/fault-git-bare");
+    const char *orig_path = getenv("PATH");
+    char saved_path[4096];
+    if (!orig_path || strlen(orig_path) >= sizeof(saved_path)) exit(1);
+    strcpy(saved_path, orig_path);
+    char new_path[8192];
+    if (snprintf(new_path, sizeof(new_path), "%s/build/fakebin:%s", cwd, saved_path) >= (int)sizeof(new_path)) exit(1);
+    if (setenv("PATH", new_path, 1)) exit(1);
+    struct sigaction action = {0};
+    action.sa_handler = git_read_eintr_noop;
+    sigemptyset(&action.sa_mask);
+    action.sa_flags = 0; /* No SA_RESTART: SIGCHLD must interrupt read(). */
+    if (sigaction(SIGCHLD, &action, NULL)) exit(1);
+    char *args[] = {"l", "run", "build/input.l", "--manifest", "build/fault-git-package.json"};
+    int result = l_main(5, args);
+    action.sa_handler = SIG_DFL;
+    (void)sigaction(SIGCHLD, &action, NULL);
+    if (setenv("PATH", saved_path, 1)) exit(1);
+    if (result != 0) exit(1);
+    struct stat marker;
+    if (stat("build/fault-git-bare/.ran", &marker)) exit(1); /* fetch truly ran */
+    /* Parent must be this process: fake git's PPID is the case pid. */
+    {
+        char expect[64];
+        snprintf(expect, sizeof(expect), "%d", (int)getpid());
+        char got[64] = {0};
+        FILE *pf = fopen("build/fault-git-bare/.ppid", "r");
+        if (!pf || !fgets(got, sizeof(got), pf)) exit(2);
+        fclose(pf);
+        if (strcmp(expect, got)) exit(3);
+    }
+    remove("build/input.l"); remove("build/fault-git-package.json");
+    remove("build/fault-git-bare/.ran"); remove("build/fault-git-bare/.ppid"); remove("build/fault-git-bare/rev"); remove("build/fault-git-bare");
+    remove("build/fakebin/git"); remove("build/fakebin");
+}
+static void pkg_wait_eintr(Context *ctx) {
+    (void)ctx;
+    wait_mode = 1; wait_eintr_left = 2;
+    int result = l_main(3, (char *[]){"l", "pkg", "install"});
+    wait_mode = 0;
+    if (result != 65) exit(1);
+}
+static void pkg_wait_echild(Context *ctx) {
+    (void)ctx;
+    wait_mode = 2;
+    /* Non-native verb: the waited child is the Node lpkg sibling (or an
+       exec failure), never a re-exec'd coverage binary whose exit flush
+       would clobber this process's counters. */
+    int result = l_main(3, (char *[]){"l", "pkg", "zzz"});
+    wait_mode = 0;
+    if (result != 74) exit(1);
+}
 static void eval_readlink_failure(Context *ctx) {
     (void)ctx;
     put_file("build/faults-eval.lnix", "1\n");
@@ -563,7 +682,8 @@ static void check(void (*action)(Context *), int expected) {
     ++cases;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc > 1) return l_main(argc, argv); /* Re-exec'd as `l` by run_pkg_wait children. */
     check(memory_one, 65); check(memory_total, 65); check(memory_system, 65);
     check(vector_growth, 0); check(vector_overflow, 65); check(vector_element_overflow, 65);
     check(missing_filename, 65); check(type_names, 0); check(syntax_depth, 65);
@@ -632,6 +752,9 @@ int main(void) {
     fail_allocation = true;
     if (l_main(3, args) != 71) return 1;
     ++cases;
+    check(git_pipe_failure, 0); check(git_fork_failure, 0);
+    check(pkg_wait_eintr, 0); check(pkg_wait_echild, 0);
+    check(git_read_eintr, 0);
     check(pkg_native_exec_failure, 0);
     remove("build/fault-input"); remove("build/fault-output.lbc");
     printf("fault injection: %u cases passed\n", cases);

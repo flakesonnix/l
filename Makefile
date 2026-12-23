@@ -79,7 +79,7 @@ build/lpkg.lbc: build/l bootstrap/lpkg/resolver.l bootstrap/lpkg/package.json st
 build/lnix.lbc: build/l bootstrap/lpkg/lnix.l bootstrap/lpkg/package.json stdlib/io.l
 	./build/l compile bootstrap/lpkg/lnix.l --manifest bootstrap/lpkg/package.json -o $@
 
-build/lpkg-native.lbc: build/l bootstrap/lpkg/local.l bootstrap/lpkg/local-package.json stdlib/io.l stdlib/fs.l stdlib/env.l stdlib/hash.l stdlib/http.l stdlib/strings.l
+build/lpkg-native.lbc: build/l bootstrap/lpkg/local.l bootstrap/lpkg/local-package.json stdlib/io.l stdlib/fs.l stdlib/env.l stdlib/hash.l stdlib/http.l stdlib/strings.l stdlib/git.l
 	./build/l compile bootstrap/lpkg/local.l --manifest bootstrap/lpkg/local-package.json -o $@
 
 test: build/l lpkg
@@ -108,7 +108,7 @@ test: build/l lpkg
 	node tests/lpkg-local.mjs ./build/l
 	$(CC) $(CPPFLAGS) $(CFLAGS) -DL_NO_MAIN $(SOURCES) tests/frontend.c $(LDFLAGS) -o build/frontend-test
 	./build/frontend-test
-	$(CC) $(CPPFLAGS) $(CFLAGS) -DL_NO_MAIN $(SOURCES) tests/faults.c $(LDFLAGS) -Wl,--wrap=calloc,--wrap=fopen,--wrap=fread,--wrap=ferror,--wrap=fclose,--wrap=stat,--wrap=readlink,--wrap=tmpfile,--wrap=fwrite,--wrap=fork -o build/faults-test
+	$(CC) $(CPPFLAGS) $(CFLAGS) -DL_NO_MAIN $(SOURCES) tests/faults.c $(LDFLAGS) -Wl,--wrap=calloc,--wrap=fopen,--wrap=fread,--wrap=ferror,--wrap=fclose,--wrap=stat,--wrap=readlink,--wrap=tmpfile,--wrap=fwrite,--wrap=fork,--wrap=pipe,--wrap=waitpid -o build/faults-test
 	./build/faults-test
 	$(CC) $(CPPFLAGS) $(CFLAGS) -DL_NO_MAIN $(SOURCES) tests/verifier.c $(LDFLAGS) -o build/verifier-test
 	./build/verifier-test
