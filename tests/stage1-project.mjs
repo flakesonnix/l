@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 
 const vm = resolve(process.argv[2]);
@@ -83,6 +83,78 @@ function pair(name, modules, {
 }
 
 const main = (imports, expr) => [`module app.main;\n${imports}`, `pub let main = fn(): int => ${expr};`, `int main(){return ${expr};}`];
+
+function manifestParity() {
+  const fixture = resolve(work, 'manifest-parity');
+  const tree = resolve(fixture, 'project');
+  const manifest = writeProject(tree, {
+    'src/legacy.l': 'module app.legacy; import dep.legacy as d; int main(){return d::value();}',
+    'src/main.l': 'module app.main; import dep.modern as d; pub let main = fn(): int => d::value();',
+  }, ownRoots, []);
+  const artifact = resolve(tree, 'program.lbc');
+  const stage0 = ['run', resolve(tree, 'src/legacy.l'), '--manifest', manifest];
+  const stage1 = [adapter, '--vm', vm, '--driver', driver, '--manifest', manifest, 'app.main'];
+  const config = path => JSON.stringify({
+    version: 1, package: 'app',
+    module_roots: [...ownRoots, { package: 'dep', prefix: 'dep', path }],
+    dependencies: [{ from: 'app', to: 'dep' }],
+  });
+  for (const [dir, value] of [
+    ['project/inside-src', 41],
+    ['outside-src', 42],
+    ['external/direct-src', 43],
+    ['through-src', 44],
+    ['project/through-src', 45], // Decoy for lexical normalization before realpath.
+  ]) {
+    const target = resolve(fixture, dir);
+    mkdirSync(target, { recursive: true });
+    writeFileSync(resolve(target, 'legacy.l'), `module dep.legacy; pub int value(){return ${value};}`);
+    writeFileSync(resolve(target, 'modern.l'), `module dep.modern; pub let value = fn(): int => ${value};`);
+  }
+  mkdirSync(resolve(tree, 'inner'));
+  symlinkSync(resolve(fixture, 'external/direct-src'), resolve(tree, 'direct-link'));
+  symlinkSync('.', resolve(tree, 'root-link'));
+
+  function reject(text, status, diagnostic) {
+    writeFileSync(manifest, text);
+    for (const result of [run(vm, stage0, status), run(process.execPath, stage1, status)]) {
+      assert.equal(result.stdout.length, 0);
+      assert.match(result.stderr.toString(), diagnostic);
+    }
+    projects++;
+  }
+
+  const valid = config('inside-src');
+  for (const [key, duplicate] of [
+    ['"version":1', '"version":1,"version":1'],
+    ['"path":"inside-src"', '"path":"inside-src","path":"inside-src"'],
+    ['"to":"dep"', String.raw`"to":"dep","t\u006f":"dep"`],
+  ]) {
+    reject(valid.replace(key, duplicate), 65, /duplicate .* key/);
+  }
+
+  for (const [path, value] of [
+    ['inner/../inside-src', 41],
+    ['../outside-src', 42],
+    ['direct-link', 43],
+    ['root-link/../through-src', 44],
+    [`${tree}/root-link/../through-src`, 44],
+  ]) {
+    writeFileSync(manifest, config(path));
+    const legacy = run(vm, stage0, value);
+    const compiled = run(process.execPath, stage1, 0);
+    assert.equal(compiled.stderr.length, 0, path);
+    writeFileSync(artifact, compiled.stdout);
+    const modern = run(vm, ['run', artifact], value);
+    assert.deepEqual(modern.stdout, legacy.stdout, path);
+    assert.equal(modern.stderr.length, 0, path);
+    assert.equal(legacy.stderr.length, 0, path);
+    projects++;
+  }
+  reject(config('absent/../inside-src'), 74, /cannot canonicalize path/);
+}
+manifestParity();
+
 const math = ['module app.math;',
   `pub let add = fn(x: int, y: int): int => sum(x, y);
 let sum = fn(x: int, y: int): int => x + y;
