@@ -88,22 +88,26 @@ A rejected `compile` writes no output. Notes:
   The evaluator emits equivalent JSON.
 - **Purity:** the evaluator program imports only `std.io` intrinsics
   and runs with no host bindings at all — `eval` binds no `std.fs`,
-  `std.env`, `std.hash` or any other hostcall, so it can do no file,
+  `std.env`, `std.hash`, `std.http`, `std.strings` or any other hostcall, so it can do no file,
   process or other I/O beyond its stdin/stdout/stderr. The user
   `.lnix` file is data fed to that fixed program; it is never compiled
   or executed as L source or bytecode. Purity is by construction (a
   fixed evaluator, data input), not a reachability scan over user code.
 - **CLI bindings for `l run`:** `l run` (source `l` mode and
-  `bytecode` mode alike, after the mode gate) binds seventeen hosts,
-  all typed (`l_bind_host_typed`), before executing: the twelve
+  `bytecode` mode alike, after the mode gate) binds twenty-two hosts,
+  all typed (`l_bind_host_typed`), before executing: the thirteen
   `stdlib::std::fs::*` hosts (`fs_open`, `fs_read_byte`,
   `fs_write_string`, `fs_close`, `fs_exists`, `fs_mkdir`, `fs_is_dir`,
-  `fs_list`, `fs_join`, `fs_open_write`, `fs_realpath`, `fs_rename`;
-  stdlib/fs.l), the two `stdlib::std::env::*` hosts
-  (`env_argc`, `env_arg`; stdlib/env.l) and the three
+  `fs_list`, `fs_join`, `fs_open_write`, `fs_realpath`, `fs_rename`,
+  `fs_read_at`; stdlib/fs.l), the three `stdlib::std::env::*` hosts
+  (`env_argc`, `env_arg`, `env_getenv`; stdlib/env.l), the four
   `stdlib::std::hash::*` hosts (`hash_new`, `hash_update`,
-  `hash_final`; stdlib/hash.l). Full signatures and error values are
-  in [CLI bindings](BYTECODE.md#cli-bindings-l-run). A program whose
+  `hash_final`, `hash_file`; stdlib/hash.l), the one
+  `stdlib::std::http::*` host (`http_get_file`; stdlib/http.l — the
+  registry downloader, see [REGISTRY.md](REGISTRY.md)) and the one
+  `stdlib::std::strings::*` host (`str_slice`; stdlib/strings.l). Full signatures
+  and error values are in [CLI bindings](BYTECODE.md#cli-bindings-l-run).
+  A program whose
   host trailer disagrees with a typed CLI signature traps
   (70, "host binding signature mismatch") before the entry function
   runs. This is an explicit CLI capability for Core/bytecode programs
@@ -139,8 +143,8 @@ Capability matrix by mode:
 
 | Mode | Executing verb | CLI bindings |
 | --- | --- | --- |
-| `l` (core source) | `run` | `std.fs` (12) + `std.env` (2) + `std.hash` (3), all typed |
-| `bytecode` | `run` | same as core: `std.fs` + `std.env` + `std.hash`, all typed |
+| `l` (core source) | `run` | `std.fs` (13, incl. `fs_read_at`) + `std.env` (3) + `std.hash` (4) + `std.http` (1) + `std.strings` (1, `str_slice`), all typed (22 total) |
+| `bytecode` | `run` | same as core: `std.fs` + `std.env` + `std.hash` + `std.http` + `std.strings`, all typed |
 | `nix` | `eval` only | none — fixed literal-only evaluator (`std.io` only), user file is data |
 | `shell`, `test`, `build`, `ui` | none (reserved) | none — every verb exits 65 before execution |
 
@@ -221,8 +225,8 @@ Layouts:
 Capability note: host calls can now transfer `string` parameters and
 results (`string_view` / `copy_string` / `intern_string`; see
 [Host calls](BYTECODE.md#host-calls)). For `l run` on Core/bytecode
-programs the CLI binds three such modules — `std.fs`, `std.env` and
-`std.hash` — all typed (above). Process and time capabilities remain
+programs the CLI binds five such modules — `std.fs`, `std.env`,
+`std.hash`, `std.http` and `std.strings` — all typed (above). Process and time capabilities remain
 embedder-supplied (`l_bind_host`/`l_bind_host_typed`) with no CLI
 bindings, and `.lsh` remains a reserved name with no verb.
 
@@ -230,8 +234,8 @@ bindings, and `.lsh` remains a reserved name with no verb.
 
 - Extension and `--mode` are classification only; they add no
   capabilities by themselves. CLI bindings are explicit and
-  verb-gated: `l run` binds the typed `std.fs`/`std.env`/`std.hash`
-  hosts for Core/bytecode programs (which passed the mode gate);
+  verb-gated: `l run` binds the typed `std.fs`/`std.env`/`std.hash`/
+  `std.http`/`std.strings` hosts for Core/bytecode programs (which passed the mode gate);
   reserved modes exit 65 before execution and bind nothing, `eval`
   binds nothing, and any other host function traps (70, "unbound
   host function") — a trailer mismatch against a typed CLI host traps

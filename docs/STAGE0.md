@@ -171,9 +171,14 @@ rejected at compile time and by the bytecode verifier. Host `string`
 results are type-checked before use (with `bool`/`byte`/enum and struct
 fields), and dynamic string cells carry an execution epoch, so a cell
 from another execution is invalid. The CLI (`l run`) binds the
-`std.fs` (12), `std.env` (2) and `std.hash` (3) hosts, all typed (see
+`std.fs` (13), `std.env` (3), `std.hash` (4), `std.http` (1) and
+`std.strings` (1) hosts — 22 total — all typed (see
 [MODES](MODES.md)); calling any other host there
-traps (70, "unbound host function").
+traps (70, "unbound host function"). The `std.fs` set includes
+`fs_read_at` (positioned read: up to `count` bytes at `offset`), and
+`std.strings` provides `str_slice` (bytes `[start, start+length)` of a
+string, `""` when out of bounds) — the language itself still has no
+slice syntax or operation (see Strings above).
 
 Embedders bind the plain, name-only `l_bind_host` (unchecked: the host
 must check `arg_cells` and resolve string cells itself) or the typed

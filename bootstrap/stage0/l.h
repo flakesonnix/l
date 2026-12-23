@@ -330,6 +330,8 @@ void l_bind_host_typed(Context *, const char *, HostFn, void *, Type, const Type
 void l_bind_cli_fs(Context *); /* Binds the std.fs CLI hosts (stdlib::std::fs::*); closes any previously bound CLI files. */
 void l_bind_cli_env(Context *); /* Binds std.env CLI hosts; pair with cli_argv setup by l_main. */
 void l_bind_cli_hash(Context *); /* Binds std.hash CLI hosts; resets hash slots. */
+void l_bind_cli_http(Context *); /* Binds std.http CLI hosts (dlopen'ed libssl for https). */
+void l_bind_cli_strings(Context *); /* Binds std.strings CLI hosts (str_slice). */
 int l_main(int, char **);
 
 #endif

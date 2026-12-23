@@ -518,6 +518,98 @@ int main(){
 } >"$work/fsjoin.l"
 status 42 "$compiler" run "$work/fsjoin.l" --manifest "$work/fs-package.json"
 
+cat >"$work/httpnul.l" <<'EOF'
+module httpnul;
+import std.http as http;
+int main(){ if(http::http_get_file("http://127.0.0.1/\0x","build/httpnul-out.txt")!=-2)return 1; return 42; }
+EOF
+status 42 "$compiler" run "$work/httpnul.l" --manifest "$work/fs-package.json"
+
+# CLI std.strings str_slice / std.fs fs_read_at (`l run` only): distinct
+# return codes per failing check, 42 iff all pass.
+cat >"$work/slicetest.l" <<'EOF'
+module slicetest;
+import std.strings as strings;
+import std.fs as fs;
+int main(){
+    if(strings::str_slice("hello",1,3)!="ell")return 1;
+    if(strings::str_slice("hello",0,5)!="hello")return 2;
+    if(strings::str_slice("hello",5,0)!="")return 3;
+    if(strings::str_slice("hello",-1,2)!="")return 4;
+    if(strings::str_slice("hello",0,-1)!="")return 5;
+    if(strings::str_slice("hello",4,2)!="")return 6;
+    if(strings::str_slice("hello",99,0)!="")return 7;
+    string r=fs::fs_read_at("examples/answer.l",0,4);
+    if(r.length!=4)return 8;
+    if(strings::str_slice(r,0,2).length!=2)return 9;
+    if(fs::fs_read_at("examples/answer.l",4,4).length!=4)return 10;
+    if(fs::fs_read_at("build/cli-slicetest-missing.txt",0,10)!="")return 11;
+    if(fs::fs_read_at("examples/answer.l",-1,4)!="")return 12;
+    if(fs::fs_read_at("examples/answer.l",0,-1)!="")return 13;
+    string big=fs::fs_read_at("examples/answer.l",0,70000);
+    string capped=fs::fs_read_at("examples/answer.l",0,65535);
+    if(big.length!=capped.length)return 14;
+    if(strings::str_slice(big,0,2)!=strings::str_slice(capped,0,2))return 15;
+    if(fs::fs_read_at("a\0b",0,4)!="")return 16;
+    return 42;
+}
+EOF
+status 42 "$compiler" run "$work/slicetest.l" --manifest "$work/fs-package.json"
+
+# CLI std.env env_getenv (`l run` only): set var, missing var, and the
+# cli_path cap arm (256-byte name buffer; 300-char literal exceeds it).
+{
+    printf 'module envget;\nimport std.env as env;\nint main(){\n'
+    printf '%s\n' \
+        'if(env::env_getenv("L_TEST_VAR")!="hello")return 1;' \
+        'if(env::env_getenv("L_TEST_MISSING_XYZ")!="")return 2;'
+    printf 'if(env::env_getenv("'
+    head -c 300 /dev/zero | tr '\0' 'x'
+    printf '")!="")return 3;\n'
+    printf 'return 42;\n}\n'
+} >"$work/envget.l"
+status 42 sh -c 'L_TEST_VAR=hello exec "$1" run "$2" --manifest "$3"' sh "$compiler" "$work/envget.l" "$work/fs-package.json"
+
+# CLI std.hash hash_file (`l run` only): program prints the digest (or ""
+# on any failure) plus a newline and always returns 42 when executed.
+cat >"$work/hashfile.l" <<'EOF'
+module hashfile;
+import std.hash as hash;
+import std.io as io;
+import std.env as env;
+int main(){
+    io::write_string(hash::hash_file(env::env_arg(1)));
+    io::write_string("\n");
+    return 42;
+}
+EOF
+status 42 "$compiler" run "$work/hashfile.l" --manifest "$work/fs-package.json" -- examples/answer.l
+printf '%s\n' "$(sha256sum "$root/examples/answer.l" | cut -d' ' -f1)" >"$work/hashfile.expected"
+cmp "$work/hashfile.expected" "$work/stdout"
+printf '\n' >"$work/hashfile.expected"
+status 42 "$compiler" run "$work/hashfile.l" --manifest "$work/fs-package.json" -- build/cli-hashfile-missing
+cmp "$work/hashfile.expected" "$work/stdout"
+status 42 "$compiler" run "$work/hashfile.l" --manifest "$work/fs-package.json" -- build
+cmp "$work/hashfile.expected" "$work/stdout"
+long_path=$(head -c 2000 /dev/zero | tr '\0' 'x')
+status 42 "$compiler" run "$work/hashfile.l" --manifest "$work/fs-package.json" -- "$long_path"
+cmp "$work/hashfile.expected" "$work/stdout"
+
+# CLI std.http http_get_file error codes (`l run` only, no server):
+# 50 + result, where -1 transport, -2 malformed URL, -4 TLS unavailable.
+cat >"$work/http.l" <<'EOF'
+module http;
+import std.http as http;
+import std.env as env;
+int main(){return 50 + http::http_get_file(env::env_arg(1), env::env_arg(2));}
+EOF
+status 49 "$compiler" run "$work/http.l" --manifest "$work/fs-package.json" -- "http://127.0.0.1:1/x" "$work/http.out"
+status 48 "$compiler" run "$work/http.l" --manifest "$work/fs-package.json" -- "ftp://x/y" "$work/http.out"
+status 48 "$compiler" run "$work/http.l" --manifest "$work/fs-package.json" -- "http:///x" "$work/http.out"
+status 46 sh -c 'L_TLS_LIB=/nonexistent exec "$1" run "$2" --manifest "$3" -- "$4" "$5"' sh "$compiler" "$work/http.l" "$work/fs-package.json" "https://127.0.0.1:1/x" "$work/http.out"
+long_url="http://127.0.0.1/x$(head -c 5000 /dev/zero | tr '\0' 'x')"
+status 48 "$compiler" run "$work/http.l" --manifest "$work/fs-package.json" -- "$long_url" "$work/http.out"
+
 tail_args=
 i=1
 while [ "$i" -le 65 ]; do

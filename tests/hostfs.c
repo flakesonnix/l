@@ -29,6 +29,8 @@
 #define FS_OPEN_WRITE_NAME "stdlib::std::fs::fs_open_write"
 #define FS_REALPATH_NAME "stdlib::std::fs::fs_realpath"
 #define FS_RENAME_NAME "stdlib::std::fs::fs_rename"
+#define FS_READ_AT_NAME "stdlib::std::fs::fs_read_at"
+#define STR_SLICE_NAME "stdlib::std::strings::str_slice"
 
 #define FS_MAX_HANDLES 16
 #define FS_PATH_CAP 1024
@@ -206,6 +208,55 @@ static int32_t host_fs_rename(HostCall *call) {
     call->result[0] = rename(from, to) == 0 ? 0 : -1;
     return 0;
 }
+static int32_t host_fs_read_at(HostCall *call) {
+    if (!call || !call->result || call->arg_cells != 3 || !call->userdata) return 1;
+    if (!call->intern_string) return 1;
+    int32_t offset = call->args[1];
+    int32_t count = call->args[2];
+    char path[FS_PATH_CAP];
+    uint32_t cell;
+    if (offset < 0 || count < 0 || copy_path(call, call->args[0], path, sizeof(path)) != 0) {
+        cell = call->intern_string(call, (const unsigned char *)"", 0);
+        memcpy(call->result, &cell, sizeof(cell));
+        return 0;
+    }
+    uint32_t want = (uint32_t)count > 65535 ? 65535 : (uint32_t)count;
+    unsigned char *buffer = malloc(want ? want : 1);
+    if (!buffer) {
+        cell = call->intern_string(call, (const unsigned char *)"", 0);
+        memcpy(call->result, &cell, sizeof(cell));
+        return 0;
+    }
+    uint32_t read_count = 0;
+    FILE *file = fopen(path, "rb");
+    if (file) {
+        if (fseek(file, offset, SEEK_SET) == 0) {
+            read_count = (uint32_t)fread(buffer, 1, want, file);
+        }
+        fclose(file);
+    }
+    cell = call->intern_string(call, buffer, read_count);
+    free(buffer);
+    memcpy(call->result, &cell, sizeof(cell));
+    return 0;
+}
+static int32_t host_str_slice(HostCall *call) {
+    if (!call || !call->result || call->arg_cells != 3 || !call->userdata) return 1;
+    if (!call->intern_string || !call->string_view) return 1;
+    const unsigned char *bytes = NULL;
+    uint32_t length = 0;
+    int32_t start = call->args[1];
+    int32_t count = call->args[2];
+    uint32_t cell;
+    if (call->string_view(call, call->args[0], &bytes, &length) != 0 || start < 0 || count < 0 ||
+        (uint32_t)start > length || (uint32_t)count > length - (uint32_t)start) {
+        cell = call->intern_string(call, (const unsigned char *)"", 0);
+    } else {
+        cell = call->intern_string(call, bytes + start, (uint32_t)count);
+    }
+    memcpy(call->result, &cell, sizeof(cell));
+    return 0;
+}
 static void bind_all(Context *ctx, FsState *state) {
     l_bind_host(ctx, FS_OPEN_NAME, host_fs_open, state);
     l_bind_host(ctx, FS_READ_BYTE_NAME, host_fs_read_byte, state);
@@ -215,6 +266,8 @@ static void bind_all(Context *ctx, FsState *state) {
     l_bind_host(ctx, FS_OPEN_WRITE_NAME, host_fs_open_write, state);
     l_bind_host(ctx, FS_REALPATH_NAME, host_fs_realpath, state);
     l_bind_host(ctx, FS_RENAME_NAME, host_fs_rename, state);
+    l_bind_host(ctx, FS_READ_AT_NAME, host_fs_read_at, state);
+    l_bind_host(ctx, STR_SLICE_NAME, host_str_slice, state);
 }
 static const IrHost *find_host(const Program *p, const char *name) {
     if (!p) return NULL;
@@ -224,7 +277,7 @@ static const IrHost *find_host(const Program *p, const char *name) {
     return NULL;
 }
 static void check_hosts(const Program *p) {
-    check(p && p->host_count == 12, "fixture program does not declare twelve hosts");
+    check(p && p->host_count == 13, "fixture program does not declare thirteen hosts");
     const IrHost *host;
     host = find_host(p, FS_OPEN_NAME);
     check(host && host->parameter_count == 1, "fs_open linked name/arity differs");
@@ -250,6 +303,10 @@ static void check_hosts(const Program *p) {
     check(host && host->parameter_count == 1, "fs_realpath linked name/arity differs");
     host = find_host(p, FS_RENAME_NAME);
     check(host && host->parameter_count == 2, "fs_rename linked name/arity differs");
+    host = find_host(p, FS_READ_AT_NAME);
+    check(host && host->parameter_count == 3, "fs_read_at linked name/arity differs");
+    /* str_slice is bound in bind_all but absent here: the fixture imports
+       std.fs only, so its trailer carries no std.strings host. */
 }
 static void close_all(FsState *state) {
     for (int i = 0; i < FS_MAX_HANDLES; ++i) {
@@ -269,7 +326,7 @@ static void case_success(void) {
     check(try_compile(ctx, HOSTFS_MANIFEST, HOSTFS_ENTRY, &p), "success case: fixture failed to compile");
     check_hosts(p);
     bind_all(ctx, state);
-    check(ctx->host_count == 8, "success case: binding count is not eight");
+    check(ctx->host_count == 10, "success case: binding count is not ten");
     check(try_execute(ctx, p, &result), "success case: execution trapped");
     check(result == 42, "success case: result is not 42");
     close_all(state);
@@ -432,6 +489,93 @@ static void case_invalid_handles(void) {
     free(state);
 }
 
+/* Direct host-call checks for fs_read_at and str_slice. */
+static void case_read_at_slice(void) {
+    FsState *state = calloc(1, sizeof(*state));
+    check(state != NULL, "read_at/slice case: cannot allocate fs state");
+    /* Known file contents for read_at. */
+    remove(HOSTFS_PATH);
+    remove(HOSTFS_MISSING_PATH);
+    FILE *file = fopen(HOSTFS_PATH, "wb");
+    check(file != NULL, "read_at/slice case: cannot create test file");
+    check(fwrite("hello", 1, 5, file) == 5, "read_at/slice case: cannot write test file");
+    check(fclose(file) == 0, "read_at/slice case: cannot close test file");
+    stub_direct_paths[0] = HOSTFS_PATH;
+    stub_direct_paths[1] = "hello";
+    stub_direct_paths[2] = "";
+    stub_direct_paths[3] = HOSTFS_MISSING_PATH;
+    int32_t path_cell = 0;
+    int32_t hello_cell = 1;
+    int32_t empty_cell = 2;
+    int32_t missing_cell = 3;
+    int32_t invalid_cell = -1;
+    /* fs_read_at: valid slices. */
+    int32_t read_ell[3] = {path_cell, 1, 3};
+    check(call_host_paths(host_fs_read_at, state, read_ell, 3) == 4242 && !strcmp(stub_intern_buffer, "ell"),
+          "direct case: read_at valid slice is not ell");
+    int32_t read_all[3] = {path_cell, 0, 5};
+    check(call_host_paths(host_fs_read_at, state, read_all, 3) == 4242 && !strcmp(stub_intern_buffer, "hello"),
+          "direct case: read_at full file is not hello");
+    int32_t read_cap[3] = {path_cell, 0, 70000};
+    check(call_host_paths(host_fs_read_at, state, read_cap, 3) == 4242 && !strcmp(stub_intern_buffer, "hello"),
+          "direct case: read_at count above cap is not hello");
+    /* fs_read_at: empty results. */
+    int32_t read_beyond[3] = {path_cell, 100, 3};
+    check(call_host_paths(host_fs_read_at, state, read_beyond, 3) == 4242 && stub_intern_buffer[0] == '\0',
+          "direct case: read_at offset beyond EOF is not empty");
+    int32_t read_neg_offset[3] = {path_cell, -1, 2};
+    check(call_host_paths(host_fs_read_at, state, read_neg_offset, 3) == 4242 && stub_intern_buffer[0] == '\0',
+          "direct case: read_at negative offset is not empty");
+    int32_t read_neg_count[3] = {path_cell, 0, -1};
+    check(call_host_paths(host_fs_read_at, state, read_neg_count, 3) == 4242 && stub_intern_buffer[0] == '\0',
+          "direct case: read_at negative count is not empty");
+    int32_t read_missing[3] = {missing_cell, 0, 5};
+    check(call_host_paths(host_fs_read_at, state, read_missing, 3) == 4242 && stub_intern_buffer[0] == '\0',
+          "direct case: read_at missing file is not empty");
+    int32_t read_bad_path[3] = {invalid_cell, 0, 5};
+    check(call_host_paths(host_fs_read_at, state, read_bad_path, 3) == 4242 && stub_intern_buffer[0] == '\0',
+          "direct case: read_at invalid path cell is not empty");
+    int32_t read_zero[3] = {path_cell, 0, 0};
+    check(call_host_paths(host_fs_read_at, state, read_zero, 3) == 4242 && stub_intern_buffer[0] == '\0',
+          "direct case: read_at zero count is not empty");
+    /* Embedded-NUL path is rejected by copy_path. */
+    int32_t read_embedded[3] = {0, 0, 5};
+    check(call_host(host_fs_read_at, state, read_embedded, 3, true) == 4242 && stub_intern_buffer[0] == '\0',
+          "direct case: read_at embedded NUL path is not empty");
+    /* str_slice: valid slices. */
+    int32_t slice_ell[3] = {hello_cell, 1, 3};
+    check(call_host_paths(host_str_slice, state, slice_ell, 3) == 4242 && !strcmp(stub_intern_buffer, "ell"),
+          "direct case: str_slice valid slice is not ell");
+    int32_t slice_all[3] = {hello_cell, 0, 5};
+    check(call_host_paths(host_str_slice, state, slice_all, 3) == 4242 && !strcmp(stub_intern_buffer, "hello"),
+          "direct case: str_slice full string is not hello");
+    int32_t slice_at_end[3] = {hello_cell, 5, 0};
+    check(call_host_paths(host_str_slice, state, slice_at_end, 3) == 4242 && stub_intern_buffer[0] == '\0',
+          "direct case: str_slice empty slice at end is not empty");
+    /* str_slice: empty results. */
+    int32_t slice_empty[3] = {empty_cell, 0, 0};
+    check(call_host_paths(host_str_slice, state, slice_empty, 3) == 4242 && stub_intern_buffer[0] == '\0',
+          "direct case: str_slice of empty string is not empty");
+    int32_t slice_overrun[3] = {hello_cell, 4, 2};
+    check(call_host_paths(host_str_slice, state, slice_overrun, 3) == 4242 && stub_intern_buffer[0] == '\0',
+          "direct case: str_slice out of range is not empty");
+    int32_t slice_beyond[3] = {hello_cell, 6, 0};
+    check(call_host_paths(host_str_slice, state, slice_beyond, 3) == 4242 && stub_intern_buffer[0] == '\0',
+          "direct case: str_slice start beyond end is not empty");
+    int32_t slice_neg_start[3] = {hello_cell, -1, 2};
+    check(call_host_paths(host_str_slice, state, slice_neg_start, 3) == 4242 && stub_intern_buffer[0] == '\0',
+          "direct case: str_slice negative start is not empty");
+    int32_t slice_neg_len[3] = {hello_cell, 1, -1};
+    check(call_host_paths(host_str_slice, state, slice_neg_len, 3) == 4242 && stub_intern_buffer[0] == '\0',
+          "direct case: str_slice negative length is not empty");
+    int32_t slice_none[3] = {invalid_cell, 0, 1};
+    check(call_host_paths(host_str_slice, state, slice_none, 3) == 4242 && stub_intern_buffer[0] == '\0',
+          "direct case: str_slice invalid cell is not empty");
+    close_all(state);
+    free(state);
+    check(remove(HOSTFS_PATH) == 0, "read_at/slice case: cannot remove test file");
+}
+
 static void case_missing_binding(void) {
     Context *ctx = new_context();
     Program *p = NULL;
@@ -519,6 +663,7 @@ static void case_rebind(void) {
 int main(void) {
     case_success();
     case_invalid_handles();
+    case_read_at_slice();
     case_missing_binding();
     case_wrong0();
     case_wrongvoid();

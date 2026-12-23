@@ -1,6 +1,11 @@
 /* Byte-oriented queries on immutable strings. */
 module std.strings;
 
+/* Host-bound substring: bytes [start, start+length) of s as a new
+   string, or "" when the range is out of bounds. Bound by the CLI
+   for `l run`; embedders via l_bind_host (stdlib::std::strings::str_slice). */
+pub extern string str_slice(string s, int start, int length);
+
 /* Search the inclusive range of start offsets; callers ensure the needle fits. */
 int find_first(string text, string needle, int first, int last, int length) {
     if (length == 0) return first;

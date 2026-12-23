@@ -68,13 +68,47 @@
 //
 // init writes a Stage1-style template (the Node lpkg builder compiles
 // Stage1 syntax): src/main.l is `module hello.main; pub let main ...`.
+//
+// Registry dependencies (Phase 3.3): dependency items may also be
+// records {name = "..."; range = "..."; registry = "...";} (name
+// required; range and registry optional, any order). The registry base
+// falls back to the `url` field of a literal record in registry.lnix in
+// the project root ({url = "...";}). Online resolution fetches
+// <base>/<name> metadata (a literal list of {version, sha256, file}
+// records), selects the max version satisfying the range (default
+// ">=0.0.0"), downloads <base>/<name>/<file> unless the content-
+// addressed caches already hold the bundle sha256, verifies the bundle
+// with hash_file, extracts the framed bundle (two passes: validate
+// every entry name/length first, then write files) into the global
+// cache, and copies it to .lpkg/cache/<sha256>. That relative tree is
+// the package directory for BFS (its lpkg.l is read from there); lock
+// origin.path is ".lpkg/cache/<sha256>" and lock sha256 is the usual
+// source hash over the extracted tree. --offline (anywhere in the tail
+// args) resolves registry deps from lpkg.lock origin paths plus the
+// project/global caches and never fetches. The `add` command appends a
+// registry record to lpkg.l (atomic tmp ".lpkg-tmp-lpkg" + rename),
+// then proceeds as install.
+//
+// Global cache precedence: $L_CACHE_DIR, else $XDG_CACHE_HOME/lpkg,
+// else $HOME/.cache/lpkg (via std.env env_getenv).
+//
+// Arena slices become host strings via std.strings str_slice over a
+// content string read with std.fs fs_read_at: the current package
+// manifest (dependency name/registry raw offsets recorded alongside
+// the arena offsets by parse_string_arena), the registry metadata
+// list, lpkg.lock, registry.lnix, and bundle entry names (offsets
+// recorded in pass 1, read back in pass 2). A "" result (out of
+// bounds / unreadable) is a resolution failure with the same errors
+// as before; no tail-arg strings are needed (plain `-- install`).
 
 module lpkg.local;
 
 import std.io as io;
 import std.fs as fs;
+import std.strings as strings;
 import std.env as env;
 import std.hash as hash;
+import std.http as http;
 
 const int max_packages = 64;
 const int max_edges = 512;
@@ -84,6 +118,11 @@ const int max_entries = 16384;
 const int sv_max_conjuncts = 32;
 const int sv_max_prims = 64;
 const int sv_max_component = 999999;
+const int max_meta = 64;
+const int max_lock_pkgs = 64;
+const int max_bundle_entries = 256;
+const int max_bundle_name = 256;
+const int max_bundle_total = 67108864;
 
 static byte buf[max_text];
 static byte arena[max_text];
@@ -145,6 +184,69 @@ static int cur_dep_count = 0;
 static int cur_pkgver_start = 0;
 static int cur_pkgver_len = 0;
 static int cur_has_pkgver = 0;
+static int cur_dep_kind[max_edges];
+static int cur_dep_obj[max_edges];
+static int cur_dep_name_start[max_edges];
+static int cur_dep_name_len[max_edges];
+static int cur_dep_reg_start[max_edges];
+static int cur_dep_reg_len[max_edges];
+static int cur_dep_has_reg[max_edges];
+static int cur_dep_name_raw_start[max_edges];
+static int cur_dep_name_raw_len[max_edges];
+static int cur_dep_name_raw_ok[max_edges];
+static int cur_dep_reg_raw_start[max_edges];
+static int cur_dep_reg_raw_len[max_edges];
+static int cur_dep_reg_raw_ok[max_edges];
+static int cur_url_start = 0;
+static int cur_url_len = 0;
+static int cur_has_url = 0;
+static int edge_kind[max_edges];
+static int offline_flag = 0;
+static string cur_manifest_content = "";
+static string regurl_content = "";
+static string lock_content = "";
+static string meta_content = "";
+static string t_text = "";
+static int t_pos = 0;
+static int t_str_start = 0;
+static int t_str_len = 0;
+static int t_str_simple = 0;
+static int t_int_scratch = 0;
+static int str_raw_start = 0;
+static int str_raw_len = 0;
+static int str_raw_simple = 0;
+static int num_digits[12];
+static int regurl_start = 0;
+static int regurl_len = 0;
+static int regurl_has = 0;
+static int regurl_loaded = 0;
+static int meta_count = 0;
+static int meta_ver_start[max_meta];
+static int meta_ver_len[max_meta];
+static int meta_sha_start[max_meta];
+static int meta_sha_len[max_meta];
+static int meta_file_start[max_meta];
+static int meta_file_len[max_meta];
+static int lock_count = 0;
+static int lock_loaded = 0;
+static int lock_has = 0;
+static int lock_name_start_arr[max_lock_pkgs];
+static int lock_name_len_arr[max_lock_pkgs];
+static int lock_sha_arr_start[max_lock_pkgs];
+static int lock_sha_arr_len[max_lock_pkgs];
+static int lock_origin_start_arr[max_lock_pkgs];
+static int lock_origin_len_arr[max_lock_pkgs];
+static string reg_sel_sha_str = "";
+static string reg_dest_str = "";
+static int def_range_start = 0;
+static int def_range_len = 0;
+static int def_range_made = 0;
+static byte ent_name[max_bundle_name];
+static int ent_len = 0;
+static int ent_off_arr[max_bundle_entries];
+static int ent_off_len_arr[max_bundle_entries];
+static int ent_count_rec = 0;
+static int bundle_off = 0;
 
 static int str_start = 0;
 static int str_len = 0;
@@ -557,6 +659,8 @@ bool skip_space() {
 bool parse_string_arena() {
     pos++;
     str_start = arena_used;
+    str_raw_start = pos;
+    str_raw_simple = 1;
     while (true) {
         if (pos >= input_len) {
             parse_err = 2;
@@ -566,9 +670,11 @@ bool parse_string_arena() {
         pos++;
         if (c == 34) {
             str_len = arena_used - str_start;
+            str_raw_len = (pos - 1) - str_raw_start;
             return true;
         }
         if (c == 92) {
+            str_raw_simple = 0;
             if (pos >= input_len) {
                 parse_err = 2;
                 return false;
@@ -665,6 +771,7 @@ int field_kind(int start, int len) {
     if (buf_slice_eq(start, len, "source")) return 3;
     if (buf_slice_eq(start, len, "dependencies")) return 4;
     if (buf_slice_eq(start, len, "pkg_version")) return 5;
+    if (buf_slice_eq(start, len, "url")) return 6;
     return -1;
 }
 
@@ -677,6 +784,9 @@ bool parse_manifest() {
     cur_pkgver_start = 0;
     cur_pkgver_len = 0;
     cur_has_pkgver = 0;
+    cur_url_start = 0;
+    cur_url_len = 0;
+    cur_has_url = 0;
     if (!skip_space()) return false;
     if (peek_byte() != 123) {
         parse_err = 1;
@@ -718,7 +828,7 @@ bool parse_manifest() {
             if (!skip_space()) return false;
             if (!parse_int_value()) return false;
             cur_version = int_scratch;
-        } else if (kind == 1 || kind == 2 || kind == 3 || kind == 5) {
+        } else if (kind == 1 || kind == 2 || kind == 3 || kind == 5 || kind == 6) {
             if (!skip_space()) return false;
             if (peek_byte() != 34) {
                 parse_err = 16;
@@ -734,10 +844,14 @@ bool parse_manifest() {
             } else if (kind == 3) {
                 cur_source_start = str_start;
                 cur_source_len = str_len;
-            } else {
+            } else if (kind == 5) {
                 cur_pkgver_start = str_start;
                 cur_pkgver_len = str_len;
                 cur_has_pkgver = 1;
+            } else {
+                cur_url_start = str_start;
+                cur_url_len = str_len;
+                cur_has_url = 1;
             }
         } else {
             if (!skip_space()) return false;
@@ -758,6 +872,20 @@ bool parse_manifest() {
                 int dep_range_start = 0;
                 int dep_range_len = 0;
                 int dep_has_range = 0;
+                int dep_name_start = 0;
+                int dep_name_len = 0;
+                int dep_has_name = 0;
+                int dep_reg_start = 0;
+                int dep_reg_len = 0;
+                int dep_has_reg = 0;
+                int dep_kind = 0;
+                int dep_obj = 1;
+                int dep_name_raw_start = 0;
+                int dep_name_raw_len = 0;
+                int dep_name_raw_ok = 0;
+                int dep_reg_raw_start = 0;
+                int dep_reg_raw_len = 0;
+                int dep_reg_raw_ok = 0;
                 if (peek_byte() == 123) {
                     pos++;
                     while (true) {
@@ -775,7 +903,9 @@ bool parse_manifest() {
                         int fn_len = pos - fn_start;
                         bool is_path = buf_slice_eq(fn_start, fn_len, "path");
                         bool is_range = buf_slice_eq(fn_start, fn_len, "range");
-                        if (!is_path && !is_range) {
+                        bool is_name = buf_slice_eq(fn_start, fn_len, "name");
+                        bool is_reg = buf_slice_eq(fn_start, fn_len, "registry");
+                        if (!is_path && !is_range && !is_name && !is_reg) {
                             parse_err = 20;
                             return false;
                         }
@@ -784,6 +914,14 @@ bool parse_manifest() {
                             return false;
                         }
                         if (is_range && dep_has_range != 0) {
+                            parse_err = 5;
+                            return false;
+                        }
+                        if (is_name && dep_has_name != 0) {
+                            parse_err = 5;
+                            return false;
+                        }
+                        if (is_reg && dep_has_reg != 0) {
                             parse_err = 5;
                             return false;
                         }
@@ -803,6 +941,20 @@ bool parse_manifest() {
                             dep_path_start = str_start;
                             dep_path_len = str_len;
                             dep_has_path = 1;
+                        } else if (is_name) {
+                            dep_name_start = str_start;
+                            dep_name_len = str_len;
+                            dep_has_name = 1;
+                            dep_name_raw_start = str_raw_start;
+                            dep_name_raw_len = str_raw_len;
+                            dep_name_raw_ok = str_raw_simple;
+                        } else if (is_reg) {
+                            dep_reg_start = str_start;
+                            dep_reg_len = str_len;
+                            dep_has_reg = 1;
+                            dep_reg_raw_start = str_raw_start;
+                            dep_reg_raw_len = str_raw_len;
+                            dep_reg_raw_ok = str_raw_simple;
                         } else {
                             dep_range_start = str_start;
                             dep_range_len = str_len;
@@ -815,15 +967,25 @@ bool parse_manifest() {
                         }
                         pos++;
                     }
-                    if (dep_has_path == 0) {
+                    if (dep_has_path != 0 && dep_has_name != 0) {
                         parse_err = 18;
                         return false;
+                    }
+                    if (dep_has_path == 0 && dep_has_name == 0) {
+                        parse_err = 18;
+                        return false;
+                    }
+                    if (dep_has_name != 0) {
+                        dep_kind = 1;
+                        dep_path_start = dep_name_start;
+                        dep_path_len = dep_name_len;
                     }
                 } else if (peek_byte() == 34) {
                     if (!parse_string_arena()) return false;
                     dep_path_start = str_start;
                     dep_path_len = str_len;
                     dep_has_path = 1;
+                    dep_obj = 0;
                 } else {
                     parse_err = 18;
                     return false;
@@ -837,6 +999,19 @@ bool parse_manifest() {
                 cur_dep_range_start[cur_dep_count] = dep_range_start;
                 cur_dep_range_len[cur_dep_count] = dep_range_len;
                 cur_dep_has_range[cur_dep_count] = dep_has_range;
+                cur_dep_kind[cur_dep_count] = dep_kind;
+                cur_dep_obj[cur_dep_count] = dep_obj;
+                cur_dep_name_start[cur_dep_count] = dep_name_start;
+                cur_dep_name_len[cur_dep_count] = dep_name_len;
+                cur_dep_reg_start[cur_dep_count] = dep_reg_start;
+                cur_dep_reg_len[cur_dep_count] = dep_reg_len;
+                cur_dep_has_reg[cur_dep_count] = dep_has_reg;
+                cur_dep_name_raw_start[cur_dep_count] = dep_name_raw_start;
+                cur_dep_name_raw_len[cur_dep_count] = dep_name_raw_len;
+                cur_dep_name_raw_ok[cur_dep_count] = dep_name_raw_ok;
+                cur_dep_reg_raw_start[cur_dep_count] = dep_reg_raw_start;
+                cur_dep_reg_raw_len[cur_dep_count] = dep_reg_raw_len;
+                cur_dep_reg_raw_ok[cur_dep_count] = dep_reg_raw_ok;
                 cur_dep_count++;
                 if (!skip_space()) return false;
                 int dc = peek_byte();
@@ -1023,6 +1198,24 @@ string resolve_path_str(string base, int start, int len) {
         if (i < end) i++;
     }
     return result;
+}
+
+void write_stderr_int(int v) {
+    if (v < 0) {
+        io::write_error("-");
+        v = 0 - v;
+    }
+    if (v == 0) {
+        io::write_error(byte_str(48));
+        return;
+    }
+    int n = 0;
+    while (v > 0) {
+        num_digits[n] = v % 10;
+        n++;
+        v = v / 10;
+    }
+    for (int i = n - 1; i >= 0; i--) io::write_error(byte_str(48 + num_digits[i]));
 }
 
 string pkg_dir_string(int p) {
@@ -1612,6 +1805,1041 @@ int validate_ranges() {
     return 0;
 }
 
+// ---- String-content parser (metadata / lock / registry.lnix) ----
+// Parses t_text (read via fs_read_at) with byte-index/length offsets;
+// field values are host strings via strings::str_slice(t_text-made
+// content, start, len) at the call sites. Escapes are consumed for
+// validation but the recorded span is raw; plain field values (the
+// norm for versions, hashes, file names, URLs, lock paths) slice
+// identically to the decoded bytes.
+bool t_slice_eq(int start, int len, string lit) {
+    if (len != lit.length) return false;
+    for (int i = 0; i < len; i++) {
+        if (int(t_text[start + i]) != int(lit[i])) return false;
+    }
+    return true;
+}
+
+int t_peek_byte() {
+    if (t_pos >= t_text.length) return -1;
+    return int(t_text[t_pos]);
+}
+
+bool t_skip_space() {
+    while (true) {
+        while (t_pos < t_text.length && is_space(int(t_text[t_pos]))) t_pos++;
+        if (t_pos + 1 < t_text.length && int(t_text[t_pos]) == 47 && int(t_text[t_pos + 1]) == 47) {
+            t_pos = t_pos + 2;
+            while (t_pos < t_text.length && int(t_text[t_pos]) != 10) t_pos++;
+        } else if (t_pos + 1 < t_text.length && int(t_text[t_pos]) == 47 && int(t_text[t_pos + 1]) == 42) {
+            t_pos = t_pos + 2;
+            bool closed = false;
+            while (!closed && t_pos < t_text.length) {
+                if (int(t_text[t_pos]) == 42 && t_pos + 1 < t_text.length && int(t_text[t_pos + 1]) == 47) {
+                    closed = true;
+                    t_pos = t_pos + 2;
+                } else {
+                    t_pos++;
+                }
+            }
+            if (!closed) {
+                parse_err = 9;
+                return false;
+            }
+        } else {
+            return true;
+        }
+    }
+    return true;
+}
+
+bool t_parse_string_raw() {
+    t_pos++;
+    t_str_start = t_pos;
+    bool simple = true;
+    while (true) {
+        if (t_pos >= t_text.length) {
+            parse_err = 2;
+            return false;
+        }
+        int c = int(t_text[t_pos]);
+        t_pos++;
+        if (c == 34) {
+            t_str_len = (t_pos - 1) - t_str_start;
+            t_str_simple = 0;
+            if (simple) t_str_simple = 1;
+            return true;
+        }
+        if (c == 92) {
+            simple = false;
+            if (t_pos >= t_text.length) {
+                parse_err = 2;
+                return false;
+            }
+            int e = int(t_text[t_pos]);
+            t_pos++;
+            if (e == 34 || e == 92 || e == 110 || e == 114 || e == 116 || e == 48) {
+            } else if (e == 120) {
+                if (t_pos + 2 > t_text.length) {
+                    parse_err = 3;
+                    return false;
+                }
+                if (hex_value(int(t_text[t_pos])) < 0 || hex_value(int(t_text[t_pos + 1])) < 0) {
+                    parse_err = 3;
+                    return false;
+                }
+                t_pos = t_pos + 2;
+            } else {
+                parse_err = 3;
+                return false;
+            }
+        } else {
+            if (c < 32) {
+                parse_err = 13;
+                return false;
+            }
+        }
+    }
+    return false;
+}
+
+bool t_parse_int_value() {
+    bool neg = false;
+    if (t_pos < t_text.length && int(t_text[t_pos]) == 45) {
+        neg = true;
+        t_pos++;
+    }
+    int digits_start = t_pos;
+    int limit = 7;
+    if (neg) limit = 8;
+    int value = 0;
+    while (t_pos < t_text.length && is_digit(int(t_text[t_pos]))) {
+        int d = int(t_text[t_pos]) - 48;
+        if (neg) {
+            if (value < -214748364 || (value == -214748364 && d > limit)) {
+                parse_err = 4;
+                return false;
+            }
+            value = value * 10 - d;
+        } else {
+            if (value > 214748364 || (value == 214748364 && d > limit)) {
+                parse_err = 4;
+                return false;
+            }
+            value = value * 10 + d;
+        }
+        t_pos++;
+    }
+    if (t_pos == digits_start) {
+        parse_err = 4;
+        return false;
+    }
+    t_int_scratch = value;
+    return true;
+}
+
+bool t_skip_value(int depth) {
+    if (depth > 8) return false;
+    if (!t_skip_space()) return false;
+    int c = t_peek_byte();
+    if (c == 34) return t_parse_string_raw();
+    if (c == 123) {
+        t_pos++;
+        while (true) {
+            if (!t_skip_space()) return false;
+            if (t_peek_byte() == 125) {
+                t_pos++;
+                break;
+            }
+            if (t_pos >= t_text.length || !letter(t_peek_byte())) return false;
+            while (t_pos < t_text.length && (letter(int(t_text[t_pos])) || is_digit(int(t_text[t_pos])))) t_pos++;
+            if (!t_skip_space()) return false;
+            if (t_peek_byte() != 61) return false;
+            t_pos++;
+            if (!t_skip_value(depth + 1)) return false;
+            if (!t_skip_space()) return false;
+            if (t_peek_byte() != 59) return false;
+            t_pos++;
+        }
+        return true;
+    }
+    if (c == 91) {
+        t_pos++;
+        while (true) {
+            if (!t_skip_space()) return false;
+            if (t_peek_byte() == 93) {
+                t_pos++;
+                break;
+            }
+            if (!t_skip_value(depth + 1)) return false;
+            if (!t_skip_space()) return false;
+            int d = t_peek_byte();
+            if (d == 44) {
+                t_pos++;
+            } else if (d == 93) {
+                t_pos++;
+                break;
+            } else {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (c == 45 || is_digit(c)) return t_parse_int_value();
+    return false;
+}
+
+bool valid_sha_str(string s, int start, int len) {
+    if (len != 64) return false;
+    for (int i = 0; i < len; i++) {
+        if (hex_value(int(s[start + i])) < 0) return false;
+    }
+    return true;
+}
+
+int copy_text_slice_to_arena(string s, int start, int len) {
+    int base = arena_used;
+    for (int k = 0; k < len; k++) {
+        if (!arena_put(int(s[start + k]))) return -1;
+    }
+    return base;
+}
+
+bool arena_eq_text(int a_start, int a_len, string s, int start, int len) {
+    if (a_len != len) return false;
+    for (int k = 0; k < len; k++) {
+        if (int(arena[a_start + k]) != int(s[start + k])) return false;
+    }
+    return true;
+}
+
+bool load_registry_url() {
+    if (regurl_loaded != 0) return regurl_has != 0;
+    regurl_loaded = 1;
+    regurl_has = 0;
+    if (fs::fs_exists("registry.lnix") != 1) return false;
+    regurl_content = fs::fs_read_at("registry.lnix", 0, 65535);
+    if (regurl_content.length == 0) return false;
+    t_text = regurl_content;
+    t_pos = 0;
+    parse_err = 0;
+    if (!t_skip_space()) return false;
+    if (t_peek_byte() != 123) return false;
+    t_pos++;
+    while (true) {
+        if (!t_skip_space()) return false;
+        if (t_peek_byte() == 125) {
+            t_pos++;
+            break;
+        }
+        int fn_start = t_pos;
+        if (t_pos >= t_text.length || !letter(t_peek_byte())) return false;
+        while (t_pos < t_text.length && (letter(int(t_text[t_pos])) || is_digit(int(t_text[t_pos])))) t_pos++;
+        int fn_len = t_pos - fn_start;
+        if (!t_slice_eq(fn_start, fn_len, "url")) return false;
+        if (regurl_has != 0) return false;
+        if (!t_skip_space()) return false;
+        if (t_peek_byte() != 61) return false;
+        t_pos++;
+        if (!t_skip_space()) return false;
+        if (t_peek_byte() != 34) return false;
+        if (!t_parse_string_raw()) return false;
+        regurl_start = t_str_start;
+        regurl_len = t_str_len;
+        regurl_has = 1;
+        if (!t_skip_space()) return false;
+        if (t_peek_byte() != 59) return false;
+        t_pos++;
+    }
+    if (!t_skip_space()) return false;
+    if (t_pos != t_text.length) return false;
+    return regurl_has != 0;
+}
+
+// Lock mode: extract per-package name, origin.path and sha256 as
+// offsets into lock_content (read via fs_read_at); values are host
+// strings via strings::str_slice(lock_content, start, len).
+bool load_lock() {
+    if (lock_loaded != 0) return lock_has != 0;
+    lock_loaded = 1;
+    lock_has = 0;
+    lock_count = 0;
+    if (fs::fs_exists("lpkg.lock") != 1) return false;
+    lock_content = fs::fs_read_at("lpkg.lock", 0, 65535);
+    if (lock_content.length == 0) return false;
+    t_text = lock_content;
+    t_pos = 0;
+    parse_err = 0;
+    if (!t_skip_space()) return false;
+    if (t_peek_byte() != 123) return false;
+    t_pos++;
+    while (true) {
+        if (!t_skip_space()) return false;
+        if (t_peek_byte() == 125) {
+            t_pos++;
+            break;
+        }
+        int fn_start = t_pos;
+        if (t_pos >= t_text.length || !letter(t_peek_byte())) return false;
+        while (t_pos < t_text.length && (letter(int(t_text[t_pos])) || is_digit(int(t_text[t_pos])))) t_pos++;
+        int fn_len = t_pos - fn_start;
+        if (!t_skip_space()) return false;
+        if (t_peek_byte() != 61) return false;
+        t_pos++;
+        if (t_slice_eq(fn_start, fn_len, "version")) {
+            if (!t_skip_space()) return false;
+            if (!t_parse_int_value()) return false;
+        } else if (t_slice_eq(fn_start, fn_len, "root")) {
+            if (!t_skip_space()) return false;
+            if (t_peek_byte() != 34) return false;
+            if (!t_parse_string_raw()) return false;
+        } else if (t_slice_eq(fn_start, fn_len, "packages")) {
+            if (!t_skip_space()) return false;
+            if (t_peek_byte() != 91) return false;
+            t_pos++;
+            while (true) {
+                if (!t_skip_space()) return false;
+                if (t_peek_byte() == 93) {
+                    t_pos++;
+                    break;
+                }
+                if (t_peek_byte() != 123) return false;
+                t_pos++;
+                int pn_s = 0;
+                int pn_l = 0;
+                int po_s = 0;
+                int po_l = 0;
+                int psh_s = 0;
+                int psh_l = 0;
+                if (lock_count >= max_lock_pkgs) return false;
+                while (true) {
+                    if (!t_skip_space()) return false;
+                    if (t_peek_byte() == 125) {
+                        t_pos++;
+                        break;
+                    }
+                    int pf_start = t_pos;
+                    if (t_pos >= t_text.length || !letter(t_peek_byte())) return false;
+                    while (t_pos < t_text.length && (letter(int(t_text[t_pos])) || is_digit(int(t_text[t_pos])))) t_pos++;
+                    int pf_len = t_pos - pf_start;
+                    if (!t_skip_space()) return false;
+                    if (t_peek_byte() != 61) return false;
+                    t_pos++;
+                    if (t_slice_eq(pf_start, pf_len, "origin")) {
+                        if (!t_skip_space()) return false;
+                        if (t_peek_byte() != 123) return false;
+                        t_pos++;
+                        while (true) {
+                            if (!t_skip_space()) return false;
+                            if (t_peek_byte() == 125) {
+                                t_pos++;
+                                break;
+                            }
+                            int of_start = t_pos;
+                            if (t_pos >= t_text.length || !letter(t_peek_byte())) return false;
+                            while (t_pos < t_text.length && (letter(int(t_text[t_pos])) || is_digit(int(t_text[t_pos])))) t_pos++;
+                            int of_len = t_pos - of_start;
+                            if (!t_skip_space()) return false;
+                            if (t_peek_byte() != 61) return false;
+                            t_pos++;
+                            if (!t_skip_space()) return false;
+                            if (t_peek_byte() != 34) return false;
+                            if (!t_parse_string_raw()) return false;
+                            if (t_slice_eq(of_start, of_len, "path")) {
+                                po_s = t_str_start;
+                                po_l = t_str_len;
+                            }
+                            if (!t_skip_space()) return false;
+                            if (t_peek_byte() != 59) return false;
+                            t_pos++;
+                        }
+                    } else if (t_slice_eq(pf_start, pf_len, "name") ||
+                               t_slice_eq(pf_start, pf_len, "prefix") ||
+                               t_slice_eq(pf_start, pf_len, "source") ||
+                               t_slice_eq(pf_start, pf_len, "sha256")) {
+                        if (!t_skip_space()) return false;
+                        if (t_peek_byte() != 34) return false;
+                        if (!t_parse_string_raw()) return false;
+                        if (t_slice_eq(pf_start, pf_len, "name")) {
+                            pn_s = t_str_start;
+                            pn_l = t_str_len;
+                        }
+                        if (t_slice_eq(pf_start, pf_len, "sha256")) {
+                            psh_s = t_str_start;
+                            psh_l = t_str_len;
+                        }
+                    } else if (!t_skip_value(0)) {
+                        return false;
+                    }
+                    if (!t_skip_space()) return false;
+                    if (t_peek_byte() != 59) return false;
+                    t_pos++;
+                }
+                lock_name_start_arr[lock_count] = pn_s;
+                lock_name_len_arr[lock_count] = pn_l;
+                lock_origin_start_arr[lock_count] = po_s;
+                lock_origin_len_arr[lock_count] = po_l;
+                lock_sha_arr_start[lock_count] = psh_s;
+                lock_sha_arr_len[lock_count] = psh_l;
+                lock_count++;
+                if (!t_skip_space()) return false;
+                int pc = t_peek_byte();
+                if (pc == 44) {
+                    t_pos++;
+                } else if (pc == 93) {
+                    t_pos++;
+                    break;
+                } else {
+                    return false;
+                }
+            }
+        } else if (!t_skip_value(0)) {
+            return false;
+        }
+        if (!t_skip_space()) return false;
+        if (t_peek_byte() != 59) return false;
+        t_pos++;
+    }
+    if (!t_skip_space()) return false;
+    if (t_pos != t_text.length) return false;
+    lock_has = 1;
+    return true;
+}
+
+bool parse_metadata() {
+    meta_content = fs::fs_read_at(".lpkg/meta.tmp", 0, 65535);
+    if (meta_content.length == 0) return false;
+    t_text = meta_content;
+    t_pos = 0;
+    parse_err = 0;
+    meta_count = 0;
+    if (!t_skip_space()) return false;
+    if (t_peek_byte() != 91) return false;
+    t_pos++;
+    while (true) {
+        if (!t_skip_space()) return false;
+        if (t_peek_byte() == 93) {
+            t_pos++;
+            break;
+        }
+        if (t_peek_byte() != 123) return false;
+        t_pos++;
+        int vs = 0;
+        int vl = 0;
+        int ss = 0;
+        int sl = 0;
+        int fs2 = 0;
+        int fl = 0;
+        int has_v = 0;
+        int has_s = 0;
+        int has_f = 0;
+        while (true) {
+            if (!t_skip_space()) return false;
+            if (t_peek_byte() == 125) {
+                t_pos++;
+                break;
+            }
+            int fn_start = t_pos;
+            if (t_pos >= t_text.length || !letter(t_peek_byte())) return false;
+            while (t_pos < t_text.length && (letter(int(t_text[t_pos])) || is_digit(int(t_text[t_pos])))) t_pos++;
+            int fn_len = t_pos - fn_start;
+            bool is_v = t_slice_eq(fn_start, fn_len, "version");
+            bool is_s = t_slice_eq(fn_start, fn_len, "sha256");
+            bool is_f = t_slice_eq(fn_start, fn_len, "file");
+            if (!is_v && !is_s && !is_f) return false;
+            if (is_v && has_v != 0) return false;
+            if (is_s && has_s != 0) return false;
+            if (is_f && has_f != 0) return false;
+            if (!t_skip_space()) return false;
+            if (t_peek_byte() != 61) return false;
+            t_pos++;
+            if (!t_skip_space()) return false;
+            if (t_peek_byte() != 34) return false;
+            if (!t_parse_string_raw()) return false;
+            if (is_v) {
+                vs = t_str_start;
+                vl = t_str_len;
+                has_v = 1;
+            } else if (is_s) {
+                ss = t_str_start;
+                sl = t_str_len;
+                has_s = 1;
+            } else {
+                fs2 = t_str_start;
+                fl = t_str_len;
+                has_f = 1;
+            }
+            if (!t_skip_space()) return false;
+            if (t_peek_byte() != 59) return false;
+            t_pos++;
+        }
+        if (has_v == 0 || has_s == 0 || has_f == 0) return false;
+        if (meta_count >= max_meta) return false;
+        meta_ver_start[meta_count] = vs;
+        meta_ver_len[meta_count] = vl;
+        meta_sha_start[meta_count] = ss;
+        meta_sha_len[meta_count] = sl;
+        meta_file_start[meta_count] = fs2;
+        meta_file_len[meta_count] = fl;
+        meta_count++;
+        if (!t_skip_space()) return false;
+        int dc = t_peek_byte();
+        if (dc == 44) {
+            t_pos++;
+        } else if (dc == 93) {
+            t_pos++;
+            break;
+        } else {
+            return false;
+        }
+    }
+    if (!t_skip_space()) return false;
+    if (t_pos != t_text.length) return false;
+    return meta_count > 0;
+}
+
+int ver_cmp_slice(int a_s, int a_l, int b_s, int b_l) {
+    if (!sv_parse_version(a_s, a_l, false)) return 0;
+    int a_maj = sv_v_maj;
+    int a_min = sv_v_min;
+    int a_pat = sv_v_pat;
+    int a_has_pre = sv_v_has_pre;
+    int a_pre_s = sv_v_pre_start;
+    int a_pre_l = sv_v_pre_len;
+    if (!sv_parse_version(b_s, b_l, false)) return 0;
+    sv_cand_maj = a_maj;
+    sv_cand_min = a_min;
+    sv_cand_pat = a_pat;
+    sv_cand_has_pre = a_has_pre;
+    sv_cand_pre_start = a_pre_s;
+    sv_cand_pre_len = a_pre_l;
+    return sv_compare_cand_to(sv_v_maj, sv_v_min, sv_v_pat, sv_v_has_pre, sv_v_pre_start, sv_v_pre_len);
+}
+
+string global_cache_ensure() {
+    string v = env::env_getenv("L_CACHE_DIR");
+    if (v.length > 0) {
+        fs::fs_mkdir(v);
+        return v;
+    }
+    string x = env::env_getenv("XDG_CACHE_HOME");
+    if (x.length > 0) {
+        string r = fs::fs_join(x, "lpkg");
+        fs::fs_mkdir(r);
+        return r;
+    }
+    string h = env::env_getenv("HOME");
+    string c = fs::fs_join(h, ".cache");
+    fs::fs_mkdir(c);
+    string r2 = fs::fs_join(c, "lpkg");
+    fs::fs_mkdir(r2);
+    return r2;
+}
+
+void ensure_lpkg_cache() {
+    fs::fs_mkdir(".lpkg");
+    fs::fs_mkdir(fs::fs_join(".lpkg", "cache"));
+}
+
+bool copy_tree(string src, string dst) {
+    fs::fs_mkdir(dst);
+    int idx = 0;
+    while (true) {
+        string entry = fs::fs_list(src, idx);
+        if (entry.length == 0) break;
+        idx++;
+        string child_src = fs::fs_join(src, entry);
+        string child_dst = fs::fs_join(dst, entry);
+        if (child_src.length == 0 || child_dst.length == 0) return false;
+        if (fs::fs_is_dir(child_src) == 1) {
+            if (!copy_tree(child_src, child_dst)) return false;
+        } else {
+            int hs = fs::fs_open(child_src);
+            if (hs < 1) return false;
+            int hd = fs::fs_open_write(child_dst);
+            if (hd < 1) {
+                fs::fs_close(hs);
+                return false;
+            }
+            bool ok = true;
+            while (true) {
+                int c = fs::fs_read_byte(hs);
+                if (c == -1) break;
+                if (c < -1) {
+                    ok = false;
+                    break;
+                }
+                if (fs::fs_write_string(hd, byte_str(c)) != 0) {
+                    ok = false;
+                    break;
+                }
+            }
+            fs::fs_close(hs);
+            if (fs::fs_close(hd) != 0) ok = false;
+            if (!ok) return false;
+        }
+    }
+    return true;
+}
+
+bool ent_name_valid() {
+    if (ent_len <= 0) return false;
+    if (int(ent_name[0]) == 47) return false;
+    for (int i = 0; i < ent_len; i++) {
+        int c = int(ent_name[i]);
+        if (c == 92 || c == 0) return false;
+    }
+    int cs = 0;
+    while (true) {
+        int ce = cs;
+        while (ce < ent_len && int(ent_name[ce]) != 47) ce++;
+        int cl = ce - cs;
+        if (cl == 0) return false;
+        if (cl == 1 && int(ent_name[cs]) == 46) return false;
+        if (cl == 2 && int(ent_name[cs]) == 46 && int(ent_name[cs + 1]) == 46) return false;
+        if (ce >= ent_len) break;
+        cs = ce + 1;
+    }
+    return true;
+}
+
+int report_unsafe_entry() {
+    io::write_error("lpkg: unsafe archive entry: ");
+    for (int i = 0; i < ent_len; i++) io::write_error(byte_str(int(ent_name[i])));
+    io::write_error("\n");
+    return 65;
+}
+
+int read_u16le(int h) {
+    int lo = fs::fs_read_byte(h);
+    if (lo < 0) return -1;
+    bundle_off++;
+    int hi = fs::fs_read_byte(h);
+    if (hi < 0) return -1;
+    bundle_off++;
+    return lo + hi * 256;
+}
+
+int read_u32le(int h) {
+    int b0 = fs::fs_read_byte(h);
+    if (b0 < 0) return -1;
+    bundle_off++;
+    int b1 = fs::fs_read_byte(h);
+    if (b1 < 0) return -1;
+    bundle_off++;
+    int b2 = fs::fs_read_byte(h);
+    if (b2 < 0) return -1;
+    bundle_off++;
+    int b3 = fs::fs_read_byte(h);
+    if (b3 < 0) return -1;
+    bundle_off++;
+    if (b3 > 0) return 1073741824;
+    return b0 + b1 * 256 + b2 * 65536;
+}
+
+int bundle_pass1(string path) {
+    int h = fs::fs_open(path);
+    if (h < 1) return error65("cannot read bundle");
+    bundle_off = 0;
+    ent_count_rec = 0;
+    int total = 0;
+    int count = 0;
+    while (true) {
+        int nl = read_u16le(h);
+        if (nl < 0) {
+            fs::fs_close(h);
+            return error65("truncated bundle");
+        }
+        if (nl == 0) break;
+        if (nl > max_bundle_name) {
+            fs::fs_close(h);
+            return error65("bundle entry name too long");
+        }
+        int name_off = bundle_off;
+        ent_len = nl;
+        for (int i = 0; i < nl; i++) {
+            int c = fs::fs_read_byte(h);
+            if (c < 0) {
+                fs::fs_close(h);
+                return error65("truncated bundle");
+            }
+            bundle_off++;
+            ent_name[i] = byte(c);
+        }
+        if (!ent_name_valid()) {
+            fs::fs_close(h);
+            return report_unsafe_entry();
+        }
+        int cl = read_u32le(h);
+        if (cl < 0) {
+            fs::fs_close(h);
+            return error65("truncated bundle");
+        }
+        total = total + cl;
+        if (total > max_bundle_total || total < 0) {
+            fs::fs_close(h);
+            return error65("bundle too large");
+        }
+        count++;
+        if (count > max_bundle_entries) {
+            fs::fs_close(h);
+            return error65("bundle has too many entries");
+        }
+        ent_off_arr[count - 1] = name_off;
+        ent_off_len_arr[count - 1] = nl;
+        ent_count_rec = count;
+        for (int i = 0; i < cl; i++) {
+            int c = fs::fs_read_byte(h);
+            if (c < 0) {
+                fs::fs_close(h);
+                return error65("truncated bundle");
+            }
+            bundle_off++;
+        }
+    }
+    fs::fs_close(h);
+    return 0;
+}
+
+int bundle_pass2(string path, string dest) {
+    int h = fs::fs_open(path);
+    if (h < 1) return error65("cannot read bundle");
+    int ent_idx = 0;
+    while (true) {
+        int nl = read_u16le(h);
+        if (nl < 0) {
+            fs::fs_close(h);
+            return error65("truncated bundle");
+        }
+        if (nl == 0) break;
+        if (nl > max_bundle_name) {
+            fs::fs_close(h);
+            return error65("bundle entry name too long");
+        }
+        ent_len = nl;
+        for (int i = 0; i < nl; i++) {
+            int c = fs::fs_read_byte(h);
+            if (c < 0) {
+                fs::fs_close(h);
+                return error65("truncated bundle");
+            }
+            ent_name[i] = byte(c);
+        }
+        int cl = read_u32le(h);
+        if (cl < 0) {
+            fs::fs_close(h);
+            return error65("truncated bundle");
+        }
+        if (!ent_name_valid()) {
+            fs::fs_close(h);
+            return report_unsafe_entry();
+        }
+        string name_str = "";
+        if (ent_idx < ent_count_rec) {
+            name_str = fs::fs_read_at(path, ent_off_arr[ent_idx], ent_off_len_arr[ent_idx]);
+        }
+        ent_idx++;
+        if (name_str.length == 0 || name_str.length != nl) {
+            fs::fs_close(h);
+            return report_unsafe_entry();
+        }
+        string dirpath = dest;
+        bool bad = false;
+        int ci = 0;
+        while (ci < name_str.length) {
+            int ce = ci;
+            while (ce < name_str.length && int(name_str[ce]) != 47) ce++;
+            if (ce < name_str.length) {
+                string chunk = strings::str_slice(name_str, ci, ce - ci);
+                if (chunk.length == 0) {
+                    bad = true;
+                    break;
+                }
+                dirpath = fs::fs_join(dirpath, chunk);
+                if (dirpath.length == 0) {
+                    bad = true;
+                    break;
+                }
+                fs::fs_mkdir(dirpath);
+            }
+            ci = ce + 1;
+        }
+        if (bad) {
+            fs::fs_close(h);
+            return report_unsafe_entry();
+        }
+        string outpath = fs::fs_join(dest, name_str);
+        if (outpath.length == 0) {
+            fs::fs_close(h);
+            return report_unsafe_entry();
+        }
+        int ho = fs::fs_open_write(outpath);
+        if (ho < 1) {
+            fs::fs_close(h);
+            io::write_error("lpkg: cannot write extracted file: ");
+            io::write_error(outpath);
+            io::write_error("\n");
+            return 65;
+        }
+        bool ok = true;
+        for (int i = 0; i < cl; i++) {
+            int c = fs::fs_read_byte(h);
+            if (c < 0) {
+                ok = false;
+                break;
+            }
+            if (fs::fs_write_string(ho, byte_str(c)) != 0) {
+                ok = false;
+                break;
+            }
+        }
+        if (fs::fs_close(ho) != 0) ok = false;
+        if (!ok) {
+            fs::fs_close(h);
+            return error65("truncated bundle");
+        }
+    }
+    fs::fs_close(h);
+    return 0;
+}
+
+int bundle_extract_all(string path, string dest) {
+    int st = bundle_pass1(path);
+    if (st != 0) return st;
+    return bundle_pass2(path, dest);
+}
+
+int resolve_registry_dep(int name_s, int name_l, int name_raw_s, int name_raw_l, int name_raw_ok,
+                         int range_s, int range_l, int has_range,
+                         int reg_raw_s, int reg_raw_l, int reg_raw_ok, int has_reg) {
+    string name_str = "";
+    if (name_raw_ok != 0) {
+        name_str = strings::str_slice(cur_manifest_content, name_raw_s, name_raw_l);
+    }
+    if (name_str.length == 0) {
+        io::write_error("lpkg: cannot resolve registry package name: ");
+        write_stderr_slice(name_s, name_l);
+        io::write_error("\n");
+        return 65;
+    }
+    string base_str = "";
+    if (has_reg != 0) {
+        if (reg_raw_ok != 0) {
+            base_str = strings::str_slice(cur_manifest_content, reg_raw_s, reg_raw_l);
+        }
+    } else {
+        if (!load_registry_url()) {
+            io::write_error("lpkg: no registry configured for ");
+            write_stderr_slice(name_s, name_l);
+            io::write_error("\n");
+            return 65;
+        }
+        base_str = strings::str_slice(regurl_content, regurl_start, regurl_len);
+    }
+    if (base_str.length == 0) {
+        io::write_error("lpkg: cannot resolve registry url for ");
+        write_stderr_slice(name_s, name_l);
+        io::write_error("\n");
+        return 65;
+    }
+    if (offline_flag != 0) {
+        if (!load_lock()) {
+            io::write_error("lpkg: package not cached (offline): ");
+            write_stderr_slice(name_s, name_l);
+            io::write_error("\n");
+            return 65;
+        }
+        int found_s = 0;
+        int found_l = 0;
+        bool found = false;
+        for (int i = 0; i < lock_count; i++) {
+            if (!arena_eq_text(name_s, name_l, lock_content, lock_name_start_arr[i], lock_name_len_arr[i])) continue;
+            int os = lock_origin_start_arr[i];
+            int ol = lock_origin_len_arr[i];
+            int last = -1;
+            for (int k = 0; k < ol; k++) {
+                if (int(lock_content[os + k]) == 47) last = os + k;
+            }
+            if (last >= 0 && last + 1 < os + ol) {
+                found_s = last + 1;
+                found_l = os + ol - (last + 1);
+                found = true;
+            } else if (lock_sha_arr_len[i] > 0) {
+                found_s = lock_sha_arr_start[i];
+                found_l = lock_sha_arr_len[i];
+                found = true;
+            }
+            break;
+        }
+        if (!found) {
+            io::write_error("lpkg: package not cached (offline): ");
+            write_stderr_slice(name_s, name_l);
+            io::write_error("\n");
+            return 65;
+        }
+        reg_sel_sha_str = strings::str_slice(lock_content, found_s, found_l);
+        string s_str = reg_sel_sha_str;
+        string lpath = "";
+        if (s_str.length > 0) lpath = fs::fs_join(".lpkg/cache", s_str);
+        if (lpath.length == 0 || fs::fs_is_dir(lpath) != 1) {
+            string gc = global_cache_ensure();
+            string gpath = "";
+            if (s_str.length > 0) {
+                gpath = fs::fs_join(gc, s_str);
+            }
+            if (gpath.length > 0 && fs::fs_is_dir(gpath) == 1) {
+                string l2 = fs::fs_join(".lpkg/cache", s_str);
+                ensure_lpkg_cache();
+                if (!copy_tree(gpath, l2)) return error65("cannot copy cached package");
+                lpath = l2;
+            }
+        }
+        if (lpath.length == 0 || fs::fs_is_dir(lpath) != 1) {
+            io::write_error("lpkg: package not cached (offline): ");
+            write_stderr_slice(name_s, name_l);
+            io::write_error("\n");
+            return 65;
+        }
+        reg_dest_str = lpath;
+        return 0;
+    }
+    fs::fs_mkdir(".lpkg");
+    string meta_url = fs::fs_join(base_str, name_str);
+    int code = http::http_get_file(meta_url, ".lpkg/meta.tmp");
+    if (code != 0) {
+        io::write_error("lpkg: registry metadata fetch failed for ");
+        write_stderr_slice(name_s, name_l);
+        io::write_error(" (");
+        write_stderr_int(code);
+        io::write_error(")\n");
+        return 65;
+    }
+    if (!parse_metadata()) {
+        io::write_error("lpkg: invalid registry metadata for ");
+        write_stderr_slice(name_s, name_l);
+        io::write_error("\n");
+        return 65;
+    }
+    for (int i = 0; i < meta_count; i++) {
+        if (!valid_sha_str(meta_content, meta_sha_start[i], meta_sha_len[i])) {
+            io::write_error("lpkg: invalid sha256 in registry metadata for ");
+            write_stderr_slice(name_s, name_l);
+            io::write_error("\n");
+            return 65;
+        }
+    }
+    int rs = range_s;
+    int rl = range_l;
+    if (has_range == 0) {
+        if (def_range_made == 0) {
+            string dr = ">=0.0.0";
+            def_range_start = arena_used;
+            for (int k = 0; k < dr.length; k++) {
+                if (!arena_put(int(dr[k]))) return error65("package data too large");
+            }
+            def_range_len = arena_used - def_range_start;
+            def_range_made = 1;
+        }
+        rs = def_range_start;
+        rl = def_range_len;
+    }
+    int best = -1;
+    int best_ver_s = 0;
+    int best_ver_l = 0;
+    for (int i = 0; i < meta_count; i++) {
+        int ver_s = copy_text_slice_to_arena(meta_content, meta_ver_start[i], meta_ver_len[i]);
+        if (ver_s < 0) return error65("package data too large");
+        int ev = sv_eval(ver_s, meta_ver_len[i], rs, rl);
+        if (ev == -2) {
+            io::write_error("lpkg: invalid version range for package ");
+            write_stderr_slice(name_s, name_l);
+            io::write_error(": ");
+            write_stderr_slice(rs, rl);
+            io::write_error("\n");
+            return 65;
+        }
+        if (ev == 1) {
+            if (best < 0) {
+                best = i;
+                best_ver_s = ver_s;
+                best_ver_l = meta_ver_len[i];
+            } else if (ver_cmp_slice(ver_s, meta_ver_len[i], best_ver_s, best_ver_l) > 0) {
+                best = i;
+                best_ver_s = ver_s;
+                best_ver_l = meta_ver_len[i];
+            }
+        }
+    }
+    if (best < 0) {
+        io::write_error("lpkg: no version of ");
+        write_stderr_slice(name_s, name_l);
+        io::write_error(" satisfies range ");
+        write_stderr_slice(rs, rl);
+        io::write_error("\n");
+        return 65;
+    }
+    reg_sel_sha_str = strings::str_slice(meta_content, meta_sha_start[best], meta_sha_len[best]);
+    int file_s = meta_file_start[best];
+    int file_l = meta_file_len[best];
+    string s_str = reg_sel_sha_str;
+    string lpath = "";
+    if (s_str.length > 0) {
+        lpath = fs::fs_join(".lpkg/cache", s_str);
+    }
+    if (lpath.length > 0 && fs::fs_is_dir(lpath) == 1) {
+        reg_dest_str = lpath;
+        return 0;
+    }
+    string gc = global_cache_ensure();
+    string gpath = "";
+    if (s_str.length > 0) {
+        gpath = fs::fs_join(gc, s_str);
+    }
+    if (gpath.length > 0 && fs::fs_is_dir(gpath) == 1) {
+        if (lpath.length == 0) lpath = fs::fs_join(".lpkg/cache", s_str);
+        ensure_lpkg_cache();
+        if (!copy_tree(gpath, lpath)) return error65("cannot copy cached package");
+        reg_dest_str = lpath;
+        return 0;
+    }
+    ensure_lpkg_cache();
+    string file_str = strings::str_slice(meta_content, file_s, file_l);
+    if (file_str.length == 0) {
+        io::write_error("lpkg: cannot resolve bundle file for ");
+        write_stderr_slice(name_s, name_l);
+        io::write_error("\n");
+        return 65;
+    }
+    string bundle_url = fs::fs_join(fs::fs_join(base_str, name_str), file_str);
+    string bundle_path = ".lpkg/cache/.tmp-bundle";
+    code = http::http_get_file(bundle_url, bundle_path);
+    if (code != 0) {
+        io::write_error("lpkg: download failed for ");
+        write_stderr_slice(name_s, name_l);
+        io::write_error(" (");
+        write_stderr_int(code);
+        io::write_error(")\n");
+        return 65;
+    }
+    string hv = hash::hash_file(bundle_path);
+    if (hv.length == 0 || hv != reg_sel_sha_str) {
+        io::write_error("lpkg: sha256 mismatch for ");
+        write_stderr_slice(name_s, name_l);
+        io::write_error("\n");
+        return 65;
+    }
+    s_str = hv;
+    lpath = fs::fs_join(".lpkg/cache", s_str);
+    gpath = fs::fs_join(gc, s_str);
+    fs::fs_mkdir(gpath);
+    int ex = bundle_extract_all(bundle_path, gpath);
+    if (ex != 0) return ex;
+    ensure_lpkg_cache();
+    if (!copy_tree(gpath, lpath)) return error65("cannot copy cached package");
+    reg_dest_str = lpath;
+    return 0;
+}
+
 int resolve_all() {
     arena_used = 0;
     pkg_count = 1;
@@ -1657,6 +2885,7 @@ int resolve_all() {
             io::write_error("\n");
             return 65;
         }
+        cur_manifest_content = fs::fs_read_at(manifest_path, 0, 65535);
         if (!parse_manifest()) return report_parse_error();
         if (!valid_name_slice(cur_name_start, cur_name_len)) {
             io::write_error("lpkg: invalid package name: ");
@@ -1725,6 +2954,98 @@ int resolve_all() {
         for (int d = 0; d < cur_dep_count; d++) {
             int ds = cur_dep_start[d];
             int dl = cur_dep_len[d];
+            if (cur_dep_kind[d] == 1) {
+                int rname_s = cur_dep_name_start[d];
+                int rname_l = cur_dep_name_len[d];
+                if (!valid_name_slice(rname_s, rname_l)) {
+                    io::write_error("lpkg: invalid registry package name: ");
+                    write_stderr_slice(rname_s, rname_l);
+                    io::write_error("\n");
+                    return 65;
+                }
+                int rrange_s = cur_dep_range_start[d];
+                int rrange_l = cur_dep_range_len[d];
+                int rrange_has = cur_dep_has_range[d];
+                int rst = resolve_registry_dep(rname_s, rname_l,
+                                               cur_dep_name_raw_start[d], cur_dep_name_raw_len[d],
+                                               cur_dep_name_raw_ok[d],
+                                               rrange_s, rrange_l, rrange_has,
+                                               cur_dep_reg_raw_start[d], cur_dep_reg_raw_len[d],
+                                               cur_dep_reg_raw_ok[d],
+                                               cur_dep_has_reg[d]);
+                if (rst != 0) return rst;
+                string reg_dir_str = reg_dest_str;
+                string reg_canon_str = fs::fs_realpath(reg_dir_str);
+                if (reg_canon_str.length == 0 || fs::fs_is_dir(reg_dir_str) != 1) {
+                    io::write_error("lpkg: dependency directory not found: ");
+                    io::write_error(reg_dir_str);
+                    io::write_error("\n");
+                    return 65;
+                }
+                int dk_s = arena_used;
+                string cache_pfx = ".lpkg/cache/";
+                for (int k = 0; k < cache_pfx.length; k++) {
+                    if (!arena_put(int(cache_pfx[k]))) return error65("package data too large");
+                }
+                for (int k = 0; k < reg_sel_sha_str.length; k++) {
+                    if (!arena_put(int(reg_sel_sha_str[k]))) return error65("package data too large");
+                }
+                int dk_l = arena_used - dk_s;
+                int target = -1;
+                for (int i = 0; i < pkg_count; i++) {
+                    if (str_eq_slice(reg_canon_str, pkg_canon_start[i], pkg_canon_len[i])) target = i;
+                }
+                if (target < 0) {
+                    if (pkg_count >= max_packages) return error65("too many packages (max 64)");
+                    target = pkg_count;
+                    pkg_count++;
+                    dirkey_start[target] = dk_s;
+                    dirkey_len[target] = dk_l;
+                    origin_start[target] = dk_s;
+                    origin_len[target] = dk_l;
+                    name_len[target] = 0;
+                    prefix_len[target] = 0;
+                    source_len_arr[target] = 0;
+                    source_norm_len[target] = 0;
+                    sha_len[target] = 0;
+                    sha_start[target] = 0;
+                    pkgver_len[target] = 0;
+                    pkgver_has[target] = 0;
+                    pkg_canon_start[target] = arena_used;
+                    for (int k = 0; k < reg_canon_str.length; k++) {
+                        if (!arena_put(int(reg_canon_str[k]))) return error65("package data too large");
+                    }
+                    pkg_canon_len[target] = arena_used - pkg_canon_start[target];
+                }
+                bool dup_any = false;
+                bool dup_same_path = false;
+                for (int e = 0; e < edge_count; e++) {
+                    if (edge_from[e] == q && edge_to[e] == target) {
+                        dup_any = true;
+                        if (slices_equal(rname_s, rname_l, edge_path_start[e], edge_path_len[e])) dup_same_path = true;
+                    }
+                }
+                if (dup_same_path) return error65("duplicate package dependency");
+                if (rrange_has != 0) {
+                    if (range_check_count >= max_edges) return error65("too many package dependencies");
+                    range_check_target[range_check_count] = target;
+                    range_check_start[range_check_count] = rrange_s;
+                    range_check_len[range_check_count] = rrange_l;
+                    range_check_count++;
+                }
+                if (dup_any) continue;
+                if (edge_count >= max_edges) return error65("too many package dependencies");
+                edge_from[edge_count] = q;
+                edge_to[edge_count] = target;
+                edge_path_start[edge_count] = rname_s;
+                edge_path_len[edge_count] = rname_l;
+                edge_range_start[edge_count] = rrange_s;
+                edge_range_len[edge_count] = rrange_l;
+                edge_range_has[edge_count] = rrange_has;
+                edge_kind[edge_count] = 1;
+                edge_count++;
+                continue;
+            }
             if (!valid_path_slice(ds, dl)) {
                 io::write_error("lpkg: invalid dependency path: ");
                 write_stderr_slice(ds, dl);
@@ -1812,6 +3133,7 @@ int resolve_all() {
             edge_range_start[edge_count] = dep_rs;
             edge_range_len[edge_count] = dep_rl;
             edge_range_has[edge_count] = dep_has_r;
+            edge_kind[edge_count] = 0;
             edge_count++;
         }
         q++;
@@ -2238,6 +3560,40 @@ void w_lq_slice(int h, int start, int len) {
     w_file_byte(h, 34);
 }
 
+void w_lq_string_value(int h, string s) {
+    w_file_byte(h, 34);
+    for (int i = 0; i < s.length; i++) {
+        int b = int(s[i]);
+        if (b == 34) {
+            w_file_byte(h, 92);
+            w_file_byte(h, 34);
+        } else if (b == 92) {
+            w_file_byte(h, 92);
+            w_file_byte(h, 92);
+        } else if (b == 10) {
+            w_file_byte(h, 92);
+            w_file_byte(h, 110);
+        } else if (b == 13) {
+            w_file_byte(h, 92);
+            w_file_byte(h, 114);
+        } else if (b == 9) {
+            w_file_byte(h, 92);
+            w_file_byte(h, 116);
+        } else if (b == 0) {
+            w_file_byte(h, 92);
+            w_file_byte(h, 48);
+        } else if (b >= 32 && b <= 126) {
+            w_file_byte(h, b);
+        } else {
+            w_file_byte(h, 92);
+            w_file_byte(h, 120);
+            w_file_byte(h, hex_char(b / 16));
+            w_file_byte(h, hex_char(b % 16));
+        }
+    }
+    w_file_byte(h, 34);
+}
+
 // Atomic-write finish: the caller streamed content to `tmp` via
 // fs_open_write and closed it; rename it over `target` now. On failure the
 // tmp file is left behind (there is no delete host).
@@ -2410,20 +3766,162 @@ int do_init(string dir) {
     return 0;
 }
 
+int do_add(int cmd_idx) {
+    int argc = env::env_argc();
+    string add_name = "";
+    string add_range = "";
+    string add_reg = "";
+    int has_range = 0;
+    int has_reg = 0;
+    int have_name = 0;
+    for (int i = cmd_idx + 1; i < argc; i++) {
+        string a = env::env_arg(i);
+        if (a == "--offline") {
+            offline_flag = 1;
+            continue;
+        }
+        if (a == "--range") {
+            if (i + 1 >= argc) {
+                io::write_error("lpkg: usage: lpkg add <name> [--range <range>] [--registry <url>]\n");
+                return 64;
+            }
+            i++;
+            add_range = env::env_arg(i);
+            has_range = 1;
+            continue;
+        }
+        if (a == "--registry") {
+            if (i + 1 >= argc) {
+                io::write_error("lpkg: usage: lpkg add <name> [--range <range>] [--registry <url>]\n");
+                return 64;
+            }
+            i++;
+            add_reg = env::env_arg(i);
+            has_reg = 1;
+            continue;
+        }
+        if (a.length > 0 && int(a[0]) == 45) {
+            io::write_error("lpkg: usage: lpkg add <name> [--range <range>] [--registry <url>]\n");
+            return 64;
+        }
+        if (have_name == 0) {
+            add_name = a;
+            have_name = 1;
+        }
+    }
+    if (have_name == 0 || add_name.length == 0) {
+        io::write_error("lpkg: usage: lpkg add <name> [--range <range>] [--registry <url>]\n");
+        return 64;
+    }
+    for (int i = 0; i < add_name.length; i++) {
+        int c = int(add_name[i]);
+        if (i == 0) {
+            if (!letter(c)) return error65("invalid package name");
+        } else if (!letter(c) && !is_digit(c) && c != 45) {
+            return error65("invalid package name");
+        }
+    }
+    if (fs::fs_exists("lpkg.l") != 1) return error65("cannot read package manifest: lpkg.l");
+    if (!read_file_to_buf("lpkg.l")) {
+        if (load_err == 1) return error65("package manifest too large");
+        if (load_err == 2) return error65("unexpected NUL byte in package manifest");
+        return error65("cannot read package manifest: lpkg.l");
+    }
+    if (!parse_manifest()) return report_parse_error();
+    int h = fs::fs_open_write(".lpkg-tmp-lpkg");
+    if (h < 1) {
+        io::write_error("lpkg: cannot write lpkg.l\n");
+        return 65;
+    }
+    werr = 0;
+    w_str(h, "{\n  version = 1;\n  name = ");
+    w_lq_slice(h, cur_name_start, cur_name_len);
+    w_str(h, ";\n  prefix = ");
+    w_lq_slice(h, cur_prefix_start, cur_prefix_len);
+    w_str(h, ";\n  source = ");
+    w_lq_slice(h, cur_source_start, cur_source_len);
+    w_str(h, ";\n");
+    if (cur_has_pkgver != 0) {
+        w_str(h, "  pkg_version = ");
+        w_lq_slice(h, cur_pkgver_start, cur_pkgver_len);
+        w_str(h, ";\n");
+    }
+    w_str(h, "  dependencies = [\n");
+    for (int d = 0; d < cur_dep_count; d++) {
+        if (cur_dep_obj[d] == 0) {
+            w_str(h, "    ");
+            w_lq_slice(h, cur_dep_start[d], cur_dep_len[d]);
+            w_str(h, ",\n");
+        } else if (cur_dep_kind[d] == 1) {
+            w_str(h, "    { name = ");
+            w_lq_slice(h, cur_dep_name_start[d], cur_dep_name_len[d]);
+            w_str(h, ";");
+            if (cur_dep_has_range[d] != 0) {
+                w_str(h, " range = ");
+                w_lq_slice(h, cur_dep_range_start[d], cur_dep_range_len[d]);
+                w_str(h, ";");
+            }
+            if (cur_dep_has_reg[d] != 0) {
+                w_str(h, " registry = ");
+                w_lq_slice(h, cur_dep_reg_start[d], cur_dep_reg_len[d]);
+                w_str(h, ";");
+            }
+            w_str(h, " },\n");
+        } else {
+            w_str(h, "    { path = ");
+            w_lq_slice(h, cur_dep_start[d], cur_dep_len[d]);
+            w_str(h, ";");
+            if (cur_dep_has_range[d] != 0) {
+                w_str(h, " range = ");
+                w_lq_slice(h, cur_dep_range_start[d], cur_dep_range_len[d]);
+                w_str(h, ";");
+            }
+            w_str(h, " },\n");
+        }
+    }
+    w_str(h, "    { name = ");
+    w_lq_string_value(h, add_name);
+    w_str(h, ";");
+    if (has_range != 0) {
+        w_str(h, " range = ");
+        w_lq_string_value(h, add_range);
+        w_str(h, ";");
+    }
+    if (has_reg != 0) {
+        w_str(h, " registry = ");
+        w_lq_string_value(h, add_reg);
+        w_str(h, ";");
+    }
+    w_str(h, " }\n");
+    w_str(h, "  ];\n}\n");
+    int cr = fs::fs_close(h);
+    if (werr != 0 || cr != 0) {
+        io::write_error("lpkg: cannot write lpkg.l\n");
+        return 65;
+    }
+    int rn = rename_or_err(".lpkg-tmp-lpkg", "lpkg.l");
+    if (rn != 0) return rn;
+    return do_install();
+}
+
 int main() {
     int argc = env::env_argc();
+    offline_flag = 0;
+    for (int i = 1; i < argc; i++) {
+        if (env::env_arg(i) == "--offline") offline_flag = 1;
+    }
     string cmd = "";
     int cmd_idx = -1;
     for (int i = 1; i < argc; i++) {
         string a = env::env_arg(i);
-        if (a == "init" || a == "install" || a == "check") {
+        if (a == "init" || a == "install" || a == "check" || a == "add") {
             cmd = a;
             cmd_idx = i;
             break;
         }
     }
     if (cmd_idx < 0) {
-        io::write_error("lpkg: usage: lpkg init|install|check\n");
+        io::write_error("lpkg: usage: lpkg init|install|check|add\n");
         return 64;
     }
     if (cmd == "init") {
@@ -2434,6 +3932,7 @@ int main() {
         }
         return do_init(dir);
     }
+    if (cmd == "add") return do_add(cmd_idx);
     if (cmd == "install") return do_install();
     return do_check();
 }

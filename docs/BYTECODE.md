@@ -77,7 +77,9 @@ invalid. `trap` stops execution with a VM trap. Intrinsic externs lower
 to ordinary callable functions with fixed bodies. Host externs lower to
 `host.call` against the serialized host table (names and signatures are
 now serialized); the VM resolves them only against embedder bindings —
-there is still no dynamic symbol lookup or `dlsym`.
+L programs have no dynamic symbol lookup or `dlsym` (the CLI's HTTP host
+internally `dlopen`s `libssl` for TLS; see CLI bindings below — that is
+host-internal and not exposed to L).
 
 ## Verification and execution
 
@@ -262,15 +264,17 @@ resolving it.
 ### CLI bindings (`l run`)
 
 For `l run` only — source `l` (core) mode and `bytecode` mode alike,
-after the mode gate — the CLI binds seventeen hosts, all typed
-(`l_bind_host_typed` via `l_bind_cli_fs`/`l_bind_cli_env`/`l_bind_cli_hash`
-in `main.c`), so a bytecode trailer disagreeing with a CLI shape traps
+after the mode gate — the CLI binds twenty-two hosts, all typed
+(`l_bind_host_typed` via `l_bind_cli_fs`/`l_bind_cli_env`/`l_bind_cli_hash`/
+`l_bind_cli_http`/`l_bind_cli_strings` in `main.c`: `std.fs` ×13,
+`std.env` ×3, `std.hash` ×4, `std.http` ×1, `std.strings` ×1), so a
+bytecode trailer disagreeing with a CLI shape traps
 70 (`host binding signature mismatch`) before the entry function runs.
 `check`/`compile`/`inspect` and `l eval` bind nothing; reserved modes
 are gated (65) and never reach execution. Any other host extern still
 traps (70, "unbound host function"). Link names are
 `stdlib::std::<module>::<name>`; signatures (`stdlib/fs.l`,
-`stdlib/env.l`, `stdlib/hash.l`):
+`stdlib/env.l`, `stdlib/hash.l`, `stdlib/http.l`, `stdlib/strings.l`):
 
 | Module | Host | Signature | Result / errors |
 | --- | --- | --- | --- |
@@ -286,14 +290,37 @@ traps (70, "unbound host function"). Link names are
 | `std.fs` | `fs_open_write` | `int(string)` | handle ≥ 1 (same 16 slots as `fs_open`), `-1` on failure; opens `w+b`: created if missing, truncated to zero length if present, readable and writable |
 | `std.fs` | `fs_realpath` | `string(string)` | canonical absolute path (symlinks resolved, `.`/`..` collapsed, via `realpath`); `""` when it cannot be resolved (missing path, `realpath` failure, or overlong/NUL path) |
 | `std.fs` | `fs_rename` | `int(string, string)` | `0` ok, `-1` error; `rename(from, to)` — atomically replaces `to` with `from` on the same filesystem |
+| `std.fs` | `fs_read_at` | `string(string, int, int)` | up to `count` bytes at `offset` as a string (capped at 65535 bytes; fewer at EOF); `""` on failure (overlong/NUL path, negative offset/count, or open failure) |
 | `std.env` | `env_argc` | `int()` | `1 +` tail-arg count (below) |
 | `std.env` | `env_arg` | `string(int)` | `0` = input path as given on the command line, `1..` = tail args in order, else `""` |
+| `std.env` | `env_getenv` | `string(string)` | `getenv(name)` value; `""` when unset (also `""` for an overlong/NUL name, ≥ 256 bytes) |
 | `std.hash` | `hash_new` | `int()` | SHA-256 handle ≥ 1 (16 slots), `-1` when none free |
 | `std.hash` | `hash_update` | `int(int, string)` | `0` ok, `-1` invalid handle |
 | `std.hash` | `hash_final` | `string(int)` | 64-char lowercase hex digest, frees the handle; `""` invalid handle |
+| `std.hash` | `hash_file` | `string(string)` | 64-char lowercase hex SHA-256 of the file's contents (streamed); `""` on failure (missing/unreadable/read error, or overlong/NUL path) |
+| `std.http` | `http_get_file` | `int(string, string)` | `0` ok; `-1` transport/write failure; `-2` malformed URL or response, non-200, missing `Content-Length`; `-3` body over 16 MiB; `-4` TLS unavailable for `https://` (see HTTP semantics below) |
+| `std.strings` | `str_slice` | `string(string, int, int)` | bytes `[start, start+length)` of the first string as a new string; `""` when the range is out of bounds (negative start/length, or past the end) |
 
 Filesystem paths longer than the CLI's 1024-byte buffer or containing
 an embedded NUL yield each host's failure value above.
+
+HTTP semantics (`http_get_file`): a minimal HTTP/1.1 `GET` to an
+`http://` or `https://` URL (default ports 80/443), written to the
+destination path. Only `Content-Length` responses are accepted —
+chunked or lengthless bodies are `-2` — and redirects are not followed
+(any non-200 status, including `3xx`, is `-2`). A declared body over
+16 MiB is `-3`, rejected from the headers before the destination file
+is opened; the destination is created/truncated only after the headers
+validate, but a mid-body transport/write failure is `-1` and can leave
+a partial file (the registry client downloads to a temporary bundle
+path and verifies it with `hash_file` before use — see
+[REGISTRY.md](REGISTRY.md)). Plain sockets serve `http://`; `https://`
+uses a `libssl` loaded once via `dlopen` (no link-time dependency and
+no symbol lookup exposed to L): `L_TLS_LIB` overrides the library path
+(when set, exactly that path is tried), otherwise `libssl.so.3`,
+`libssl.so.60` and two Nix store fallbacks are tried, and all nine
+required symbols must resolve or the call returns `-4` before
+connecting. There is no `L_NO_TLS` environment switch in `main.c`.
 
 Tail args: tokens after the first `--` in
 `l run FILE [--manifest PACKAGE.json] -- tail...` (or the `.lbc` form)

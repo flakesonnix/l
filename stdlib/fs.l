@@ -57,3 +57,7 @@ pub extern string fs_realpath(string path);
 
 /* Atomically replaces to with from (same filesystem); 0 ok, -1 error. */
 pub extern int fs_rename(string from, string to);
+
+/* Reads up to count bytes (max 65535) at offset as a string, or ""
+   on failure. Negative offset/count also yield "". */
+pub extern string fs_read_at(string path, int offset, int count);

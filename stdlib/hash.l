@@ -20,3 +20,6 @@ pub extern int hash_update(int handle, string data);
 
 /* Returns the hex digest and frees the handle; "" if invalid. */
 pub extern string hash_final(int handle);
+
+/* SHA-256 hex digest of a file's contents; "" on failure. */
+pub extern string hash_file(string path);

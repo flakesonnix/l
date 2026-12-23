@@ -15,3 +15,6 @@ pub extern int env_argc();
 
 /* Argument at index, or "" when out of range. */
 pub extern string env_arg(int index);
+
+/* Environment variable value, or "" when unset. */
+pub extern string env_getenv(string name);

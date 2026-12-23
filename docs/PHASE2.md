@@ -3,13 +3,19 @@
 Status: WS1–WS5 implemented. Step-2 security + capabilities are
 implemented in the working tree (typed bindings with startup signature
 validation, `copy_string`, the preallocated intern arena, helper
-`NULL` guards, and CLI `std.fs`/`std.env`/`std.hash` bindings for
-`l run`); Phase 3.1.1 (`local.l` truncate/atomic/canonical
-containment) is implemented and Phase 3.2 semver-subset prep in
-`local.l` is partially implemented (see Next steps); WS6
-registry/download/cache remains later and is not implemented here —
-its acceptance commands below are future tests, not part of this
-change.
+`NULL` guards, and CLI `std.fs`/`std.env`/`std.hash`/`std.http`/
+`std.strings` bindings for `l run` — twenty-two typed hosts: fs ×13,
+env ×3, hash ×4, http ×1, strings ×1); Phase 3.1.1 (`local.l`
+truncate/atomic/canonical containment) is implemented, Phase 3.2
+semver-subset prep in `local.l` is partially implemented, and
+Phase 3.3 (WS6 registry/download/cache) is implemented — registry
+flow complete in `local.l`: registry protocol, downloader,
+global + project caches, `--offline` (lock + cache) and private
+registries via `registry.lnix`/per-dependency `registry`
+(see [REGISTRY.md](REGISTRY.md) and Next steps). Remaining for 3.3:
+TLS success-path test coverage, multi-version coexistence, registry
+signing/publishing, git deps in `local.l`, and Stage 1 stdlib
+mirrors for env/hash/http/strings-slice.
 This Phase 2 is the package-management programme. It is not "P2" in
 [SYSTEMS-ROADMAP.md](SYSTEMS-ROADMAP.md) (persistent VM exports); WS2 below
 is the analogue of that roadmap's P6 stdlib-systems-modules item.
@@ -18,12 +24,14 @@ is the analogue of that roadmap's P6 stdlib-systems-modules item.
 
 Goal: the package manager's algorithms live in L, running on the Stage 0
 VM over a narrow hostcall ABI, with only capability primitives (filesystem,
-time, hash, process spawn) supplied by the host. Node.js shrinks from an
-adapter that parses manifests, walks trees, hashes sources and drives Git
+time, hash, process spawn, env, HTTP download) supplied by the host.
+Node.js shrinks from an adapter that parses manifests, walks trees,
+hashes sources and drives Git
 to — at most — a thin reference embedder.
 
 Non-goals: no general FFI, no pointers or `dlsym` across the boundary, no
-callbacks from C into L, no native codegen, no registry (WS6 is later),
+callbacks from C into L, no native codegen, no registry in the Phase-2
+core (WS6/Phase 3.3 registry arrived later — see [REGISTRY.md](REGISTRY.md)),
 no promise that Stage 1 (the experimental L compiler) gains hostcalls in
 this phase. Each workstream's acceptance commands must pass before
 its status is claimed implemented.
@@ -31,7 +39,7 @@ its status is claimed implemented.
 ## Layered architecture
 
 ```text
-L layer            stdlib wrappers (std.fs/env/hash; std.time
+L layer            stdlib wrappers (std.fs/env/hash/http/strings; std.time
                    embedder-only), pkg-manager L, .lnix evaluator,
                    user programs
 ----------------   --------------------------------------------- ---------
@@ -40,11 +48,12 @@ Hostcall ABI       BC 1.10 host trailer + host.call (37), l_bind_host,
                    copy_string / intern_string, traps (70) and
                    per-execution limits
 ----------------   --------------------------------------------- ---------
-Host Capability    embedder C code: std.fs / std.env / std.hash (CLI
-layer              `l run`), std.time, process+git spawn, allowlists,
-                   sandbox roots
+Host Capability    embedder C code: std.fs / std.env / std.hash /
+layer              std.http / std.strings (CLI `l run`), std.time, process+git spawn,
+                   allowlists, sandbox roots
 ----------------   --------------------------------------------- ---------
-OS                 POSIX filesystem, clock, SHA-256, git, compiler binary
+OS                 POSIX filesystem, clock, SHA-256, git, compiler binary,
+                   network sockets (plain HTTP; HTTPS via dlopen'ed libssl)
 ```
 
 | Layer | Owns | May not do |
@@ -67,12 +76,12 @@ spec change says otherwise.
 | --- | --- |
 | General hostcalls exist (scalar/struct), BC 1.10, `l_bind_host` (plain, unchecked) + `l_bind_host_typed` with startup signature validation (mismatch trap 70 before entry), per-call step budget | `bootstrap/stage0/vm.c:307`, `bootstrap/stage0/vm.c:313`, `bootstrap/stage0/vm.c:348`; commit `8a7ea95` for the original `l_bind_host` |
 | String hostcall transfer: implemented (WS1), hardened Step 2 — result-cell validation + poison-fill, execution epoch, intern dedup + 1 MiB aggregate budget, duplicate-host-name verifier check; Step-2 additions: `copy_string` owned-copy helper, preallocated intern arena (no allocation during intern), `NULL` guards in `host_view`/`copy_string` | `bootstrap/stage0/l.h:271`, `bootstrap/stage0/vm.c:43`, `bootstrap/stage0/vm.c:60`, `bootstrap/stage0/vm.c:342`, `bootstrap/stage0/lir.c:532` |
-| CLI `l run` binds seventeen typed hosts (Core/bytecode only): `std.fs` ×12 (incl. `fs_mkdir`/`fs_is_dir`/`fs_list`/`fs_join`/`fs_open_write`/`fs_realpath`/`fs_rename`), `std.env` ×2 (tail args after `--`), `std.hash` ×3; any other host extern traps 70 (unbound) or 70 (typed signature mismatch, before entry) | `bootstrap/stage0/main.c` (`l_bind_cli_fs`/`l_bind_cli_env`/`l_bind_cli_hash`), `docs/MODES.md`; `tests/modules.mjs` |
+| CLI `l run` binds twenty-two typed hosts (Core/bytecode only): `std.fs` ×13 (incl. `fs_mkdir`/`fs_is_dir`/`fs_list`/`fs_join`/`fs_open_write`/`fs_realpath`/`fs_rename`/`fs_read_at`), `std.env` ×3 (`env_argc`/`env_arg` tail args after `--`, plus `env_getenv`), `std.hash` ×4 (`hash_new`/`hash_update`/`hash_final`, plus `hash_file`), `std.http` ×1 (`http_get_file`), `std.strings` ×1 (`str_slice`); any other host extern traps 70 (unbound) or 70 (typed signature mismatch, before entry) | `bootstrap/stage0/main.c` (`l_bind_cli_fs`/`l_bind_cli_env`/`l_bind_cli_hash`/`l_bind_cli_http`/`l_bind_cli_strings`), `docs/MODES.md`; `tests/modules.mjs` |
 | Stage 1 has **no** hostcalls: only the four `std.io` intrinsics; other externs rejected | `bootstrap/stage1/intrinsics.l`, `bootstrap/stage1/diagnostics.l:62` |
 | `lpkg` is still Node: manifest parse, tree walk, Git fetch, SHA-256, lock I/O in `bootstrap/lpkg/*.mjs`; L resolver validates a host-supplied snapshot and emits compiler JSON | `bootstrap/lpkg/lpkg.mjs`, `bootstrap/lpkg/resolver.l`, [LPKG.md](LPKG.md) |
-| Pure-L local installer `local.l` (`init`/`install`/`check` via `l run build/local.lbc -- ...`): local path deps only (git records rejected, at most 64 packages), BFS/transitive resolution, Node-v1 `lpkg.lock`/`.lpkg/manifest.json` compat with Node-identical per-package source SHA-256; manifest/lock writes are truncate-to-temp + atomic rename (`fs_open_write`/`fs_rename`); package identity/dedup and source containment are by `fs_realpath` canonical path (manifest/lock paths stay lexical); semver-subset prep integrated (range deps `{path, range}` checked against `pkg_version` — at most 32 conjuncts/64 primitives, cores ≤ 999999, leading zeros rejected — compatible ranges dedup, conflicts error, single canonical version per package, no multi-version coexistence; ranges are not recorded in the v1 lock) | `bootstrap/lpkg/local.l` (header), `bootstrap/lpkg/semver.l`, `stdlib/fs.l` |
+| Pure-L local installer `local.l` (`init`/`install`/`check` via `l run build/local.lbc -- ...`): local path deps plus Phase 3.3 registry deps (git records rejected, at most 64 packages), BFS/transitive resolution, Node-v1 `lpkg.lock`/`.lpkg/manifest.json` compat with Node-identical per-package source SHA-256; manifest/lock writes are truncate-to-temp + atomic rename (`fs_open_write`/`fs_rename`); package identity/dedup and source containment are by `fs_realpath` canonical path (manifest/lock paths stay lexical); semver-subset prep integrated (range deps `{path, range}` checked against `pkg_version` — at most 32 conjuncts/64 primitives, cores ≤ 999999, leading zeros rejected — compatible ranges dedup, conflicts error, single canonical version per package, no multi-version coexistence; ranges are not recorded in the v1 lock); Phase 3.3 adds registry resolution in `local.l`: `GET <registry>/<name>` metadata records `{version, sha256, file}`, max-satisfying selection, global content-addressed cache by bundle `sha256` (`hash_file`-verified before extraction), copy to `.lpkg/cache/<sha>`, lock `origin.path = ".lpkg/cache/<sha>"` with lock `sha256` = source hash, `--offline` via lock + cache, private registries via `registry.lnix`/per-dep `registry` ([REGISTRY.md](REGISTRY.md)) | `bootstrap/lpkg/local.l` (header), `bootstrap/lpkg/semver.l`, `stdlib/fs.l`, `stdlib/http.l` |
 | `.lnix` accepts `eval` only (literal-only evaluator, exits 0/65/74); `.lbuild`/`.ltest`/`.lsh`/`.lui` remain reserved, every verb exits 65 | `bootstrap/stage0/main.c:26` (MODES table), `bootstrap/lpkg/lnix.l`, [MODES.md](MODES.md) |
-| Stdlib today: `std.io` (4 intrinsics), `std.fs` (12 hosts: `fs_open`/`fs_read_byte`/`fs_write_string`/`fs_close`/`fs_exists`/`fs_mkdir`/`fs_is_dir`/`fs_list`/`fs_join`/`fs_open_write`/`fs_realpath`/`fs_rename`), `std.env`/`std.hash` (host externs), `math`, `ascii`, `strings`, `fmt` — no `std.time` | `stdlib/` |
+| Stdlib today: `std.io` (4 intrinsics), `std.fs` (13 hosts: `fs_open`/`fs_read_byte`/`fs_write_string`/`fs_close`/`fs_exists`/`fs_mkdir`/`fs_is_dir`/`fs_list`/`fs_join`/`fs_open_write`/`fs_realpath`/`fs_rename`/`fs_read_at`), `std.env` (3 hosts: `env_argc`/`env_arg`/`env_getenv`), `std.hash` (4 hosts: `hash_new`/`hash_update`/`hash_final`/`hash_file`), `std.http` (1 host: `http_get_file`), `std.strings` (1 host: `str_slice`, plus pure-L helpers), `math`, `ascii`, `fmt` — no `std.time` | `stdlib/` |
 
 ## WS1 — Hostcall string/byte transfer
 
@@ -146,9 +155,12 @@ included.
 ## WS2 — `std.fs` / `std.time` / `std.hash` over embedder bindings
 
 Status: implemented; Step-2 capabilities implemented in the working
-tree — `std.fs` (12 hosts, incl. `fs_mkdir`/`fs_is_dir`/`fs_list`/
-`fs_join`/`fs_open_write`/`fs_realpath`/`fs_rename`),
-`std.env` (tail args after `--`) and `std.hash` (incremental SHA-256)
+tree — `std.fs` (13 hosts, incl. `fs_mkdir`/`fs_is_dir`/`fs_list`/
+`fs_join`/`fs_open_write`/`fs_realpath`/`fs_rename`/`fs_read_at`),
+`std.env` (3 hosts: tail args after `--` plus `env_getenv`),
+`std.hash` (4 hosts: incremental SHA-256 plus `hash_file`),
+`std.http` (1 host: `http_get_file`, Phase 3.3; [REGISTRY.md](REGISTRY.md)) and
+`std.strings` (1 host: `str_slice`)
 declarations in `stdlib/*.l` plus the typed CLI `l run` bindings in
 `main.c` (Core/bytecode only; see [MODES.md](MODES.md)); embedders may
 bind the same names (plain or typed).
@@ -169,9 +181,11 @@ Deliverables:
   canonicalisation (reuse manifest-style rules, no symlink escape),
   size/step bounds per call.
 - **CLI binding decision (gate for WS4) — landed (Step 2):** form (b),
-  `l run`-only and typed: `l run` (Core/bytecode) binds `std.fs` ×12,
-  `std.env` ×2 and `std.hash` ×3 (`l_bind_cli_fs`/`l_bind_cli_env`/
-  `l_bind_cli_hash`, `main.c`); every other host still traps 70
+  `l run`-only and typed: `l run` (Core/bytecode) binds `std.fs` ×13,
+  `std.env` ×3, `std.hash` ×4, `std.http` ×1 and `std.strings` ×1 —
+  twenty-two hosts total
+  (`l_bind_cli_fs`/`l_bind_cli_env`/`l_bind_cli_hash`/`l_bind_cli_http`/
+  `l_bind_cli_strings`, `main.c`); every other host still traps 70
   (unbound), and a trailer disagreeing with a typed CLI signature
   traps 70 before entry. Default remains deny. A native `lpkg`
   embedder (form (a), linking Stage 0 with `-DL_NO_MAIN`) may still
@@ -184,7 +198,7 @@ make && make test && make sanitize
 # reference embedder fixture (new): L program reads a file via std.fs,
 # hashes it via std.hash, prints std.time; a non-std.fs unbound run
 # still traps 70 (std.fs itself is bound by the CLI for `l run`)
-./build/l run <fixture>.l --manifest <fixture.json>   # std.fs/env/hash bound (typed); other hosts: 70 unbound/mismatch
+./build/l run <fixture>.l --manifest <fixture.json>   # std.fs/env/hash/http bound (typed); other hosts: 70 unbound/mismatch
 ```
 
 Risks: writing hosts for two compilers (Stage 1 parity is a separate
@@ -232,8 +246,10 @@ resource exhaustion inside an otherwise pure evaluator (bounds + tests).
 ## WS4 — Package-manager algorithms in L
 
 Status: implemented. Its `std.hash` primitive is now also CLI-bound
-for `l run` (WS2, Step 2), alongside `fs_mkdir`/`fs_list`/`fs_is_dir`
-and `std.env` tail args.
+for `l run` (WS2, Step 2), alongside `fs_mkdir`/`fs_list`/`fs_is_dir`,
+`fs_read_at`, `std.env` tail args/`env_getenv`, `hash_file`,
+`str_slice` and (Phase 3.3) `http_get_file` — twenty-two typed CLI
+hosts total.
 
 Goal: manifest/lock/tree algorithms move to L; the Node host shrinks to
 primitives (read/write/list a file, spawn git/compiler, hash bytes).
@@ -302,29 +318,46 @@ Risks: two manifest eras to support (migration note + version bump if
 shell escape hatch (evaluate as data, spawn only the compiler with
 argv arrays); scope creep into a provisioning system (out of scope).
 
-## WS6 — Semver, registry, global cache (later, not Phase-2 exit gate)
+## WS6 — Semver, registry, global cache (Phase 3.3 implemented)
 
-Status: partially prepped (Phase 3.2 semver subset in `local.l`, see
-Next steps); registry/download/global cache are later — not
-implemented in this change. The "Acceptance (for that later phase,
-not now)" commands below are future tests, not a claim about the
-current tree.
+Status: **Phase 3.3 implemented** (see [REGISTRY.md](REGISTRY.md) and
+Next steps): registry protocol (`GET <registry>/<name>` metadata
+records `{version, sha256, file}`), downloader (`http_get_file`;
+16 MiB cap, `Content-Length` only, no redirects, TLS via dlopen'ed
+libssl with `L_TLS_LIB` override), max-satisfying selection over the
+Phase 3.2 semver subset, global content-addressed cache keyed by
+bundle `sha256` (precedence `$L_CACHE_DIR` > `$XDG_CACHE_HOME/lpkg` >
+`$HOME/.cache/lpkg`), `hash_file` verification before extraction,
+copy to project `.lpkg/cache/<sha>` with lock `origin.path` there and
+lock `sha256` = source hash, `--offline` from lock + cache, and
+private registries via project `registry.lnix` (`{url = "...";}`) or a
+per-dependency `registry` field. The registry flow is complete in
+`local.l` (metadata/lock/bundle-name extraction via `fs_read_at` +
+`str_slice`; bundle entry names via `read_at` offsets — see
+[REGISTRY.md](REGISTRY.md)). Remaining: TLS success-path test
+coverage, multi-version coexistence, registry signing/publishing,
+git deps in `local.l` (still rejected there), and Stage 1 stdlib
+mirrors for env/hash/http/strings-slice.
 
-Goal (later phase): version ranges, a registry, and a global
-content-addressed cache replacing per-project `target/.lpkg-git/`.
+Goal (as landed in 3.3): version ranges, a registry, and a global
+content-addressed cache.
 
-Deliverables when scheduled: semver parse/compare/range-solve in L (pure,
-unit-tested, with a written backtracking/conflict policy); registry
-metadata format (HTTPS, hash-pinned artifacts, yanked-version handling);
-cache layout keyed by SHA-256 with atomic publish and corruption checks;
-trust model carried over from [LPKG.md](LPKG.md) (DNS rebinding caveat
-explicit, never presented as a sandbox).
+Deliverables (as implemented in 3.3; see REGISTRY.md for the normative
+protocol): semver subset in `local.l` selecting the maximum satisfying
+version (single canonical version per package); registry metadata
+format with hash-pinned `.lpkgx` bundles (`http` acceptable for
+integrity of the pinned bytes, `https` preferred when libssl loads;
+yanked-version handling is not part of the protocol); cache keyed by
+SHA-256 (global) plus project `.lpkg/cache/<sha>`, with hash-corruption
+checks before extraction; trust model carried over from
+[LPKG.md](LPKG.md) (never presented as a sandbox).
 
-Acceptance (for that later phase, not now): offline `fetch --locked`
-from a cold cache reproduces a recorded build; a poisoned cache entry is
-detected by hash before use; solver failures print the conflicting
-requirements. Until then: `lpkg add` stays path/Git-rev only, exactly as
-documented today — no fake registry client.
+Acceptance: offline install from lock + cache (no network) reproduces
+the recorded packages; a tampered/poisoned bundle is detected by
+`hash_file` against the metadata `sha256` before extraction; solver
+failures report the conflicting requirements. The Node `lpkg add`
+CLI remains path/Git-rev only — the registry client lives in the
+pure-L `local.l` installer, not in Node.
 
 Risks: solver complexity dominating the project; cache poisoning and
 concurrent writers; registry availability becoming a build dependency
@@ -368,8 +401,8 @@ F1/F2/F4 were fixed in the earlier hardening; F3/F5/F6/F7 landed here:
   only for identity/dedup/containment), and per-package source
   SHA-256 remains Node-identical (`lpkg-source-hash-v1` framing).
   Containment is a preflight check, not a sandbox; remaining
-  `local.l` limits are local path dependencies only (git records
-  rejected) and at most 64 packages.
+  `local.l` limits are local path + Phase 3.3 registry dependencies
+  (git records still rejected) and at most 64 packages.
 - **Phase 3.2 — semver subset in `local.l`: partially implemented.**
   Integrated prep (a local-only extension): dependency items may be
   plain path strings or records `{path = "..."; range = "...";}`
@@ -388,15 +421,37 @@ F1/F2/F4 were fixed in the earlier hardening; F3/F5/F6/F7 landed here:
   Multi-version coexistence is **not** supported: there is a single
   canonical version per package. The lock remains reproducible
   (same graph → same `lpkg.lock`, Node-identical source SHA-256).
-  Registry, download, and the global content-addressed cache remain
-  future work (WS6 above); there is still no registry client.
-- **WS6 (registry/download/cache)** remains later, as above.
+  Registry/download/cache landed in Phase 3.3 (next bullet).
+- **Phase 3.3 — registry protocol, downloader, cache: implemented.**
+  `local.l` resolves registry dependencies (max satisfying version)
+  from `GET <registry>/<name>` metadata records
+  `{version, sha256, file}` (`file` = `<name>-<version>.lpkgx`),
+  downloads bundles via `http_get_file` (codes `0`/`-1`/`-2`/`-3`/`-4`;
+  16 MiB cap, `Content-Length` only, no redirects; `https` via
+  dlopen'ed libssl, `L_TLS_LIB` override, no `L_NO_TLS` switch),
+  caches globally content-addressed by bundle `sha256`
+  (`$L_CACHE_DIR` > `$XDG_CACHE_HOME/lpkg` > `$HOME/.cache/lpkg`),
+  verifies with `hash_file` before extraction, extracts validated
+  `.lpkgx` framed entries (no leading `/`, no `..` components, regular
+  files only), copies to project `.lpkg/cache/<sha>`, and locks
+  `origin.path = ".lpkg/cache/<sha>"` with lock `sha256` = source
+  hash. `--offline` resolves from lock + cache with no network.
+  Private registries: per-dependency `registry` field, else project
+  `registry.lnix` (`{url = "...";}`). Metadata/lock parsing and
+  bundle entry-name extraction in `local.l` use `fs_read_at` +
+  `str_slice` (bundle names via `read_at` offsets; no argv tricks).
+  Full spec: [REGISTRY.md](REGISTRY.md). Failed downloads leave the
+  temporary bundle behind (no delete host).
+- **Remaining after 3.3:** TLS success-path test coverage;
+  multi-version coexistence; registry signing and publishing; git
+  dependencies in `local.l`; Stage 1 stdlib mirrors for
+  env/hash/http/strings-slice.
 
 ## Sequencing and quality gates
 
 ```text
 WS1 (implemented) -> WS2 (implemented) -> WS3 (implemented) --\
-                   \-> WS4 (implemented) --------------------> WS5 (implemented) -> WS6 (registry/download later; 3.2 semver prep partial)
+                   \-> WS4 (implemented) --------------------> WS5 (implemented) -> WS6/3.3 (registry flow complete in local.l; remaining: TLS success-path tests, multi-version, signing/publishing, git deps in local.l, Stage1 stdlib mirrors for env/hash/http/strings-slice)
 WS4 also needs WS2's CLI/embedder decision; WS5 needs WS3 + WS4.
 ```
 

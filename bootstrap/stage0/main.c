@@ -7,7 +7,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <dirent.h>
+#include <dlfcn.h>
+#include <netdb.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 static int usage(void) {
@@ -381,6 +385,326 @@ static int32_t cli_hash_final(HostCall *call) {
     memcpy(call->result, &cell, sizeof(cell));
     return 0;
 }
+/* --- std.http: minimal HTTP/1.1 GET-to-file. Plain sockets for http://;
+   https:// uses a dlopen'ed libssl when loads (L_TLS_LIB overrides the
+   library path; absence is -4, never a link-time dependency).
+   Result codes: 0 ok, -1 transport/write failure, -2 malformed URL or
+   response / non-200 / missing Content-Length, -3 body over the cap,
+   -4 TLS unavailable. Only Content-Length responses are accepted. --- */
+#define CLI_HTTP_MAX_BODY (16u * 1024u * 1024u)
+typedef int32_t (*CliIoRead)(void *, unsigned char *, uint32_t);
+typedef int32_t (*CliIoWrite)(void *, const unsigned char *, uint32_t);
+static int32_t cli_plain_read(void *ctx, unsigned char *buf, uint32_t cap) {
+    ssize_t n = recv(*(int *)ctx, buf, cap, 0);
+    return n <= 0 ? -1 : (int32_t)n;
+}
+static int32_t cli_plain_write(void *ctx, const unsigned char *buf, uint32_t len) {
+    /* Single send for the bounded request (< 2400 bytes); a short or
+       failed send surfaces as a response-read transport error. */
+    (void)send(*(int *)ctx, buf, len, 0);
+    return 0;
+}
+typedef void *(*CliTlsMethodFn)(void);
+typedef void *(*CliTlsCtxNewFn)(void *);
+typedef void *(*CliTlsNewFn)(void *);
+typedef int (*CliTlsSetFdFn)(void *, int);
+typedef int (*CliTlsConnectFn)(void *);
+typedef int (*CliTlsIoFn)(void *, unsigned char *, int);
+typedef void (*CliTlsFreeFn)(void *);
+static CliTlsMethodFn cli_tls_method_fn;
+static CliTlsCtxNewFn cli_tls_ctx_new_fn;
+static CliTlsNewFn cli_tls_new_fn;
+static CliTlsSetFdFn cli_tls_set_fd_fn;
+static CliTlsConnectFn cli_tls_connect_fn;
+static CliTlsIoFn cli_tls_read_fn;
+static CliTlsIoFn cli_tls_write_fn;
+static CliTlsFreeFn cli_tls_ssl_free_fn;
+static CliTlsFreeFn cli_tls_ctx_free_fn;
+typedef void (*CliTlsSetVerifyFn)(void *, int, void *);
+typedef int (*CliTlsSetCertFn)(void *);
+typedef int (*CliTlsSet1HostFn)(void *, const char *);
+static CliTlsSetVerifyFn cli_tls_ctx_set_verify_fn;
+static CliTlsSetCertFn cli_tls_ctx_set_default_paths_fn;
+static CliTlsSet1HostFn cli_tls_set1_host_fn;
+static bool cli_tls_tried;
+static bool cli_tls_ok;
+static bool cli_tls_load(void) {
+    if (cli_tls_tried) return cli_tls_ok;
+    cli_tls_tried = true;
+    const char *names[4];
+    const char *fallback[4] = {"libssl.so.3", "libssl.so.60",
+        "/run/current-system/sw/lib/libssl.so.3", "/run/current-system/sw/lib/libssl.so.60"};
+    const char *override_path = getenv("L_TLS_LIB");
+    unsigned count = 4;
+    if (override_path) {
+        names[0] = override_path;
+        count = 1;
+    } else {
+        memcpy(names, fallback, sizeof(fallback));
+    }
+    void *lib = NULL;
+    for (unsigned i = 0; i < count && !lib; ++i) lib = dlopen(names[i], RTLD_NOW);
+    if (!lib) return false;
+    { void *sym = dlsym(lib, "TLS_client_method"); memcpy(&cli_tls_method_fn, &sym, sizeof(cli_tls_method_fn)); }
+    { void *sym = dlsym(lib, "SSL_CTX_new"); memcpy(&cli_tls_ctx_new_fn, &sym, sizeof(cli_tls_ctx_new_fn)); }
+    { void *sym = dlsym(lib, "SSL_new"); memcpy(&cli_tls_new_fn, &sym, sizeof(cli_tls_new_fn)); }
+    { void *sym = dlsym(lib, "SSL_set_fd"); memcpy(&cli_tls_set_fd_fn, &sym, sizeof(cli_tls_set_fd_fn)); }
+    { void *sym = dlsym(lib, "SSL_connect"); memcpy(&cli_tls_connect_fn, &sym, sizeof(cli_tls_connect_fn)); }
+    { void *sym = dlsym(lib, "SSL_read"); memcpy(&cli_tls_read_fn, &sym, sizeof(cli_tls_read_fn)); }
+    { void *sym = dlsym(lib, "SSL_write"); memcpy(&cli_tls_write_fn, &sym, sizeof(cli_tls_write_fn)); }
+    { void *sym = dlsym(lib, "SSL_free"); memcpy(&cli_tls_ssl_free_fn, &sym, sizeof(cli_tls_ssl_free_fn)); }
+    { void *sym = dlsym(lib, "SSL_CTX_free"); memcpy(&cli_tls_ctx_free_fn, &sym, sizeof(cli_tls_ctx_free_fn)); }
+    { void *sym = dlsym(lib, "SSL_set_verify"); memcpy(&cli_tls_ctx_set_verify_fn, &sym, sizeof(cli_tls_ctx_set_verify_fn)); }
+    { void *sym = dlsym(lib, "SSL_CTX_set_default_verify_paths"); memcpy(&cli_tls_ctx_set_default_paths_fn, &sym, sizeof(cli_tls_ctx_set_default_paths_fn)); }
+    { void *sym = dlsym(lib, "SSL_set1_host"); memcpy(&cli_tls_set1_host_fn, &sym, sizeof(cli_tls_set1_host_fn)); }
+    cli_tls_ok = (cli_tls_method_fn != NULL) + (cli_tls_ctx_new_fn != NULL) +
+                 (cli_tls_new_fn != NULL) + (cli_tls_set_fd_fn != NULL) +
+                 (cli_tls_connect_fn != NULL) + (cli_tls_read_fn != NULL) +
+                 (cli_tls_write_fn != NULL) + (cli_tls_ssl_free_fn != NULL) +
+                 (cli_tls_ctx_free_fn != NULL) + (cli_tls_ctx_set_verify_fn != NULL) +
+                 (cli_tls_ctx_set_default_paths_fn != NULL) + (cli_tls_set1_host_fn != NULL) == 12;
+    return cli_tls_ok;
+}
+static int32_t cli_tls_read_io(void *ctx, unsigned char *buf, uint32_t cap) {
+    int n = cli_tls_read_fn(ctx, buf, (int)cap);
+    return n <= 0 ? -1 : n;
+}
+static int32_t cli_tls_write_io(void *ctx, const unsigned char *buf, uint32_t len) {
+    (void)cli_tls_write_fn(ctx, (unsigned char *)buf, (int)len);
+    return 0;
+}
+typedef struct { bool tls; char host[256]; char port[8]; char path[2048]; } CliUrl;
+static bool cli_parse_url(const char *url, CliUrl *out) {
+    const char *p;
+    if (!strncmp(url, "http://", 7)) {
+        out->tls = false;
+        p = url + 7;
+    } else if (!strncmp(url, "https://", 8)) {
+        out->tls = true;
+        p = url + 8;
+    } else return false;
+    const char *slash = strchr(p, '/');
+    const char *hend = slash ? slash : p + strlen(p);
+    if (hend == p) return false;
+    const char *colon = NULL;
+    for (const char *q = p; q < hend; ++q)
+        if (*q == ':') colon = q;
+    const char *host_end = colon ? colon : hend;
+    if ((size_t)(host_end - p) >= sizeof(out->host)) return false;
+    memcpy(out->host, p, (size_t)(host_end - p));
+    out->host[host_end - p] = '\0';
+    if (colon) {
+        size_t plen = (size_t)(hend - colon - 1);
+        if (!plen || plen >= sizeof(out->port)) return false;
+        unsigned port_value = 0;
+        for (size_t i = 0; i < plen; ++i) {
+            char c = colon[1 + i];
+            if (c < '0' || c > '9') return false;
+            port_value = port_value * 10 + (unsigned)(c - '0');
+            if (port_value > 65535) return false;
+        }
+        if (!port_value) return false;
+        memcpy(out->port, colon + 1, plen);
+        out->port[plen] = '\0';
+    } else {
+        strcpy(out->port, out->tls ? "443" : "80");
+    }
+    const char *path = slash ? slash : "/";
+    if (strlen(path) >= sizeof(out->path)) return false;
+    strcpy(out->path, path);
+    return true;
+}
+static int cli_connect(const CliUrl *url) {
+    struct addrinfo hints = {0}, *res = NULL;
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo(url->host, url->port, &hints, &res)) return -1;
+    /* First resolved address only (v1 limitation, documented). */
+    struct addrinfo *ai = res;
+    int fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+    {
+        struct timeval tv = {10, 0};
+        (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    }
+    if (connect(fd, ai->ai_addr, ai->ai_addrlen)) {
+        close(fd);
+        fd = -1;
+    }
+    freeaddrinfo(res);
+    return fd;
+}
+static const char *cli_find_ci(const char *haystack, const char *needle) {
+    size_t nlen = strlen(needle);
+    for (const char *p = haystack; *p; ++p) {
+        size_t i = 0;
+        while (i < nlen && p[i]) {
+            char folded = p[i] >= 'A' && p[i] <= 'Z' ? (char)(p[i] + 32) : p[i];
+            if (folded != needle[i]) break;
+            ++i;
+        }
+        if (i == nlen) return p;
+    }
+    return NULL;
+}
+static int32_t cli_http_get_file(HostCall *call) {
+    char urlbuf[4096], path[1024];
+    call->result[0] = -1;
+    const unsigned char *ubytes = NULL;
+    uint32_t urllen = 0;
+    (void)call->string_view(call, call->args[0], &ubytes, &urllen);
+    if (urllen >= sizeof(urlbuf)) { call->result[0] = -2; return 0; }
+    memcpy(urlbuf, ubytes, urllen);
+    urlbuf[urllen] = '\0';
+    if (memchr(urlbuf, 0, urllen)) { call->result[0] = -2; return 0; }
+    for (uint32_t i = 0; i < urllen; ++i)
+        if (urlbuf[i] <= 32 || urlbuf[i] == 127) { call->result[0] = -2; return 0; }
+    if (cli_path(call, call->args[1], path, sizeof(path)) < 0) { call->result[0] = -2; return 0; }
+    CliUrl url;
+    if (!cli_parse_url(urlbuf, &url)) { call->result[0] = -2; return 0; }
+    if (url.tls && !cli_tls_load()) { call->result[0] = -4; return 0; }
+    int fd = cli_connect(&url);
+    if (fd < 0) return 0;
+    void *ssl = NULL, *ssl_ctx = NULL;
+    void *io_ctx = &fd;
+    CliIoRead readfn = cli_plain_read;
+    CliIoWrite writefn = cli_plain_write;
+    int32_t result = -1;
+    if (url.tls) {
+        ssl_ctx = cli_tls_ctx_new_fn(cli_tls_method_fn());
+        ssl = cli_tls_new_fn(ssl_ctx);
+        if (ssl) {
+            cli_tls_ctx_set_verify_fn(ssl, 1, NULL);
+            cli_tls_ctx_set_default_paths_fn(ssl_ctx);
+            cli_tls_set_fd_fn(ssl, fd);
+            cli_tls_set1_host_fn(ssl, url.host);
+        }
+        if (cli_tls_connect_fn(ssl) != 1) goto done;
+        io_ctx = ssl;
+        readfn = cli_tls_read_io;
+        writefn = cli_tls_write_io;
+    }
+    {
+        char request[2400];
+        (void)snprintf(request, sizeof(request),
+            "GET %s HTTP/1.1\r\nHost: %s:%s\r\nConnection: close\r\n\r\n",
+            url.path, url.host, url.port);
+        (void)writefn(io_ctx, (const unsigned char *)request, (uint32_t)strlen(request));
+    }
+    {
+        char headers[8192];
+        uint32_t hlen = 0;
+        bool complete = false;
+        while (!complete) {
+            unsigned char ch;
+            if (readfn(io_ctx, &ch, 1) <= 0) goto done;
+            if (hlen >= sizeof(headers) - 1) { result = -2; goto done; }
+            headers[hlen++] = (char)ch;
+            if (hlen >= 4 && !memcmp(headers + hlen - 4, "\r\n\r\n", 4)) complete = true;
+        }
+        headers[hlen] = '\0';
+        if (strncmp(headers, "HTTP/", 5)) { result = -2; goto done; }
+        const char *sp = strchr(headers, ' ');
+        if (!sp) { result = -2; goto done; }
+        const char *digits = sp + 1;
+        if (*digits < '0' || *digits > '9') { result = -2; goto done; }
+        long status = 0;
+        while (*digits >= '0' && *digits <= '9') {
+            if (status <= 100000) status = status * 10 + (*digits - '0');
+            ++digits;
+        }
+        if (status != 200) { result = -2; goto done; }
+        if (cli_find_ci(headers, "\ntransfer-encoding:")) { result = -2; goto done; }
+        const char *cl = cli_find_ci(headers, "\ncontent-length:");
+        if (!cl || cli_find_ci(cl + 1, "\ncontent-length:")) { result = -2; goto done; }
+        const char *value = cl + 16;
+        while (*value == ' ' || *value == '\t') ++value;
+        if (*value < '0' || *value > '9') { result = -2; goto done; }
+        uint64_t length = 0;
+        bool huge = false;
+        while (*value >= '0' && *value <= '9') {
+            if (length <= CLI_HTTP_MAX_BODY) length = length * 10 + (uint64_t)(*value - '0');
+            else huge = true;
+            ++value;
+        }
+        while (*value == ' ' || *value == '\t') ++value;
+        if (*value != '\r') { result = -2; goto done; }
+        if (huge || length > CLI_HTTP_MAX_BODY) { result = -3; goto done; }
+        FILE *out = fopen(path, "w+b");
+        if (!out) goto done;
+        unsigned char buf[8192];
+        uint64_t remaining = (uint64_t)length;
+        bool failed = false;
+        while (remaining && !failed) {
+            uint32_t want = remaining > sizeof(buf) ? (uint32_t)sizeof(buf) : (uint32_t)remaining;
+            int32_t n = readfn(io_ctx, buf, want);
+            if (n <= 0) failed = true;
+            else {
+                if (fwrite(buf, 1, (size_t)n, out) != (size_t)n) failed = true;
+                remaining -= (uint32_t)n;
+            }
+        }
+        if (fclose(out)) failed = true;
+        if (!failed) result = 0;
+        else unlink(path);
+    }
+done:
+    if (ssl) cli_tls_ssl_free_fn(ssl);
+    if (ssl_ctx) cli_tls_ctx_free_fn(ssl_ctx);
+    close(fd);
+    call->result[0] = result;
+    return 0;
+}
+static int32_t cli_env_getenv(HostCall *call) {
+    char name[256];
+    if (cli_path(call, call->args[0], name, sizeof(name)) < 0) {
+        uint32_t cell = call->intern_string(call, (const unsigned char *)"", 0);
+        memcpy(call->result, &cell, sizeof(cell));
+        return 0;
+    }
+    const char *value = getenv(name);
+    uint32_t cell = call->intern_string(call, (const unsigned char *)value,
+                                        value ? (uint32_t)strlen(value) : 0);
+    memcpy(call->result, &cell, sizeof(cell));
+    return 0;
+}
+static int32_t cli_hash_file(HostCall *call) {
+    char path[1024];
+    char hex[65] = "";
+    if (cli_path(call, call->args[0], path, sizeof(path)) < 0) {
+        uint32_t cell = call->intern_string(call, (const unsigned char *)hex, 0);
+        memcpy(call->result, &cell, sizeof(cell));
+        return 0;
+    }
+    FILE *file = fopen(path, "rb");
+    if (!file) {
+        uint32_t cell = call->intern_string(call, (const unsigned char *)hex, 0);
+        memcpy(call->result, &cell, sizeof(cell));
+        return 0;
+    }
+    CliSha256 state;
+    cli_sha256_init(&state);
+    unsigned char buf[8192];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), file)) > 0)
+        cli_sha256_update(&state, buf, (uint32_t)n);
+    bool failed = ferror(file) != 0;
+    fclose(file);
+    if (!failed) {
+        unsigned char digest[32];
+        cli_sha256_final(&state, digest);
+        static const char digits[] = "0123456789abcdef";
+        for (unsigned i = 0; i < 32; ++i) {
+            hex[i * 2] = digits[digest[i] >> 4];
+            hex[i * 2 + 1] = digits[digest[i] & 15];
+        }
+        hex[64] = '\0';
+    }
+    uint32_t cell = call->intern_string(call, (const unsigned char *)hex, (uint32_t)strlen(hex));
+    memcpy(call->result, &cell, sizeof(cell));
+    return 0;
+}
+
 typedef struct { HostFn fn; uint32_t args; } CliHost;
 /* Single signature guard for every CLI host: crafted bytecode whose
    trailer disagrees with the bound shape traps instead of crashing. */
@@ -400,8 +724,56 @@ static CliHost cli_host_fs_join = {cli_fs_join, 2};
 static CliHost cli_host_fs_open_write = {cli_fs_open_write, 1};
 static CliHost cli_host_fs_realpath = {cli_fs_realpath, 1};
 static CliHost cli_host_fs_rename = {cli_fs_rename, 2};
+static int32_t cli_str_slice(HostCall *call) {
+    const unsigned char *bytes = NULL;
+    uint32_t len = 0;
+    (void)call->string_view(call, call->args[0], &bytes, &len);
+    int32_t start = call->args[1];
+    int32_t count = call->args[2];
+    uint32_t cell;
+    if (start < 0 || count < 0 || (uint32_t)start > len || (uint32_t)count > len - (uint32_t)start)
+        cell = call->intern_string(call, (const unsigned char *)"", 0);
+    else
+        cell = call->intern_string(call, bytes + start, (uint32_t)count);
+    memcpy(call->result, &cell, sizeof(cell));
+    return 0;
+}
+static unsigned char cli_read_buf[65536];
+static int32_t cli_fs_read_at(HostCall *call) {
+    char path[1024];
+    if (cli_path(call, call->args[0], path, sizeof(path)) < 0) {
+        uint32_t cell = call->intern_string(call, (const unsigned char *)"", 0);
+        memcpy(call->result, &cell, sizeof(cell));
+        return 0;
+    }
+    int32_t offset = call->args[1];
+    int32_t count = call->args[2];
+    if (offset < 0 || count < 0) {
+        uint32_t cell = call->intern_string(call, (const unsigned char *)"", 0);
+        memcpy(call->result, &cell, sizeof(cell));
+        return 0;
+    }
+    FILE *file = fopen(path, "rb");
+    if (!file) {
+        uint32_t cell = call->intern_string(call, (const unsigned char *)"", 0);
+        memcpy(call->result, &cell, sizeof(cell));
+        return 0;
+    }
+    uint32_t want = (uint32_t)count > 65535 ? 65535 : (uint32_t)count;
+    (void)fseek(file, offset, SEEK_SET);
+    uint32_t n = (uint32_t)fread(cli_read_buf, 1, want, file);
+    fclose(file);
+    uint32_t cell = call->intern_string(call, cli_read_buf, n);
+    memcpy(call->result, &cell, sizeof(cell));
+    return 0;
+}
 static CliHost cli_host_env_argc = {cli_env_argc, 0};
 static CliHost cli_host_env_arg = {cli_env_arg, 1};
+static CliHost cli_host_env_getenv = {cli_env_getenv, 1};
+static CliHost cli_host_hash_file = {cli_hash_file, 1};
+static CliHost cli_host_http_get_file = {cli_http_get_file, 2};
+static CliHost cli_host_str_slice = {cli_str_slice, 3};
+static CliHost cli_host_fs_read_at = {cli_fs_read_at, 3};
 static CliHost cli_host_hash_new = {cli_hash_new, 0};
 static CliHost cli_host_hash_update = {cli_hash_update, 2};
 static CliHost cli_host_hash_final = {cli_hash_final, 1};
@@ -421,16 +793,25 @@ void l_bind_cli_fs(Context *ctx) {
     l_bind_host_typed(ctx, "stdlib::std::fs::fs_open_write", cli_dispatch, &cli_host_fs_open_write, TY_INT, (Type[]){TY_STRING}, 1);
     l_bind_host_typed(ctx, "stdlib::std::fs::fs_realpath", cli_dispatch, &cli_host_fs_realpath, TY_STRING, (Type[]){TY_STRING}, 1);
     l_bind_host_typed(ctx, "stdlib::std::fs::fs_rename", cli_dispatch, &cli_host_fs_rename, TY_INT, (Type[]){TY_STRING, TY_STRING}, 2);
+    l_bind_host_typed(ctx, "stdlib::std::fs::fs_read_at", cli_dispatch, &cli_host_fs_read_at, TY_STRING, (Type[]){TY_STRING, TY_INT, TY_INT}, 3);
 }
 void l_bind_cli_env(Context *ctx) {
     l_bind_host_typed(ctx, "stdlib::std::env::env_argc", cli_dispatch, &cli_host_env_argc, TY_INT, NULL, 0);
     l_bind_host_typed(ctx, "stdlib::std::env::env_arg", cli_dispatch, &cli_host_env_arg, TY_STRING, (Type[]){TY_INT}, 1);
+    l_bind_host_typed(ctx, "stdlib::std::env::env_getenv", cli_dispatch, &cli_host_env_getenv, TY_STRING, (Type[]){TY_STRING}, 1);
 }
 void l_bind_cli_hash(Context *ctx) {
     memset(cli_hash_used, 0, sizeof(cli_hash_used));
     l_bind_host_typed(ctx, "stdlib::std::hash::hash_new", cli_dispatch, &cli_host_hash_new, TY_INT, NULL, 0);
     l_bind_host_typed(ctx, "stdlib::std::hash::hash_update", cli_dispatch, &cli_host_hash_update, TY_INT, (Type[]){TY_INT, TY_STRING}, 2);
     l_bind_host_typed(ctx, "stdlib::std::hash::hash_final", cli_dispatch, &cli_host_hash_final, TY_STRING, (Type[]){TY_INT}, 1);
+    l_bind_host_typed(ctx, "stdlib::std::hash::hash_file", cli_dispatch, &cli_host_hash_file, TY_STRING, (Type[]){TY_STRING}, 1);
+}
+void l_bind_cli_strings(Context *ctx) {
+    l_bind_host_typed(ctx, "stdlib::std::strings::str_slice", cli_dispatch, &cli_host_str_slice, TY_STRING, (Type[]){TY_STRING, TY_INT, TY_INT}, 3);
+}
+void l_bind_cli_http(Context *ctx) {
+    l_bind_host_typed(ctx, "stdlib::std::http::http_get_file", cli_dispatch, &cli_host_http_get_file, TY_INT, (Type[]){TY_STRING, TY_STRING}, 2);
 }
 static int run_eval(Context *ctx, const unsigned char *bytes, size_t length) {
     char sibling[4096], installed[8192];
@@ -553,6 +934,8 @@ int l_main(int argc, char **argv) {
             l_bind_cli_fs(ctx);
             l_bind_cli_env(ctx);
             l_bind_cli_hash(ctx);
+            l_bind_cli_http(ctx);
+            l_bind_cli_strings(ctx);
             ctx->status = (int)((uint32_t)execute_program(ctx, p) & 255u);
         }
         if (dump) {

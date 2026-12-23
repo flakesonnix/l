@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawn as spawnChild, spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
+import http from 'node:http';
+import https from 'node:https';
+import net from 'node:net';
 import {
   cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync,
   symlinkSync, writeFileSync,
 } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 
 const vm = resolve(process.argv[2] ?? 'build/l');
 const root = resolve(import.meta.dirname, '..');
@@ -44,6 +48,18 @@ function libManifestWithVersion(pkgVersion) {
 
 function appManifestWithRangeDep(range) {
   return `{\n  version = 1;\n  name = "app";\n  prefix = "app";\n  source = "src";\n  dependencies = [{ range = "${range}"; path = "../lib"; }];\n}\n`;
+}
+
+function spawnAsync(exe, args, cwd, options = {}) {
+  return new Promise((resolvePromise, reject) => {
+    const child = spawnChild(exe, args, { cwd, timeout: 30_000, ...options });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', data => { stdout += data; });
+    child.stderr.on('data', data => { stderr += data; });
+    child.on('error', reject);
+    child.on('close', status => resolvePromise({ status, stdout, stderr }));
+  });
 }
 
 function lockSha256(text, label) {
@@ -338,6 +354,586 @@ try {
     checks++;
     assert.match(noVer.stderr, /\^1\.0\.0/);
     checks++;
+  }
+
+  // Registry dependencies (Phase 3.3): in-process HTTP server serving
+  // metadata literals and framed bundles. Installer runs for these
+  // cases use async spawn so the event loop can answer requests while
+  // the child runs. All invocations pass only the command/flags as
+  // tail args (e.g. `-- install`): local.l turns parsed slices into
+  // host strings via std.strings str_slice over fs_read_at content,
+  // so no intern-pool argv strings are needed.
+  {
+    const frameBundle = entries => {
+      const parts = [];
+      for (const entry of entries) {
+        const nameBuf = Buffer.from(entry.name);
+        const contentBuf = Buffer.from(entry.content);
+        const nameLen = Buffer.alloc(2);
+        nameLen.writeUInt16LE(nameBuf.length);
+        const contentLen = Buffer.alloc(4);
+        contentLen.writeUInt32LE(contentBuf.length);
+        parts.push(nameLen, nameBuf, contentLen, contentBuf);
+      }
+      parts.push(Buffer.alloc(2));
+      return Buffer.concat(parts);
+    };
+    const sha256Hex = buf => crypto.createHash('sha256').update(buf).digest('hex');
+    const pkgBundle = version => frameBundle([
+      {
+        name: 'lpkg.l',
+        content: `{\n  version = 1;\n  name = "json";\n  prefix = "json";\n  pkg_version = "${version}";\n  source = "src";\n  dependencies = [];\n}\n`,
+      },
+      { name: 'src/json.l', content: 'module json.json;\npub int answer() { return 42; }\n' },
+    ]);
+    const bundle100 = pkgBundle('1.0.0');
+    const bundle110 = pkgBundle('1.1.0');
+    const bundle999 = pkgBundle('9.9.9');
+    const sha100 = sha256Hex(bundle100);
+    const sha110 = sha256Hex(bundle110);
+    const sha999 = sha256Hex(bundle999);
+    const metadataFor = records => `[\n${records.map(
+      record => `  { version = "${record.version}"; sha256 = "${record.sha256}"; file = "${record.file}"; },\n`,
+    ).join('')}]\n`;
+    const metaJson = metadataFor([
+      { version: '1.0.0', sha256: sha100, file: 'json-1.0.0.lpkgx' },
+      { version: '1.1.0', sha256: sha110, file: 'json-1.1.0.lpkgx' },
+    ]);
+    const metaWrong = metadataFor([
+      { version: '9.9.9', sha256: sha999, file: 'wrongsha-9.9.9.lpkgx' },
+    ]);
+    function sendBuf(res, code, body) {
+      const buf = Buffer.isBuffer(body) ? body : Buffer.from(body);
+      res.writeHead(code, { 'Content-Length': buf.length });
+      res.end(buf);
+    }
+    function handler(req, res) {
+      req.socket.on('error', () => {});
+      const path = req.url.split('?')[0];
+      if (path === '/hello') {
+        sendBuf(res, 200, 'hello-http');
+        return;
+      }
+      if (path === '/raw/garbage') {
+        req.socket.write('GARBAGE\r\n\r\n', () => req.socket.destroy());
+        return;
+      }
+      if (path === '/raw/truncated') {
+        req.socket.write('HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nabc',
+          () => req.socket.destroy());
+        return;
+      }
+      if (path === '/raw/bighdr') {
+        req.socket.write(
+          `HTTP/1.1 200 OK\r\nX-Big: ${'x'.repeat(9000)}\r\nContent-Length: 2\r\n\r\nok`,
+          () => req.socket.destroy());
+        return;
+      }
+      if (path === '/raw/bigcl') {
+        req.socket.write('HTTP/1.1 200 OK\r\nContent-Length: 99999999\r\n\r\nx',
+          () => req.socket.destroy());
+        return;
+      }
+      if (path === '/json') {
+        sendBuf(res, 200, metaJson);
+        return;
+      }
+      if (path === '/json/json-1.0.0.lpkgx') {
+        sendBuf(res, 200, bundle100);
+        return;
+      }
+      if (path === '/json/json-1.1.0.lpkgx') {
+        sendBuf(res, 200, bundle110);
+        return;
+      }
+      if (path === '/wrongsha') {
+        sendBuf(res, 200, metaWrong);
+        return;
+      }
+      if (path === '/wrongsha/wrongsha-9.9.9.lpkgx') {
+        sendBuf(res, 200, bundle100);
+        return;
+      }
+      sendBuf(res, 404, 'not found');
+    }
+    let server = null;
+    let base = '';
+    let port = 0;
+    async function startServer() {
+      if (server) return;
+      server = http.createServer(handler);
+      server.on('clientError', (err, socket) => socket.destroy());
+      await new Promise((resolvePromise, reject) => {
+        server.once('error', reject);
+        server.listen(0, '127.0.0.1', resolvePromise);
+      });
+      port = server.address().port;
+      base = `http://127.0.0.1:${port}`;
+    }
+    async function stopServer() {
+      if (!server) return;
+      const closing = server;
+      server = null;
+      await new Promise(resolvePromise => closing.close(() => resolvePromise()));
+    }
+    const globalCache = join(work, 'global-cache');
+    mkdirSync(globalCache, { recursive: true });
+    const envCache = { ...process.env, L_CACHE_DIR: globalCache };
+    async function localA(args, cwd, expected, label, envObj) {
+      const result = await spawnAsync(vm, ['run', localLbc, '--', ...args], cwd,
+        { env: envObj ?? envCache });
+      assert.equal(result.status, expected,
+        `${label}\nstdout:\n${result.stdout}\nstderr:\n${result.stderr}`);
+      checks++;
+      return result;
+    }
+    const stage0Main = 'module app.main;\nimport json.json as json;\nint main() { return json::answer(); }\n';
+
+    try {
+      await startServer();
+
+      // (a) Registry install: metadata selection (max satisfying
+      // ^1.0.0 is 1.1.0), download/verify/extract, lock origin and
+      // Node-compatible source hash.
+      const regApp = join(work, 'registry', 'app');
+      write(regApp, 'lpkg.l',
+        '{\n  version = 1;\n  name = "app";\n  prefix = "app";\n  source = "src";\n' +
+        `  dependencies = [{ name = "json"; range = "^1.0.0"; registry = "${base}"; }];\n}\n`);
+      write(regApp, 'src/main.l', stage0Main);
+      await localA(['install'], regApp, 0, 'registry install');
+      expect(spawn(vm, ['run', 'src/main.l', '--manifest', '.lpkg/manifest.json'], regApp),
+        42, 'registry app run');
+      assert.ok(existsSync(join(regApp, '.lpkg', 'cache', sha110, 'src', 'json.l')),
+        'extracted src/json.l missing');
+      checks++;
+      const regLockText = readFileSync(join(regApp, 'lpkg.lock'), 'utf8');
+      assert.match(regLockText,
+        new RegExp(`path = "\\.lpkg/cache/${sha110}";`), 'lock origin path for registry package');
+      checks++;
+      const regSha = lockSha256(regLockText, 'registry lock');
+      {
+        const nodeCopy = join(work, 'registry-nodecopy');
+        cpSync(join(regApp, '.lpkg', 'cache', sha110), join(nodeCopy, 'jsonpkg'),
+          { recursive: true });
+        const extractedManifest = join(nodeCopy, 'jsonpkg', 'lpkg.l');
+        writeFileSync(extractedManifest,
+          readFileSync(extractedManifest, 'utf8').replace(/pkg_version = "[^"]*";\n/, ''));
+        const nodeApp = join(nodeCopy, 'app');
+        write(nodeApp, 'lpkg.l', manifest('app', 'app', ['../jsonpkg']));
+        write(nodeApp, 'src/main.l',
+          'module app.main;\nimport json.json as json;\n\npub let main = fn(): int => json::answer();\n');
+        expect(spawn(process.execPath, [nodeLpkg, 'lock'], nodeApp), 0,
+          'Node lpkg lock on extracted registry copy');
+        const nodeRegSha = lockSha256(readFileSync(join(nodeApp, 'lpkg.lock'), 'utf8'),
+          'Node registry lock');
+        assert.equal(regSha, nodeRegSha, 'registry and Node lpkg.lock sha256 differ');
+        checks++;
+      }
+
+      // (a2) Regression proof: `install` invoked with ONLY `-- install`
+      // (no extra tail args) in a fresh project with a cold global
+      // cache succeeds the full registry happy path (metadata slice,
+      // download/verify/extract) via str_slice/fs_read_at.
+      const plainApp = join(work, 'registry-plain', 'app');
+      write(plainApp, 'lpkg.l',
+        '{\n  version = 1;\n  name = "app";\n  prefix = "app";\n  source = "src";\n' +
+        `  dependencies = [{ name = "json"; range = "^1.0.0"; registry = "${base}"; }];\n}\n`);
+      write(plainApp, 'src/main.l', stage0Main);
+      const plainCache = join(work, 'registry-plain-cache');
+      mkdirSync(plainCache, { recursive: true });
+      await localA(['install'], plainApp, 0, 'plain `-- install` registry install (fresh project)',
+        { ...process.env, L_CACHE_DIR: plainCache });
+      expect(spawn(vm, ['run', 'src/main.l', '--manifest', '.lpkg/manifest.json'], plainApp),
+        42, 'plain `-- install` app run');
+      assert.ok(existsSync(join(plainApp, '.lpkg', 'cache', sha110, 'src', 'json.l')),
+        'plain `-- install` extracted src/json.l missing');
+      checks++;
+      assert.match(readFileSync(join(plainApp, 'lpkg.lock'), 'utf8'),
+        new RegExp(`path = "\\.lpkg/cache/${sha110}";`), 'plain `-- install` lock origin path');
+      checks++;
+
+      // (b) add command: rewrites lpkg.l, then installs.
+      const addApp = join(work, 'registry-add', 'app');
+      write(addApp, 'lpkg.l', manifest('app', 'app', []));
+      write(addApp, 'src/main.l', stage0Main);
+      await localA(['add', 'json', '--range', '^1.0.0', '--registry', base],
+        addApp, 0, 'add registry dependency');
+      const addedText = readFileSync(join(addApp, 'lpkg.l'), 'utf8');
+      assert.ok(addedText.includes(`{ name = "json"; range = "^1.0.0"; registry = "${base}"; }`),
+        `added lpkg.l lacks registry record:\n${addedText}`);
+      checks++;
+      expect(spawn(vm, ['run', 'src/main.l', '--manifest', '.lpkg/manifest.json'], addApp),
+        42, 'add app run');
+      const bogusFlag = await localA(['add', 'json', '--bogus', 'x'], addApp, 64,
+        'add with unknown flag');
+      assert.match(bogusFlag.stderr, /usage/);
+      checks++;
+
+      // (c) registry.lnix supplies the default registry.
+      const lnixApp = join(work, 'registry-lnix', 'app');
+      write(lnixApp, 'registry.lnix', `{ url = "${base}"; }\n`);
+      write(lnixApp, 'lpkg.l',
+        '{\n  version = 1;\n  name = "app";\n  prefix = "app";\n  source = "src";\n' +
+        '  dependencies = [{ name = "json"; range = "^1.0.0"; }];\n}\n');
+      write(lnixApp, 'src/main.l', stage0Main);
+      await localA(['install'], lnixApp, 0, 'registry.lnix install');
+      expect(spawn(vm, ['run', 'src/main.l', '--manifest', '.lpkg/manifest.json'], lnixApp),
+        42, 'registry.lnix app run');
+
+      // (d) Tampered bundle: metadata pins sha999, server sends other bytes.
+      const tamperApp = join(work, 'registry-tamper', 'app');
+      write(tamperApp, 'lpkg.l',
+        '{\n  version = 1;\n  name = "app";\n  prefix = "app";\n  source = "src";\n' +
+        `  dependencies = [{ name = "wrongsha"; range = "^9.0.0"; registry = "${base}"; }];\n}\n`);
+      write(tamperApp, 'src/main.l', 'module app.main;\n');
+      const tamper = await localA(['install'], tamperApp, 65, 'tampered bundle rejected');
+      assert.match(tamper.stderr, /sha256 mismatch/);
+      checks++;
+      assert.equal(existsSync(join(tamperApp, '.lpkg', 'cache', sha999)), false,
+        'tampered bundle cache dir must not exist');
+      checks++;
+
+      // (e) Unknown package name: metadata 404.
+      const nopeApp = join(work, 'registry-nope', 'app');
+      write(nopeApp, 'lpkg.l',
+        '{\n  version = 1;\n  name = "app";\n  prefix = "app";\n  source = "src";\n' +
+        `  dependencies = [{ name = "nope"; range = "^1.0.0"; registry = "${base}"; }];\n}\n`);
+      write(nopeApp, 'src/main.l', 'module app.main;\n');
+      const notFound = await localA(['install'], nopeApp, 65, 'unknown registry package');
+      assert.match(notFound.stderr, /registry metadata fetch failed for nope/);
+      checks++;
+
+      // (f) Offline: server stopped; lock + global cache suffice, and
+      // an empty global cache fails as not cached.
+      await stopServer();
+      rmSync(join(regApp, '.lpkg'), { recursive: true, force: true });
+      await localA(['install', '--offline'], regApp, 0, 'offline install from global cache');
+      expect(spawn(vm, ['run', 'src/main.l', '--manifest', '.lpkg/manifest.json'], regApp),
+        42, 'offline app run');
+      rmSync(join(regApp, '.lpkg'), { recursive: true, force: true });
+      const emptyCache = join(work, 'empty-cache');
+      mkdirSync(emptyCache, { recursive: true });
+      const coldOffline = await localA(['install', '--offline'], regApp, 65,
+        'offline install with empty cache',
+        { ...process.env, L_CACHE_DIR: emptyCache });
+      assert.match(coldOffline.stderr, /not cached/);
+      checks++;
+
+      // (g) httpcheck: std.http result codes mapped to 50 + code.
+      await startServer();
+      const httpcheckLbc = join(root, 'build', 'httpcheck.lbc');
+      expect(spawn(vm, [
+        'compile', join(root, 'tests', 'httpcheck.l'),
+        '--manifest', join(root, 'tests', 'hostcall-package.json'),
+        '-o', httpcheckLbc,
+      ], root), 0, 'compile httpcheck.l');
+      async function httpcheck(url, dest, envObj, expected, label) {
+        const result = await spawnAsync(vm, ['run', httpcheckLbc, '--', url, dest], work,
+          { env: envObj ?? process.env });
+        assert.equal(result.status, expected,
+          `${label}\nstdout:\n${result.stdout}\nstderr:\n${result.stderr}`);
+        checks++;
+        return result;
+      }
+      const httpOut = join(work, 'httpcheck-out.txt');
+      await httpcheck(`${base}/hello`, httpOut, undefined, 50, 'httpcheck 200');
+      assert.equal(readFileSync(httpOut, 'utf8'), 'hello-http');
+      checks++;
+      const closedPort = await (async () => {
+        const probe = http.createServer();
+        await new Promise(resolvePromise => probe.listen(0, '127.0.0.1', resolvePromise));
+        const probePort = probe.address().port;
+        await new Promise(resolvePromise => probe.close(resolvePromise));
+        return probePort;
+      })();
+      await httpcheck(`http://127.0.0.1:${closedPort}/hello`, httpOut, undefined, 49,
+        'httpcheck closed port');
+      await httpcheck(`ftp://127.0.0.1:${port}/hello`, httpOut, undefined, 48,
+        'httpcheck ftp scheme');
+      await httpcheck(`https://127.0.0.1:${port}/hello`, httpOut,
+        { ...process.env, L_TLS_LIB: '/nonexistent' }, 46, 'httpcheck tls unavailable');
+      await httpcheck(`${base}/raw/bigcl`, httpOut, undefined, 47, 'httpcheck big content-length');
+      await httpcheck(`${base}/raw/garbage`, httpOut, undefined, 48, 'httpcheck garbage response');
+      await httpcheck(`${base}/raw/truncated`, httpOut, undefined, 49,
+        'httpcheck truncated body');
+      await httpcheck(`${base}/raw/bighdr`, httpOut, undefined, 48, 'httpcheck oversized headers');
+      await httpcheck(`${base}/${'a'.repeat(5000)}`, httpOut, undefined, 48,
+        'httpcheck long url');
+
+      // (h) Raw-socket responses: HTTP parse arms the node:http handler
+      // cannot emit (status digits, duplicate/bad/missing/oversized
+      // Content-Length, Transfer-Encoding alongside Content-Length).
+      {
+        const rawResponses = {
+          '/bigstatus': 'HTTP/1.1 9999999999\r\nContent-Length: 0\r\n\r\n',
+          '/nodigits': 'HTTP/1.1 \r\nContent-Length: 0\r\n\r\n',
+          '/dupcl': 'HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello',
+          '/badcl': 'HTTP/1.1 200 OK\r\nContent-Length: 5x\r\n\r\nhello',
+          '/te': 'HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\nhello',
+          '/bigcl11': 'HTTP/1.1 200 OK\r\nContent-Length: 99999999999\r\n\r\nx',
+          '/nocl': 'HTTP/1.1 200 OK\r\nX-A: 1\r\n\r\nhello',
+          '/nospace': 'HTTP/1.1\r\n\r\n',
+          '/cltab2': 'HTTP/1.1 200 OK\r\nContent-Length:\t5\r\n\r\nhello',
+          '/clempty': 'HTTP/1.1 200 OK\r\nContent-Length:\r\n\r\nhello',
+          '/letterstatus': 'HTTP/1.1 X\r\nContent-Length: 0\r\n\r\n',
+          '/cltab': 'HTTP/1.1 200 OK\r\nContent-Length: 5\t\r\n\r\nhello',
+          '/clabc': 'HTTP/1.1 200 OK\r\nContent-Length: abc\r\n\r\nhello',
+          '/bigbody': `HTTP/1.1 200 OK\r\nContent-Length: 20000\r\n\r\n${'x'.repeat(20000)}`,
+          '/noreason': 'HTTP/1.1 200\r\nContent-Length: 5\r\n\r\nhello',
+          '/statusx': 'HTTP/1.1 200X\r\nContent-Length: 5\r\n\r\nhello',
+          '/clspace': 'HTTP/1.1 200 OK\r\nContent-Length: 5 \r\n\r\nhello',
+        };
+        const rawExpected = [
+          ['/bigstatus', 48],
+          ['/nodigits', 48],
+          ['/dupcl', 48],
+          ['/badcl', 48],
+          ['/te', 48],
+          ['/bigcl11', 47],
+          ['/nocl', 48],
+          ['/nospace', 48],
+          ['/letterstatus', 48],
+          ['/cltab', 50],
+          ['/clabc', 48],
+          ['/bigbody', 50],
+          ['/cltab2', 50],
+          ['/noreason', 50],
+          ['/statusx', 50],
+          ['/clspace', 50],
+          ['/clempty', 48],
+          ['/drop', 49],
+        ];
+        const rawServer = net.createServer(socket => {
+          socket.on('error', () => {});
+          socket.once('data', data => {
+            const path = (data.toString('utf8').split(' ')[1] ?? '').split('?')[0];
+            if (path === '/drop') { socket.destroy(); return; }
+            socket.end(rawResponses[path]
+              ?? 'HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n');
+          });
+        });
+        try {
+          await new Promise((resolvePromise, reject) => {
+            rawServer.once('error', reject);
+            rawServer.listen(0, '127.0.0.1', resolvePromise);
+          });
+          const rawBase = `http://127.0.0.1:${rawServer.address().port}`;
+          for (const [path, expected] of rawExpected) {
+            await httpcheck(`${rawBase}${path}`, httpOut, undefined, expected,
+              `httpcheck raw ${path}`);
+          }
+          await httpcheck(`${rawBase}/bigbody`, '/dev/full', undefined, 49,
+            'httpcheck bigbody to /dev/full');
+        } finally {
+          await new Promise(resolvePromise => rawServer.close(() => resolvePromise()));
+        }
+      }
+
+      // (i) URL parse arms (no server): port/host/path limits.
+      await httpcheck('http://127.0.0.1:99999/x', httpOut, undefined, 48,
+        'httpcheck port >65535');
+      await httpcheck('http://127.0.0.1:99999999/x', httpOut, undefined, 48,
+        'httpcheck port 8 digits');
+      await httpcheck('http://127.0.0.1:53?x/hello', httpOut, undefined, 48,
+        'httpcheck port query char');
+      await httpcheck('http://127.0.0.1:/x', httpOut, undefined, 48,
+        'httpcheck empty port digits');
+      await httpcheck('http://127.0.0.1:abc/x', httpOut, undefined, 48,
+        'httpcheck non-numeric port');
+      await httpcheck('http://127.0.0.1:0/x', httpOut, undefined, 48,
+        'httpcheck port 0');
+      await httpcheck(`http://127.0.0.1/${'x'.repeat(2100)}`, httpOut, undefined, 48,
+        'httpcheck path too long');
+      await httpcheck(`http://${'a'.repeat(300)}/x`, httpOut, undefined, 48,
+        'httpcheck host too long');
+      await httpcheck('http://127.0.0.1:99999999/x', httpOut, undefined, 48,
+        'httpcheck port 8 digits');
+      await httpcheck('http://127.0.0.1:/x', httpOut, undefined, 48,
+        'httpcheck empty port');
+      await httpcheck('http://127.0.0.1/hello', httpOut, undefined, 49,
+        'httpcheck default port 80 closed');
+      await httpcheck('http://127.0.0.1:5.3/x', httpOut, undefined, 48,
+        'httpcheck port dot');
+      await httpcheck('http://localhost:9/x', httpOut, undefined, 49,
+        'httpcheck localhost closed port');
+      await httpcheck(`http://127.0.0.1:${port}`, httpOut, undefined, 48,
+        'httpcheck no path');
+      await httpcheck('http://nonexistent.invalid/x', httpOut, undefined, 49,
+        'httpcheck dns failure');
+      await httpcheck('http://127.0.0.1/a b', httpOut, undefined, 48,
+        'httpcheck space in url');
+      await httpcheck('http://127.0.0.1/a\x7fb', httpOut, undefined, 48,
+        'httpcheck DEL in url');
+      await httpcheck(`${base}/hello`, 'x'.repeat(2000), undefined, 48,
+        'httpcheck dest path too long');
+      await httpcheck(`${base}/hello`, join(work, 'nope', 'out.txt'), undefined, 49,
+        'httpcheck dest missing dir');
+      await httpcheck(`${base}/hello`, '/dev/full', undefined, 49,
+        'httpcheck dest /dev/full');
+
+      // (j) HTTPS: verified success, handshake failure, verify failure.
+      {
+        let storeEntries = [];
+        try {
+          storeEntries = readdirSync('/nix/store').sort();
+        } catch {
+          storeEntries = [];
+        }
+        const storePath = (entry, ...parts) => join('/nix/store', entry, ...parts);
+        // openssl CLI: `openssl` in PATH, else first nix-store bin/openssl
+        // that runs (this host's interactive PATH has neither).
+        let opensslBin = null;
+        const opensslCandidates = [
+          'openssl',
+          ...storeEntries.filter(entry => entry.includes('openssl'))
+            .map(entry => storePath(entry, 'bin', 'openssl'))
+            .filter(candidate => existsSync(candidate)),
+        ];
+        for (const candidate of opensslCandidates) {
+          if (spawnSync(candidate, ['version'], { encoding: 'utf8' }).status === 0) {
+            opensslBin = candidate;
+            break;
+          }
+        }
+        // libssl candidates in spec order: libressl libssl.so.60 dirs
+        // sorted, else openssl libssl.so.3 dirs sorted. Stale store
+        // entries may not dlopen under this glibc (and LibreSSL's
+        // default-verify-paths stub ignores SSL_CERT_FILE), so probe
+        // each candidate with a real verified handshake (and a /dev/null
+        // CA rejection) and keep the first that behaves correctly.
+        const libCandidates = [
+          ...storeEntries.filter(entry => entry.includes('libressl'))
+            .map(entry => storePath(entry, 'lib', 'libssl.so.60'))
+            .filter(candidate => existsSync(candidate)),
+          ...storeEntries.filter(entry => entry.includes('openssl'))
+            .map(entry => storePath(entry, 'lib', 'libssl.so.3'))
+            .filter(candidate => existsSync(candidate)),
+        ];
+        if (!opensslBin || !libCandidates.length) {
+          console.log('lpkg-local: skipping TLS cases (no openssl CLI or libssl candidate)');
+        } else {
+          const tlsDir = join(work, 'tls');
+          mkdirSync(tlsDir, { recursive: true });
+          const caCrt = join(tlsDir, 'ca.crt');
+          const openssl = args =>
+            execFileSync(opensslBin, args, { cwd: tlsDir, stdio: 'ignore' });
+          openssl(['req', '-x509', '-newkey', 'rsa:2048', '-keyout', 'ca.key', '-out', 'ca.crt',
+            '-days', '365', '-nodes', '-subj', '/CN=lpkg-test-ca', '-batch']);
+          openssl(['req', '-newkey', 'rsa:2048', '-keyout', 'srv.key', '-out', 'srv.csr',
+            '-nodes', '-subj', '/CN=127.0.0.1', '-batch']);
+          writeFileSync(join(tlsDir, 'ext.cnf'), 'subjectAltName=IP:127.0.0.1\n');
+          openssl(['x509', '-req', '-in', 'srv.csr', '-CA', 'ca.crt', '-CAkey', 'ca.key',
+            '-CAcreateserial', '-out', 'srv.crt', '-days', '365', '-extfile', 'ext.cnf']);
+          const tlsServer = https.createServer(
+            {
+              key: readFileSync(join(tlsDir, 'srv.key')),
+              cert: readFileSync(join(tlsDir, 'srv.crt')),
+            },
+            (req, res) => {
+              req.socket.on('error', () => {});
+              if (req.url.split('?')[0] === '/hello') {
+                sendBuf(res, 200, 'hello');
+                return;
+              }
+              sendBuf(res, 404, 'not found');
+            });
+          tlsServer.on('clientError', (err, socket) => socket.destroy());
+          try {
+            await new Promise((resolvePromise, reject) => {
+              tlsServer.once('error', reject);
+              tlsServer.listen(0, '127.0.0.1', resolvePromise);
+            });
+            const tlsBase = `https://127.0.0.1:${tlsServer.address().port}`;
+            let tlsLib = null;
+            rmSync(httpOut, { force: true });
+            for (const candidate of libCandidates) {
+              const probe = await spawnAsync(vm, ['run', httpcheckLbc, '--', `${tlsBase}/hello`, httpOut],
+                work, { env: { ...process.env, L_TLS_LIB: candidate, SSL_CERT_FILE: caCrt } });
+              if (probe.status !== 50 || !existsSync(httpOut)
+                  || readFileSync(httpOut, 'utf8') !== 'hello') continue;
+              const rejectProbe = await spawnAsync(vm,
+                ['run', httpcheckLbc, '--', `${tlsBase}/hello`, httpOut], work,
+                { env: { ...process.env, L_TLS_LIB: candidate, SSL_CERT_FILE: '/dev/null' } });
+              if (rejectProbe.status === 49) {
+                tlsLib = candidate;
+                break;
+              }
+            }
+            if (!tlsLib) {
+              console.log('lpkg-local: skipping TLS cases (no libssl candidate completed a verified handshake)');
+            } else {
+              console.log(`lpkg-local: TLS libssl: ${tlsLib}`);
+              await httpcheck(`${tlsBase}/hello`, httpOut,
+                { ...process.env, L_TLS_LIB: tlsLib, SSL_CERT_FILE: caCrt }, 50,
+                'httpcheck https 200');
+              assert.equal(readFileSync(httpOut, 'utf8'), 'hello');
+              checks++;
+              await httpcheck(`https://127.0.0.1:${port}/hello`, httpOut,
+                { ...process.env, L_TLS_LIB: tlsLib, SSL_CERT_FILE: caCrt }, 49,
+                'httpcheck tls handshake failure (plain http server)');
+              await httpcheck(`${tlsBase}/hello`, httpOut,
+                { ...process.env, L_TLS_LIB: tlsLib, SSL_CERT_FILE: '/dev/null' }, 49,
+                'httpcheck tls verify failure');
+              await httpcheck('https://127.0.0.1/hello', httpOut,
+                { ...process.env, L_TLS_LIB: tlsLib, SSL_CERT_FILE: caCrt }, 49,
+                'httpcheck https default port closed');
+              {
+                const fallbackEnv = { ...process.env, SSL_CERT_FILE: caCrt };
+                delete fallbackEnv.L_TLS_LIB;
+                fallbackEnv.LD_LIBRARY_PATH = dirname(tlsLib);
+                await httpcheck(`${tlsBase}/hello`, httpOut, fallbackEnv, 50,
+                  'httpcheck https via fallback libssl search');
+              }
+            }
+          } finally {
+            await new Promise(resolvePromise => tlsServer.close(() => resolvePromise()));
+          }
+        }
+      }
+
+      // (k) Stub libssl: NULL-session and read-failure arms, TLS cache.
+      {
+        const stubSrc = join(work, 'stubssl.c');
+        const stubSo = join(work, 'stubssl.so');
+        writeFileSync(stubSrc, `
+#include <stdlib.h>
+#include <string.h>
+static int stub_mode(void) { const char *m = getenv("STUBSSL_MODE"); return m ? m[0] : 'x'; }
+void *TLS_client_method(void) { static int x; return &x; }
+void *SSL_CTX_new(void *m) { (void)m; return (void *)1; }
+void *SSL_new(void *c) { (void)c; return stub_mode() == 'n' ? NULL : (void *)2; }
+int SSL_set_fd(void *s, int fd) { (void)s; (void)fd; return 1; }
+int SSL_set1_host(void *s, const char *h) { (void)s; (void)h; return 1; }
+void SSL_set_verify(void *c, int v, void *cb) { (void)c; (void)v; (void)cb; }
+int SSL_CTX_set_default_verify_paths(void *c) { (void)c; return 1; }
+int SSL_connect(void *s) { return s ? 1 : 0; }
+int SSL_read(void *s, void *b, int n) { (void)s; (void)b; (void)n; return -1; }
+int SSL_write(void *s, const void *b, int n) { (void)s; (void)b; return n; }
+void SSL_free(void *s) { (void)s; }
+void SSL_CTX_free(void *c) { (void)c; }
+`);
+        execFileSync('cc', ['-shared', '-fPIC', '-o', stubSo, stubSrc]);
+        await httpcheck(`https://127.0.0.1:${port}/hello`, httpOut,
+          { ...process.env, L_TLS_LIB: stubSo, STUBSSL_MODE: 'n' }, 49,
+          'httpcheck tls ssl_new failure (stub)');
+        await httpcheck(`https://127.0.0.1:${port}/hello`, httpOut,
+          { ...process.env, L_TLS_LIB: stubSo, STUBSSL_MODE: 'x' }, 49,
+          'httpcheck tls read failure (stub)');
+        const httpcheck2Lbc = join(root, 'build', 'httpcheck2.lbc');
+        expect(spawnSync(vm, [
+          'compile', join(root, 'tests', 'httpcheck2.l'),
+          '--manifest', join(root, 'tests', 'hostcall-package.json'),
+          '-o', httpcheck2Lbc,
+        ], { cwd: root, encoding: 'utf8' }), 0, 'compile httpcheck2.l');
+        const twice = await spawnAsync(vm,
+          ['run', httpcheck2Lbc, '--', `https://127.0.0.1:${port}/hello`, httpOut], work,
+          { env: { ...process.env, L_TLS_LIB: stubSo, STUBSSL_MODE: 'x' } });
+        assert.equal(twice.status, 49, `httpcheck2 tls cached load\n${twice.stderr}`);
+        checks++;
+      }
+    } finally {
+      await stopServer();
+    }
   }
 
   console.log(`lpkg local: ${checks} checks passed`);
