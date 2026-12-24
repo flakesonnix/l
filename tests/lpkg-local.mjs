@@ -1053,7 +1053,7 @@ try {
           try {
             await new Promise((resolvePromise, reject) => {
               tlsServer.once('error', reject);
-              tlsServer.listen(0, '127.0.0.1', resolvePromise);
+              tlsServer.listen(0, resolvePromise); // dual-stack: `localhost` may resolve ::1 first
             });
             const tlsBase = `https://127.0.0.1:${tlsServer.address().port}`;
             let tlsLib = null;
