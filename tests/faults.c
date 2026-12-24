@@ -671,6 +671,7 @@ static void io_empty_flush_failure(Context *ctx) { io_failure(ctx, 7); }
 
 static unsigned cases;
 static void check(void (*action)(Context *), int expected) {
+    fprintf(stderr, "faults: case %u begin\n", cases + 1);
     Context *ctx = calloc(1, sizeof(*ctx));
     if (!ctx) exit(1);
     ctx->filename = "fault-test";
@@ -751,6 +752,7 @@ int main(int argc, char **argv) {
     check(io_error_flush_failure, 70); check(io_error_write_failure, 70);
     check(io_reported_write_failure, 70); check(io_reported_read_failure, 70); check(io_empty_flush_failure, 70);
     check(pkg_fork_failure, 0);
+    fprintf(stderr, "faults: alloc-check begin\n");
     char *args[] = {"l", "check", "examples/answer.l", NULL};
     fail_allocation = true;
     if (l_main(3, args) != 71) return 1;
