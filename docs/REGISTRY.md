@@ -46,8 +46,9 @@ Each record has three string fields:
 | `sha256` | SHA-256 of the bundle file bytes, as 64 lowercase hex characters. This is the integrity anchor for the bundle (below). |
 | `file` | Bundle file name served by the same registry: `<name>-<version>.lpkgx`. |
 
-The installer fetches the bundle as `GET <registry>/<file>`, where
-`<file>` is the selected record's `file` field.
+The installer fetches the bundle as `GET <registry>/<name>/<file>`,
+where `<name>` is the package name and `<file>` is the selected
+record's `file` field.
 
 ## Bundle format (`.lpkgx`)
 
@@ -84,8 +85,9 @@ For a registry dependency, installation proceeds in order:
    [Non-goals](#non-goals).
 3. **Global cache.** Bundles are cached globally, content-addressed by
    the metadata `sha256`. On a cache miss the bundle is downloaded to
-   a temporary bundle path in the global cache
-   (`http_get_file` to that path), then stored under its `sha256`.
+   the project-local `.lpkg/cache/.tmp-bundle` (`http_get_file` to
+   that path), verified, then extracted via the global cache's
+   `.tmp-extract` directory, renamed onto `<cache>/<sha256>`.
 4. **Verify.** Before extraction, `hash_file` (the `std.hash` host)
    computes the SHA-256 of the downloaded bundle; it must equal the
    metadata `sha256`. A mismatch fails the install — nothing is
@@ -127,8 +129,8 @@ cache key below (see [Git sources](#git-sources)).
 ## HTTP host (`http_get_file`)
 
 `http_get_file(url, path)` downloads one URL to a local file. It is a
-minimal HTTP/1.1 `GET` (`Connection: close`); there are no request
-headers beyond `Host`, so registries are unauthenticated by this host
+minimal HTTP/1.1 `GET`; the only request headers are `Host` and
+`Connection: close`, so registries are unauthenticated by this host
 ("private" below means a distinct base URL, not credentials).
 
 | Code | Meaning |
@@ -148,17 +150,18 @@ Semantics and caps (all enforced in `main.c`):
   the destination file is opened.
 - The destination file is created/truncated only after the response
   headers validate (`200`, acceptable `Content-Length`). A transport
-  failure mid-body returns `-1` and can leave a partial file at the
-  destination.
+  failure mid-body returns `-1`; the host unlinks the destination,
+  so no partial file remains (pre-header failures never truncate the
+  destination).
 - The URL must be `http://` or `https://` with a non-empty host;
   defaults are ports 80/443. Overlong URLs, hosts, paths and header
   blocks are rejected as malformed (`-2`). Plain `http://` to a
   non-local host is also `-2` — see [HTTP policy](#http-policy).
-- **Failed downloads leave the temporary bundle behind.** There is no
-  delete host, so when a registry download fails, the (possibly
-  partial) temporary bundle file remains at its temporary path. It is
-  never extracted: only a bundle whose `hash_file` matches the
-  metadata `sha256` proceeds to extraction.
+- **Failed downloads:** mid-body transport/write failures are
+  unlinked by the http host. A completed download whose `hash_file`
+  mismatches the metadata `sha256` leaves `.lpkg/cache/.tmp-bundle`
+  behind (there is no delete host); it is never extracted — only a
+  bundle whose hash matches proceeds to extraction.
 
 ### TLS
 
@@ -229,7 +232,7 @@ The registry base URL for a dependency is chosen, in order:
    containing a literal record with a `url` field, `{url = "...";}`.
 
 The base URL is used verbatim as `<registry>/<name>` (metadata) and
-`<registry>/<file>` (bundle). Per-dependency registries let one
+`<registry>/<name>/<file>` (bundle). Per-dependency registries let one
 project mix packages from different registries; `registry.lnix` sets
 the default for the whole project.
 
@@ -257,8 +260,9 @@ pin model identical to the Node adapter's (`bootstrap/lpkg/git.mjs`):
   — see [Git hosts](BYTECODE.md#cli-bindings-l-run) in BYTECODE.md.
 - **Cache key.** `S = sha256hex(url + "\0" + rev)` over the URL bytes,
   a NUL byte, then the rev bytes — the Node adapter's key derivation
-  (`git.mjs`), so a given url/rev maps to the same key in both
-  installers. The extracted package tree lives at the global entry
+  (`git.mjs`), so a given canonical url/rev maps to the same key in
+  both installers (Node keys the URL-normalized `url.href`, the
+  native installer the raw manifest string). The extracted package tree lives at the global entry
   `<cache>/<S>` (same cache-directory precedence as registry bundles,
   above) and the project entry `.lpkg/cache/<S>`; the project entry
   is the package directory for resolution, and transitive relative
@@ -293,11 +297,12 @@ pin model identical to the Node adapter's (`bootstrap/lpkg/git.mjs`):
   the usual per-package source hash over the materialized tree.
   There is one rev per dependency (single-version; no multi-version
   coexistence, as elsewhere).
-- **Offline.** `--offline` never fetches: resolution comes from the
-  lock plus the caches. The locked `{git, rev}` origin recomputes
-  `S`, and the cached tree (project `.lpkg/cache/<S>`, else global
-  `<cache>/<S>` copied across) is used; a missing entry fails (65,
-  `package not cached (offline): <name>`), with no network fallback.
+- **Offline.** `--offline` never fetches: the project
+  `.lpkg/cache/<S>` and global `<S>` caches are checked first (a
+  warm cache installs without any lock match); failing that, the
+  locked `{git, rev}` origin recomputes `S` to name the error. A
+  missing entry fails (65, `package not cached (offline): <name>`),
+  with no network fallback.
 
 ## Security model
 

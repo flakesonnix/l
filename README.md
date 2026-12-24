@@ -806,7 +806,9 @@ broader syntax accepted by Stage 1 is a separate list, not a promise of executio
   backed by four fixed `pub extern` VM intrinsics.
 - `pub extern` beyond `std.io` are general host calls with scalar/struct
   signatures (including `string` parameters/results), bound by embedders via
-  `l_bind_host`; CLI `run` traps on unbound host functions. See the
+  `l_bind_host`/`l_bind_host_typed`; CLI `l run` binds the 25 `std.*` CLI
+  hosts (fs/env/hash/http/strings/git) and traps (70) on unbound or
+  mismatched hosts. See the
   [embedding/host section](docs/BYTECODE.md#embedding) of the bytecode reference.
 - Initialized local variables, `const`, lexical scopes and shadowing.
 - Eager/sequential `let/in` with inferred/annotated scalar or nominal record/struct
@@ -864,11 +866,14 @@ defined traps without C overflow UB. The VM limits execution to 10 million
 instructions, call depth to 256 and managed working memory to 128 MiB.
 These are seed-profile limits, not general L language limits.
 
-Stage 0 does not implement other primitive types, dynamic strings, file/network
-I/O, nested or array-valued struct fields, pointers/slices, ownership/borrows,
-generics/concepts, dynamic values, GC, classes, effects or native/LLVM output.
-The experimental package manager is a separate tool; Stage 0 only forwards
-`l pkg …` to a sibling `lpkg` (see [Modes](docs/MODES.md)).
+Stage 0 does not implement other primitive types, dynamic strings,
+file/network I/O in the VM core (the CLI binds the `std.fs`/`std.http`/
+`std.git` hosts for `l run`), nested or array-valued struct fields,
+pointers/slices, ownership/borrows, generics/concepts, dynamic values, GC,
+classes, effects or native/LLVM output. The package manager lives in
+`bootstrap/lpkg/local.l`: `l pkg install`/`tree`/name- and `--git`-form
+`add` run natively, other verbs fall back to the Node `lpkg` sibling
+(see [Modes](docs/MODES.md)).
 
 ## Modules and manifests
 
@@ -1159,8 +1164,9 @@ accepts it only at module scope, with one of these four exact resolved
 signatures; private, namespaced, unknown or incorrectly typed `std.io`
 externs are compilation errors, even when unused. Beyond `std.io`, a public
 module-scope `pub extern` is a general host call with scalar/struct signatures
-(including `string` parameters/results), bound by embedders via `l_bind_host`;
-CLI `run` traps on unbound host functions. See the
+(including `string` parameters/results), bound by embedders via
+`l_bind_host`/`l_bind_host_typed` (CLI `l run` binds the 25 `std.*` hosts);
+unbound or mismatched hosts trap (70). See the
 [embedding/host section](docs/BYTECODE.md#embedding). Transparent scalar
 aliases work in signatures; parameter names and `const` do not change them.
 Other declarations retain their ordinary behavior; matching an intrinsic name

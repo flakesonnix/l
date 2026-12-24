@@ -124,7 +124,8 @@ A rejected `compile` writes no output. Notes:
   errors as `-3`).
 - **Atomic writes and canonical containment (`local.l`):** the pure-L
   installer (`bootstrap/lpkg/local.l`, run as
-  `l run build/local.lbc -- init|install|check`) uses `fs_open_write`
+  `l run build/lpkg-native.lbc -- init|install|check|add|tree`) uses
+  `fs_open_write`
   (truncate/create) plus `fs_rename` (atomic replace on the same
   filesystem) for its `.lpkg/manifest.json` and `lpkg.lock` writes:
   each is written to a temporary sibling (`.lpkg/.tmp-manifest.json`,

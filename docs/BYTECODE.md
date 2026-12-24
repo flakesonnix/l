@@ -317,9 +317,10 @@ chunked or lengthless bodies are `-2` — and redirects are not followed
 (any non-200 status, including `3xx`, is `-2`). A declared body over
 16 MiB is `-3`, rejected from the headers before the destination file
 is opened; the destination is created/truncated only after the headers
-validate, but a mid-body transport/write failure is `-1` and can leave
-a partial file (the registry client downloads to a temporary bundle
-path and verifies it with `hash_file` before use — see
+validate, but a mid-body transport/write failure is `-1` and the host
+unlinks the destination (the registry client downloads to
+`.lpkg/cache/.tmp-bundle` and verifies it with `hash_file` before
+use — see
 [REGISTRY.md](REGISTRY.md)).
 
 HTTP policy: plain `http://` is allowed only for local hosts —
