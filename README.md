@@ -67,8 +67,8 @@ aliased or selective imports. See [rot13](examples/cli/rot13/) and
 [wc](examples/cli/wc/) for byte-stream programs using the experimental stdlib.
 Neither compiler driver is self-hosted. The documented 0.1.0 project subset
 is separate from the replacement grammar: incompatible changes to that subset,
-`lpkg.l` or `lpkg.lock` v1, or bytecode 1.10 need a version change and migration
-notes. Bytecode 1.10 is breaking: recompile `.lbc` artifacts from source —
+`lpkg.l` or `lpkg.lock` v1, or bytecode 1.11 need a version change and migration
+notes. Bytecode 1.11 is breaking: recompile `.lbc` artifacts from source —
 the loader accepts only the exact bytecode version.
 
 ### First executable replacement subset
@@ -89,7 +89,7 @@ tested as `main.l` under a matching root. Nothing searches your working director
 for a package or standard library.
 
 The path is source → C lexer/parser → owned AST → semantic analysis → LIR →
-verified **bytecode 1.10** → VM. The new syntax uses that same compiler and runtime.
+verified **bytecode 1.11** → VM. The new syntax uses that same compiler and runtime.
 It does not connect the L-written parser arenas to the backend, add an AST file
 format, or make the compiler self-hosted.
 

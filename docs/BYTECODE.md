@@ -8,15 +8,16 @@ bytecode; loaded bytecode is verified before execution.
 
 ## Artifact compatibility
 
-IR and bytecode have separate versions: IR is 1.9, bytecode is 1.10. The
-loader accepts only the exact bytecode version. 1.10 is breaking:
+IR and bytecode have separate versions: IR is 1.10, bytecode is 1.11. The
+loader accepts only the exact bytecode version. 1.11 is breaking:
 recompile all older artifacts from source, including 1.9 and scalar-only
 1.8 programs. Version 1.8 added four stream opcodes to 1.7; 1.9 added
 global array lengths and indexed global access without changing type or
 opcode IDs; 1.10 added the serialized host table and `host.call` (37),
-with IR unchanged at 1.9. The
+with IR unchanged at 1.9; 1.11 added task opcodes `task.spawn` (38),
+`task.yield` (39) and `task.join` (40) and bumped IR to 1.10. The
 [experimental Stage 1 compiler](../bootstrap/stage1/README.md#executable-slice)
-emits the same 1.10 format. Syntax-driver ASTs and VM traces are not serialized.
+emits the same 1.11 format. Syntax-driver ASTs and VM traces are not serialized.
 
 Artifacts contain no timestamps or absolute source paths. With the same
 source dependency closure and package identities, relocation and root
@@ -51,7 +52,7 @@ initializer or string `const` operand `a` is a pool index.
 After the functions, the writer appends a host trailer: `u32` host count,
 then per host a name (`u32` length + bytes), result type `u32`, parameter
 count `u32` and parameter type IDs (`u32` each). The trailer is always
-present in 1.10 (the count may be zero); a file ending right after the
+present in 1.10 and later (the count may be zero); a file ending right after the
 functions is truncated and rejected, as is any byte after the trailer.
 The 32-byte header is unchanged.
 
