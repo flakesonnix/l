@@ -216,7 +216,7 @@ static void read_limit_close(Context *ctx) { fail_close = true; close_skip = 1; 
 
 static void put_file(const char *path, const char *text) {
     FILE *file = fopen(path, "wb");
-    if (!file || fputs(text, file) == EOF || fclose(file)) exit(1);
+    if (!file || fputs(text, file) == EOF || fclose(file)) { fprintf(stderr, "put_file failed: %s\n", path); exit(1); }
 }
 static void same_file(Context *ctx, const char *path, const void *expected, size_t size) {
     size_t length;
@@ -421,7 +421,7 @@ static void git_read_eintr(Context *ctx) {
     (void)ctx;
     char cwd[4096];
     if (!getcwd(cwd, sizeof(cwd))) exit(1);
-    if (mkdir("build/fakebin", 0777) && errno != EEXIST) exit(1);
+    if (mkdir("build/fakebin", 0777) && errno != EEXIST) { fprintf(stderr, "git_read_eintr: mkdir fakebin: %s\n", strerror(errno)); exit(1); }
     put_file("build/fakebin/git",
         "#!/bin/sh\n"
         "dir=\n"
@@ -434,28 +434,28 @@ static void git_read_eintr(Context *ctx) {
         "fetch) i=0; while [ $i -lt 20 ]; do kill -CHLD $PPID; sleep 0.05; i=$((i+1)); done; printf '%s\\n' \"${last%%:*}\" >\"$dir/rev\"; touch \"$dir/.ran\"; printf '%s' \"$PPID\" >\"$dir/.ppid\" ;;\n"
         "rev-parse) cat \"$dir/rev\" ;;\n"
         "esac\n");
-    if (chmod("build/fakebin/git", 0755)) exit(1);
+    if (chmod("build/fakebin/git", 0755)) { fprintf(stderr, "git_read_eintr: chmod fake git\n"); exit(1); }
     fault_git_program_dest("build/fault-git-bare");
     const char *orig_path = getenv("PATH");
-    char saved_path[4096];
-    if (!orig_path || strlen(orig_path) >= sizeof(saved_path)) exit(1);
+    char saved_path[16384];
+    if (!orig_path || strlen(orig_path) >= sizeof(saved_path)) { fprintf(stderr, "git_read_eintr: PATH too long\n"); exit(1); }
     strcpy(saved_path, orig_path);
-    char new_path[8192];
-    if (snprintf(new_path, sizeof(new_path), "%s/build/fakebin:%s", cwd, saved_path) >= (int)sizeof(new_path)) exit(1);
-    if (setenv("PATH", new_path, 1)) exit(1);
+    char new_path[65536];
+    if (snprintf(new_path, sizeof(new_path), "%s/build/fakebin:%s", cwd, saved_path) >= (int)sizeof(new_path)) { fprintf(stderr, "git_read_eintr: PATH join overflow\n"); exit(1); }
+    if (setenv("PATH", new_path, 1)) { fprintf(stderr, "git_read_eintr: setenv PATH\n"); exit(1); }
     struct sigaction action = {0};
     action.sa_handler = git_read_eintr_noop;
     sigemptyset(&action.sa_mask);
     action.sa_flags = 0; /* No SA_RESTART: SIGCHLD must interrupt read(). */
-    if (sigaction(SIGCHLD, &action, NULL)) exit(1);
+    if (sigaction(SIGCHLD, &action, NULL)) { fprintf(stderr, "git_read_eintr: sigaction\n"); exit(1); }
     char *args[] = {"l", "run", "build/input.l", "--manifest", "build/fault-git-package.json"};
     int result = l_main(5, args);
     action.sa_handler = SIG_DFL;
     (void)sigaction(SIGCHLD, &action, NULL);
-    if (setenv("PATH", saved_path, 1)) exit(1);
-    if (result != 0) exit(1);
+    if (setenv("PATH", saved_path, 1)) { fprintf(stderr, "git_read_eintr: restore PATH\n"); exit(1); }
+    if (result != 0) { fprintf(stderr, "git_read_eintr: fetch result %d\n", result); exit(1); }
     struct stat marker;
-    if (stat("build/fault-git-bare/.ran", &marker)) exit(1); /* fetch truly ran */
+    if (stat("build/fault-git-bare/.ran", &marker)) { fprintf(stderr, "git_read_eintr: no .ran marker\n"); exit(1); } /* fetch truly ran */
     /* Parent must be this process: fake git's PPID is the case pid. */
     {
         char expect[64];

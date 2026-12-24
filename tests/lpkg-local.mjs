@@ -5,7 +5,7 @@ import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
 import {
-  chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync,
+  chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync,
   symlinkSync, writeFileSync,
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -149,6 +149,13 @@ try {
       '--manifest', join(root, 'bootstrap/lpkg/package.json'),
       '-o', resolverLbc,
     ], root), 0, 'compile Node lpkg resolver (was missing)');
+  }
+  // Node lpkg locates its VM at build/l in a checkout; coverage builds
+  // only produce build/coverage/l, so provide it when missing.
+  const buildVm = join(root, 'build', 'l');
+  if (!existsSync(buildVm)) {
+    copyFileSync(vm, buildVm);
+    chmodSync(buildVm, 0o755);
   }
   const nodeLpkg = existsSync(join(root, 'build', 'lpkg'))
     ? join(root, 'build', 'lpkg')
