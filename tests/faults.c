@@ -450,7 +450,9 @@ static void git_read_eintr(Context *ctx) {
     action.sa_flags = 0; /* No SA_RESTART: SIGCHLD must interrupt read(). */
     if (sigaction(SIGCHLD, &action, NULL)) { fprintf(stderr, "git_read_eintr: sigaction\n"); exit(1); }
     char *args[] = {"l", "run", "build/input.l", "--manifest", "build/fault-git-package.json"};
+    fprintf(stderr, "git_read_eintr: l_main begin\n");
     int result = l_main(5, args);
+    fprintf(stderr, "git_read_eintr: l_main returned %d\n", result);
     action.sa_handler = SIG_DFL;
     (void)sigaction(SIGCHLD, &action, NULL);
     if (setenv("PATH", saved_path, 1)) { fprintf(stderr, "git_read_eintr: restore PATH\n"); exit(1); }
@@ -753,10 +755,12 @@ int main(int argc, char **argv) {
     fail_allocation = true;
     if (l_main(3, args) != 71) return 1;
     ++cases;
-    check(git_pipe_failure, 0); check(git_fork_failure, 0);
-    check(pkg_wait_eintr, 0); check(pkg_wait_echild, 0);
-    check(git_read_eintr, 0);
-    check(pkg_native_exec_failure, 0);
+    fprintf(stderr, "faults: git_pipe_failure\n"); check(git_pipe_failure, 0);
+    fprintf(stderr, "faults: git_fork_failure\n"); check(git_fork_failure, 0);
+    fprintf(stderr, "faults: pkg_wait_eintr\n"); check(pkg_wait_eintr, 0);
+    fprintf(stderr, "faults: pkg_wait_echild\n"); check(pkg_wait_echild, 0);
+    fprintf(stderr, "faults: git_read_eintr\n"); check(git_read_eintr, 0);
+    fprintf(stderr, "faults: pkg_native_exec_failure\n"); check(pkg_native_exec_failure, 0);
     remove("build/fault-input"); remove("build/fault-output.lbc");
     printf("fault injection: %u cases passed\n", cases);
     return 0;

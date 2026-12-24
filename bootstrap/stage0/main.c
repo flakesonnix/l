@@ -85,6 +85,7 @@ static int run_pkg_wait(const char *path, char **argv) {
     if (!reaped) return 74;
     if (WIFSIGNALED(status)) {
         int sig = WTERMSIG(status);
+        fprintf(stderr, "l: error: '%s' terminated by signal %d\n", path, sig);
         signal(sig, SIG_DFL);
 #ifdef L_COVERAGE
         (void)(__gcov_dump(), raise(sig), 74);
@@ -503,6 +504,7 @@ static CliTlsSetCertFn cli_tls_ctx_set_default_paths_fn;
 static CliTlsSet1HostFn cli_tls_set1_host_fn;
 typedef long (*CliTlsCtrlFn)(void *, int, long, void *);
 static CliTlsCtrlFn cli_tls_ctrl_fn;
+static int (*cli_tls_ctx_load_verify_fn)(void *, const char *, const char *);
 static bool cli_tls_tried;
 static bool cli_tls_ok;
 static bool cli_tls_load(void) {
@@ -535,13 +537,14 @@ static bool cli_tls_load(void) {
     { void *sym = dlsym(lib, "SSL_CTX_set_default_verify_paths"); memcpy(&cli_tls_ctx_set_default_paths_fn, &sym, sizeof(cli_tls_ctx_set_default_paths_fn)); }
     { void *sym = dlsym(lib, "SSL_set1_host"); memcpy(&cli_tls_set1_host_fn, &sym, sizeof(cli_tls_set1_host_fn)); }
     { void *sym = dlsym(lib, "SSL_ctrl"); memcpy(&cli_tls_ctrl_fn, &sym, sizeof(cli_tls_ctrl_fn)); }
+    { void *sym = dlsym(lib, "SSL_CTX_load_verify_locations"); memcpy(&cli_tls_ctx_load_verify_fn, &sym, sizeof(cli_tls_ctx_load_verify_fn)); }
     cli_tls_ok = (cli_tls_method_fn != NULL) + (cli_tls_ctx_new_fn != NULL) +
                  (cli_tls_new_fn != NULL) + (cli_tls_set_fd_fn != NULL) +
                  (cli_tls_connect_fn != NULL) + (cli_tls_read_fn != NULL) +
                  (cli_tls_write_fn != NULL) + (cli_tls_ssl_free_fn != NULL) +
                  (cli_tls_ctx_free_fn != NULL) + (cli_tls_ctx_set_verify_fn != NULL) +
                  (cli_tls_ctx_set_default_paths_fn != NULL) + (cli_tls_set1_host_fn != NULL) +
-                 (cli_tls_ctrl_fn != NULL) == 13;
+                 (cli_tls_ctrl_fn != NULL) + (cli_tls_ctx_load_verify_fn != NULL) == 14;
     return cli_tls_ok;
 }
 static int32_t cli_tls_read_io(void *ctx, unsigned char *buf, uint32_t cap) {
@@ -705,11 +708,15 @@ static int32_t cli_http_get_file(HostCall *call) {
         if (ssl) {
             cli_tls_ctx_set_verify_fn(ssl, 1, NULL);
             cli_tls_ctx_set_default_paths_fn(ssl_ctx);
+            /* Some builds (Nix sandbox OpenSSL) do not honor SSL_CERT_FILE
+               via set_default_verify_paths; load it explicitly. */
+            const char *cert_file = getenv("SSL_CERT_FILE");
+            if (cert_file) (void)cli_tls_ctx_load_verify_fn(ssl_ctx, cert_file, NULL);
             cli_tls_set_fd_fn(ssl, fd);
             cli_tls_set1_host_fn(ssl, url.host);
             cli_tls_ctrl_fn(ssl, 55, 0, (void *)url.host); /* SSL_CTRL_SET_TLSEXT_HOSTNAME (SNI) */
         }
-        if (cli_tls_connect_fn(ssl) != 1) goto done;
+        if (!ssl || cli_tls_connect_fn(ssl) != 1) goto done;
         io_ctx = ssl;
         readfn = cli_tls_read_io;
         writefn = cli_tls_write_io;

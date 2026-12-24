@@ -1062,7 +1062,10 @@ try {
               const probe = await spawnAsync(vm, ['run', httpcheckLbc, '--', `${tlsBase}/hello`, httpOut],
                 work, { env: { ...process.env, L_TLS_LIB: candidate, SSL_CERT_FILE: caCrt } });
               if (probe.status !== 50 || !existsSync(httpOut)
-                  || readFileSync(httpOut, 'utf8') !== 'hello') continue;
+                  || readFileSync(httpOut, 'utf8') !== 'hello') {
+                console.log(`lpkg-local: TLS probe ${candidate}: status=${probe.status} err=${probe.stderr}`);
+                continue;
+              }
               const rejectProbe = await spawnAsync(vm,
                 ['run', httpcheckLbc, '--', `${tlsBase}/hello`, httpOut], work,
                 { env: { ...process.env, L_TLS_LIB: candidate, SSL_CERT_FILE: '/dev/null' } });
@@ -1070,6 +1073,7 @@ try {
                 tlsLib = candidate;
                 break;
               }
+              console.log(`lpkg-local: TLS reject-probe ${candidate}: status=${rejectProbe.status}`);
             }
             if (!tlsLib) {
               console.log('lpkg-local: skipping TLS cases (no libssl candidate completed a verified handshake)');
@@ -1134,6 +1138,7 @@ int SSL_set1_host(void *s, const char *h) { (void)s; (void)h; return 1; }
 long SSL_ctrl(void *s, int cmd, long larg, void *parg) { (void)s; (void)cmd; (void)larg; (void)parg; return 1; }
 void SSL_set_verify(void *c, int v, void *cb) { (void)c; (void)v; (void)cb; }
 int SSL_CTX_set_default_verify_paths(void *c) { (void)c; return 1; }
+int SSL_CTX_load_verify_locations(void *c, const char *f, const char *d) { (void)c; (void)f; (void)d; return 1; }
 int SSL_connect(void *s) { return s ? 1 : 0; }
 int SSL_read(void *s, void *b, int n) { (void)s; (void)b; (void)n; return -1; }
 int SSL_write(void *s, const void *b, int n) { (void)s; (void)b; int mode = stub_mode(); if (mode == 'w') return -1; if (mode == 'p') return 1; return n; }
@@ -1155,6 +1160,12 @@ void SSL_CTX_free(void *c) { (void)c; }
         await httpcheck(`https://127.0.0.1:${port}/hello`, httpOut,
           { ...process.env, L_TLS_LIB: stubSo, STUBSSL_MODE: 'p' }, 49,
           'httpcheck tls partial write (stub)');
+        // stdenv exports SSL_CERT_FILE in Nix sandboxes; delete it here so
+        // the no-cert-file arm is taken in every environment.
+        const stubNoCertEnv = { ...process.env, L_TLS_LIB: stubSo, STUBSSL_MODE: 'x' };
+        delete stubNoCertEnv.SSL_CERT_FILE;
+        await httpcheck(`https://127.0.0.1:${port}/hello`, httpOut,
+          stubNoCertEnv, 49, 'httpcheck tls stub without SSL_CERT_FILE');
         const httpcheck2Lbc = join(root, 'build', 'httpcheck2.lbc');
         expect(spawnSync(vm, [
           'compile', join(root, 'tests', 'httpcheck2.l'),
