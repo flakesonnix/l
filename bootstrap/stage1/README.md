@@ -1,6 +1,6 @@
 # Stage 1: L-written tools
 
-Stage 0 compiles these tools to **1.10 bytecode** and runs them. The six syntax
+Stage 0 compiles these tools to **1.11 bytecode** and runs them. The six syntax
 drivers turn input into tokens and syntax nodes, not executable programs.
 The [experimental compiler](#executable-slice) takes a different input grammar
 and emits bytecode. Neither path is self-hosted.
@@ -70,7 +70,7 @@ Static typing, eager left-to-right evaluation and the
 [module rules](../../spec/module-system-v0.1.1.md) stay intact. Nix-like syntax
 does not imply lazy or dynamic semantics. These ASTs are provisional in-memory
 contracts, not serialized formats or compatibility promises. Bytecode stays
-**1.10**. Adding enum/struct declarations to the legacy file parser remains
+**1.11**. Adding enum/struct declarations to the legacy file parser remains
 deferred behind replacement work; Stage 0 already supports them.
 
 ## Build and run
@@ -1098,7 +1098,7 @@ the same expression arena:
 Retained string bytes, first-error spans and invalid-node conventions are unchanged.
 `expressions::replacement()` and `parse_type()` are provisional internal migration
 operations. Legacy `begin()`/`parse()` reset to legacy mode. No AST is serialized,
-no standard-library API is added, and IR stays **1.9** while bytecode is **1.10**.
+no standard-library API is added, and IR is **1.10** while bytecode is **1.11**.
 
 `tests/stage1-bindings.mjs` emits independent declaration/header/expression trees
 and checks every field/link, unique reachable IDs, source spans, retained bytes,
@@ -1183,7 +1183,7 @@ gates on the following token before seeking `:`. No input body is executed.
 The experimental compiler from #64 uses private `l.compiler.provisional.*`
 modules in [`provisional/`](provisional/) for the lexer, expression parser and
 module headers. Its compiler drivers do not consume the #63 binding checker's
-ASTs. They parse and check the original `fn`/`let`/`type` input and emit **1.10
+ASTs. They parse and check the original `fn`/`let`/`type` input and emit **1.11
 bytecode** for Stage 0's existing verifier and VM. The host trailer is real:
 `compiler.l` records each host extern (name, result type and parameter types,
 up to 256 hosts, duplicate linked names rejected), lowers it to a wrapper

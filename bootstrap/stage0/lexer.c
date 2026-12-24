@@ -17,7 +17,8 @@ static int keyword(Token token) {
         {"switch", TK_SWITCH}, {"case", TK_CASE}, {"default", TK_DEFAULT},
         {"import", TK_IMPORT}, {"as", TK_AS}, {"pub", TK_PUB}, {"namespace", TK_NAMESPACE}, {"static", TK_STATIC},
         {"using", TK_USING}, {"struct", TK_STRUCT}, {"enum", TK_ENUM}, {"byte", TK_BYTE}, {"string", TK_STRING},
-        {"extern", TK_EXTERN}, {"let", TK_LET}, {"in", TK_IN}, {"var", TK_VAR}, {"then", TK_THEN}
+        {"extern", TK_EXTERN}, {"let", TK_LET}, {"in", TK_IN}, {"var", TK_VAR}, {"then", TK_THEN},
+        {"spawn", TK_SPAWN}, {"yield", TK_YIELD}, {"join", TK_JOIN}
     };
     for (size_t i = 0; i < sizeof(keywords) / sizeof(*keywords); ++i)
         if (strlen(keywords[i].name) == token.length &&
