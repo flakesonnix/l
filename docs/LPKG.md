@@ -31,6 +31,23 @@ saving an artifact. `build` prints the path to `target/<name>.lbc`. `run`
 forwards standard streams and returns the program status, including 70 for
 a VM trap. Usage errors exit 64; compile and package errors exit 65.
 
+## Invoking via `l pkg`
+
+`l pkg [lpkg-args...]` execs the `lpkg` sitting beside the `l` binary:
+`l` resolves `/proc/self/exe`, swaps the final component for `lpkg`
+and `execv`s it with the remaining arguments forwarded unchanged (no
+PATH or working-directory lookup). The process is replaced, so streams
+and exit status pass through: 0 on success, 64 for `lpkg` usage
+errors, 65 for its compile/package errors. If `l` cannot locate itself
+or the sibling `lpkg` cannot be executed, `l` exits 74 and `lpkg`
+never runs.
+
+This needs both binaries side by side: in a checkout, `make lpkg`
+puts `build/lpkg` beside `build/l`; the Nix `#lpkg` package installs
+`bin/l` and `bin/lpkg` together. A compiler-only install (bare `make`,
+or the Nix compiler package's lone `bin/l`) has no sibling, so
+`l pkg …` exits 74 there. Standalone `lpkg` on `PATH` is unchanged.
+
 ## Nix toolchain
 
 `nix build .#lpkg` installs `l` and `lpkg` in `result/bin/`. The package

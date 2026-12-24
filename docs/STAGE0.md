@@ -156,10 +156,49 @@ See [static_buffers.l](../examples/static_buffers.l) for shared byte storage.
 
 ## Extern declarations
 
-`pub extern Result name(parameters);` is accepted only at module scope in
-`std.io`, with one of the four [exact intrinsic signatures](../README.md#standard-stream-io).
+`pub extern Result name(parameters);` is accepted only at module scope, not
+in a namespace, and must be `pub`. In `std.io` it must match one of the four
+[exact intrinsic signatures](../README.md#standard-stream-io), which are
+unchanged. Any other `pub` extern is a general host call: parameters and
+result may be scalar (`int`, `bool`, `byte`, enum, `string`) or struct
+values. String parameters/results are transferred as opaque cells;
+embedder helpers `string_view` (borrowed bytes during the call),
+`copy_string` (owned copy into caller storage), and `intern_string`
+(copied, VM-owned bytes) handle them — see
+[Host calls](BYTECODE.md#host-calls). Its host name is the linked
+name (`pkg::module::name`), and a duplicate host name in one program is
+rejected at compile time and by the bytecode verifier. Host `string`
+results are type-checked before use (with `bool`/`byte`/enum and struct
+fields), and dynamic string cells carry an execution epoch, so a cell
+from another execution is invalid. The CLI (`l run`) binds the
+`std.fs` (13), `std.env` (3), `std.hash` (4), `std.http` (1) and
+`std.strings` (1) hosts — 22 total — all typed (see
+[MODES](MODES.md)); calling any other host there
+traps (70, "unbound host function"). The `std.fs` set includes
+`fs_read_at` (positioned read: up to `count` bytes at `offset`), and
+`std.strings` provides `str_slice` (bytes `[start, start+length)` of a
+string, `""` when out of bounds) — the language itself still has no
+slice syntax or operation (see Strings above).
+
+Embedders bind the plain, name-only `l_bind_host` (unchecked: the host
+must check `arg_cells` and resolve string cells itself) or the typed
+`l_bind_host_typed`, which also records the expected result and
+parameter types; at execution start, before the entry function runs,
+a typed binding whose signature disagrees with the program's host
+table traps (70, "host binding signature mismatch"), while plain
+bindings stay unchecked by design. For string parameters,
+`string_view` yields borrowed bytes valid only during the call
+(`-1` for an invalid cell or `NULL` out-pointers), whereas
+`copy_string(call, cell, dst, cap)` copies the bytes into
+caller-owned storage (returning the byte count, or `-1` for an invalid
+cell, a `NULL` destination, or a too-small buffer), which the host may
+retain after the call; `intern_string` copies into a per-execution
+preallocated arena with no allocation during interning, so its
+failures are the `UINT32_MAX` sentinel only (see
+[Host calls](BYTECODE.md#host-calls)).
+
 Transparent scalar aliases are resolved first; parameter names and `const`
 do not affect the signature. Private, namespaced, unknown or incorrectly
 typed externs fail even when unused. A matching name without `extern`
-is an ordinary function. Intrinsics are not constant expressions. They use
-normal argument order and call and instruction budgets. This is not an FFI.
+is an ordinary function. Externs are not constant expressions. They use
+normal argument order and call and instruction budgets.

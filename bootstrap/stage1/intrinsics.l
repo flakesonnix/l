@@ -14,6 +14,13 @@ const int write_error = 36;
 
 pub struct Signature { int opcode; int result; int parameter; };
 
+// Classification only; type resolution for host signatures lives in the
+// compiler (types::annotation), which has the symbol state this module lacks.
+pub const int Invalid = 0;
+pub const int Intrinsic = 1;
+pub const int Host = 2;
+pub struct Classification { int kind; int opcode; };
+
 bool spelling(int start, int length, string expected) {
     if (length != expected.length) return false;
     for (int i = 0; i < length; i++) {
@@ -49,4 +56,17 @@ pub Signature signature(units::Node declaration) {
         if (spelling(start, length, "write_error")) return Signature{write_error, scalar::Void, scalar::String};
     }
     return invalid;
+}
+
+// An exact std.io signature stays an intrinsic and never falls through to
+// the host path. Any other public extern is a host candidate; a non-public
+// extern is invalid. Shape errors decidable here are only these.
+pub Classification classify(units::Node declaration, bool standard_io) {
+    if (standard_io) {
+        Signature exact = signature(declaration);
+        if (exact.opcode == 0) return Classification{Invalid, 0};
+        return Classification{Intrinsic, exact.opcode};
+    }
+    if (!declaration.exported) return Classification{Invalid, 0};
+    return Classification{Host, 0};
 }

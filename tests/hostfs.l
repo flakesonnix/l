@@ -1,0 +1,3 @@
+module app.hostfs;
+import std.fs as fs;
+int main() { int h = fs::fs_open("build/hostfs-test.txt"); if (h < 1) return 1; if (fs::fs_write_string(h, "hello") != 0) return 2; fs::fs_close(h); h = fs::fs_open("build/hostfs-test.txt"); if (h < 1) return 1; if (fs::fs_read_byte(h) != 104) return 3; if (fs::fs_read_byte(h) != 101) return 3; if (fs::fs_read_byte(h) != 108) return 3; if (fs::fs_read_byte(h) != 108) return 3; if (fs::fs_read_byte(h) != 111) return 3; if (fs::fs_read_byte(h) != -1) return 4; fs::fs_close(h); if (fs::fs_exists("build/hostfs-test.txt") != 1) return 5; if (fs::fs_exists("build/hostfs-test.txt.missing") == 1) return 6; return 42; }

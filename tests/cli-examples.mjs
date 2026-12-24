@@ -26,7 +26,7 @@ function succeed(result, label) {
 
 function lpkgCommand(pkg, args, input, label) {
   return succeed(
-    runProcess(process.execPath, [lpkg, ...args], { cwd: pkg, input }),
+    runProcess(lpkg, args, { cwd: pkg, input }),
     label ?? `lpkg ${args.join(' ')}`,
   );
 }

@@ -1,0 +1,20 @@
+// DRAFT -- no .lbuild evaluator exists yet.
+//
+// Nothing reads this file today: `l` rejects the build mode for every
+// verb, and `lpkg build` takes no build-description file. This record
+// is plain literal data in the data.mjs subset syntax (see
+// bootstrap/lpkg/data.mjs) showing the fields a future build
+// description might carry.
+//
+// Field notes:
+//   target  Package name; today `lpkg build` names its artifact after
+//           lpkg.l `name`.
+//   entry   Entry module; today `lpkg build` defaults to <prefix>.main
+//           (here app.main) unless --entry is given.
+//   output  Proposed explicit output path. Today `lpkg build`
+//           hardcodes target/<name>.lbc; there is no output field.
+{
+  target = "native-package";
+  entry = "app.main";
+  output = "target/native-package.lbc";
+}

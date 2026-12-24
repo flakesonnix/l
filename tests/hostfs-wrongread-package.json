@@ -1,0 +1,1 @@
+{"version":1,"package":"hostfs","module_roots":[{"package":"hostfs","prefix":"app","path":"."},{"package":"stdlib","prefix":"std","path":"hostfs-wrongread"}],"dependencies":[{"from":"hostfs","to":"stdlib"}]}

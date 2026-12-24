@@ -34,10 +34,11 @@ const usage = `Usage: lpkg new DIRECTORY [--lib]
        lpkg add DIRECTORY [--offline]
        lpkg add --git HTTPS_URL --rev COMMIT [--offline]
        lpkg lock [--offline]
+       lpkg tree [--offline]
        lpkg fetch [--locked] [--offline]
        lpkg check|build|run [--entry MODULE] [--locked] [--offline]
 
-Run add, lock, fetch, check, build or run from inside a package.`;
+Run add, lock, tree, fetch, check, build or run from inside a package.`;
 
 function fail(message) { throw new Error(message); }
 function localPath(value) {
@@ -69,6 +70,9 @@ function readPackage(dir) {
       !localPath(manifest.source) || !Array.isArray(manifest.dependencies) ||
       manifest.dependencies.length > maxEdges) {
     fail(`expected a version 1 package manifest: ${path}`);
+  }
+  if (!/^[A-Za-z_][A-Za-z_0-9-]*$/.test(manifest.name)) {
+    fail(`invalid package name in ${path}: ${manifest.name}`);
   }
   const dependencies = manifest.dependencies.map(dep => {
     if (localPath(dep)) return dep;
@@ -184,8 +188,8 @@ function snapshot(project, selection, gitSource, recordLock, expected) {
   return { input: Buffer.concat([u16(queue.length), ...payload]), packages };
 }
 
-function resolvePackages(project, config, gitSource, { expected = null, createLock = false } = {}) {
-  const { input, packages } = snapshot(project, config, gitSource, createLock || expected !== null, expected);
+function resolvePackages(project, config, gitSource, { expected = null, createLock = false, captureGraph = false } = {}) {
+  const { input, packages } = snapshot(project, config, gitSource, captureGraph || createLock || expected !== null, expected);
   const result = launch(vm, ['run', resolver], { input, stdio: ['pipe', 'pipe', 'inherit'] });
   if (result.status !== 0 || !packages.length) return result;
 
@@ -196,7 +200,25 @@ function resolvePackages(project, config, gitSource, { expected = null, createLo
   }) };
   if (expected) verifyLock(expected, graph);
   if (createLock) writeLock(project, graph);
-  return result;
+  return captureGraph ? { ...result, graph } : result;
+}
+
+// Print the resolved graph in declared dependency order. Diamond
+// dependencies are printed once per edge.
+function printTree(graph) {
+  const byName = new Map(graph.packages.map(pkg => [pkg.name, pkg]));
+  const rootPkg = byName.get(graph.root);
+  if (!rootPkg) fail(`unknown root package: ${graph.root}`);
+  const lines = [rootPkg.name];
+  const visit = (name, depth) => {
+    const pkg = byName.get(name);
+    if (!pkg) fail(`unknown package dependency: ${name}`);
+    const summary = pkg.origin.git ? `git ${pkg.origin.rev.slice(0, 7)}` : pkg.origin.path;
+    lines.push(`${'  '.repeat(depth)}${pkg.name} (${summary})`);
+    for (const dep of pkg.dependencies) visit(dep.package, depth + 1);
+  };
+  for (const dep of rootPkg.dependencies) visit(dep.package, 1);
+  console.log(lines.join('\n'));
 }
 
 function scaffold(path, library) {
@@ -289,7 +311,7 @@ function main() {
   if (command === 'new') valid = paths.length === 1 && !entryOption && !gitOption && !values.offline && !values.locked;
   if (command === 'add') valid = !entryOption && !values.lib && !values.locked &&
     (gitOption ? paths.length === 0 && Boolean(values.git && values.rev) : paths.length === 1);
-  if (command === 'lock') valid = paths.length === 0 && !entryOption && !gitOption && !values.lib && !values.locked;
+  if (command === 'lock' || command === 'tree') valid = paths.length === 0 && !entryOption && !gitOption && !values.lib && !values.locked;
   if (command === 'fetch') valid = paths.length === 0 && !entryOption && !gitOption && !values.lib;
   if (['check', 'build', 'run'].includes(command)) valid = paths.length === 0 && !gitOption && !values.lib;
   if (!valid) {
@@ -304,9 +326,14 @@ function main() {
     const gitSource = gitSources(project, workspace, values.offline);
     if (command === 'add') return add(project, config, requested, gitSource);
     const createLock = command === 'lock';
-    const expected = createLock ? null : readLock(project, values.locked);
-    const resolved = resolvePackages(project, config, gitSource, { expected, createLock });
+    const isTree = command === 'tree';
+    const expected = createLock || isTree ? null : readLock(project, values.locked);
+    const resolved = resolvePackages(project, config, gitSource, { expected, createLock, captureGraph: isTree });
     if (resolved.status !== 0 || command === 'fetch' || createLock) return resolved.status;
+    if (isTree) {
+      printTree(resolved.graph);
+      return 0;
+    }
     return build(project, config, command, values.entry ?? `${config.prefix}.main`, workspace, resolved);
   });
 }

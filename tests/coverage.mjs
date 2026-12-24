@@ -15,10 +15,12 @@ const invoke = (command, args, options = {}) => execFileSync(command, args, { cw
 const sources = readdirSync(resolve(root, 'bootstrap/stage0')).filter(name => name.endsWith('.c')).sort();
 const objects = sources.map(name => resolve(directory, name.replace(/\.c$/, '.o')));
 for (let i = 0; i < sources.length; ++i) {
-  invoke(cc, ['-std=c11', '-O0', '-g', '--coverage', '-Wall', '-Wextra', '-Wpedantic', '-Werror',
-    ...(sources[i] === 'main.c' ? ['-Dmain=l_entry'] : []), '-c', `bootstrap/stage0/${sources[i]}`, '-o', objects[i]]);
+  invoke(cc, ['-std=c11', '-O0', '-g', '--coverage', '-DL_COVERAGE', '-Wall', '-Wextra', '-Wpedantic', '-Werror',
+    ...(sources[i] === 'main.c' ? ['-Dmain=l_entry'] : []), '-c', resolve(root, `bootstrap/stage0/${sources[i]}`), '-o', objects[i]]);
 }
 invoke(cc, ['--coverage', ...objects, 'tests/entry.c', '-o', resolve(directory, 'l')]);
+invoke(resolve(directory, 'l'), ['compile', resolve(root, 'bootstrap/lpkg/lnix.l'), '--manifest', resolve(root, 'bootstrap/lpkg/package.json'), '-o', resolve(directory, 'lnix.lbc')]);
+invoke(resolve(directory, 'l'), ['compile', resolve(root, 'bootstrap/lpkg/local.l'), '--manifest', resolve(root, 'bootstrap/lpkg/local-package.json'), '-o', resolve(directory, 'lpkg-native.lbc')]);
 invoke('sh', ['tests/run.sh', resolve(directory, 'l')]);
 invoke('node', ['tests/modules.mjs', resolve(directory, 'l')]);
 invoke('node', ['tests/replacement.mjs', resolve(directory, 'l')]);
@@ -33,12 +35,16 @@ invoke('node', ['tests/stage1-project.mjs', resolve(directory, 'l')]);
 for (const name of ['unit-lexer', 'unit-expressions', 'unit-statements', 'unit-modules', 'unit-executable']) {
   invoke('node', [`tests/${name}.mjs`, resolve(directory, 'l')]);
 }
+invoke('node', ['tests/modes.mjs', resolve(directory, 'l')]);
+invoke('node', ['tests/lnix.mjs', resolve(directory, 'l')]);
+invoke('node', ['tests/lpkg-semver.mjs', resolve(directory, 'l')]);
+invoke('node', ['tests/lpkg-local.mjs', resolve(directory, 'l')]);
 invoke(cc, ['-std=c11', '--coverage', ...objects, 'tests/frontend.c', '-o', resolve(directory, 'frontend-test')]);
 invoke(resolve(directory, 'frontend-test'), []);
-for (const name of ['faults', 'verifier', 'observer', 'fuzz']) {
+for (const name of ['faults', 'verifier', 'observer', 'hostcall', 'hostfs', 'fuzz']) {
   if (!existsSync(resolve(root, `tests/${name}.c`))) continue;
   invoke(cc, ['-std=c11', '-Wall', '-Wextra', '-Wpedantic', '-Werror', '--coverage', ...objects,
-    `tests/${name}.c`, ...(name === 'faults' ? ['-Wl,--wrap=calloc,--wrap=fopen,--wrap=fread,--wrap=ferror,--wrap=fclose,--wrap=stat'] : []),
+    `tests/${name}.c`, ...(name === 'faults' ? ['-Wl,--wrap=calloc,--wrap=fopen,--wrap=fread,--wrap=ferror,--wrap=fclose,--wrap=stat,--wrap=readlink,--wrap=tmpfile,--wrap=fwrite,--wrap=fork,--wrap=pipe,--wrap=waitpid'] : []),
     '-o', resolve(directory, `${name}-test`)]);
   invoke(resolve(directory, `${name}-test`), []);
 }

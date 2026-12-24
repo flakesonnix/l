@@ -34,7 +34,7 @@ function program(body, expected = 42, files = {}, trap) {
   assert.equal(source(f).stderr, '', 'checking must neither execute nor warn');
   source(f, 0, 'compile', ['-o', output]);
   const bytes = readFileSync(output);
-  assert.deepEqual([...bytes.subarray(0, 8)], [76, 66, 67, 0, 1, 0, 9, 0]);
+  assert.deepEqual([...bytes.subarray(0, 8)], [76, 66, 67, 0, 1, 0, 10, 0]);
   command(0, ['check', output]); // Deserialization invokes the existing verifier.
   for (let attempt = 0; attempt < 2; ++attempt) {
     for (const result of [source(f, expected, 'run'), command(expected, ['run', output])]) {
@@ -1749,4 +1749,4 @@ command(0, ['compile', functionExample, '--manifest', manifest, '-o', functionOu
 command(0, ['check', functionOutput]);
 command(42, ['run', functionOutput]);
 assert.match(command(65, ['check', example]).stderr, /requires an explicit --manifest/);
-console.log(`replacement execution: ${fixtures} fixtures, ${commands} CLI checks passed (bytecode 1.9)`);
+console.log(`replacement execution: ${fixtures} fixtures, ${commands} CLI checks passed (bytecode 1.10)`);

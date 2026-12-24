@@ -289,12 +289,23 @@ try {
     ['pub extern int read_byte();pub extern int read_byte();', /duplicate function/],
     ['pub extern void write_byte(byte b[1]);', /arrays are not supported as parameters/],
   ]) rejected({ ...ioFiles('import std.io;int main(){return 0;}'), 'std/io.l': `module std.io;${declaration}` }, message);
-  rejected({ 'app/main.l': 'module app.main;pub extern int read_byte();int main(){return 0;}' }, /only supported in module std.io/);
-  for (const declaration of ['pub extern int main();', 'extern pub int read_byte();',
+  const hostReadByte = program(ga('pub extern int read_byte();int main(){return read_byte();}'), 70);
+  assert.match(source(hostReadByte, 70, 'run').stderr, /unbound host function/);
+  const hostMain = program({ 'app/main.l': 'module app.main;pub extern int main();' }, 70);
+  assert.match(source(hostMain, 70, 'run').stderr, /unbound host function/);
+  for (const declaration of ['extern pub int read_byte();',
     'extern static int n=0;', 'extern const int n=0;', 'extern int n;',
     'int main(){extern int read_byte();return 0;}', 'int extern(){return 0;}']) {
     rejected({ 'app/main.l': `module app.main;${declaration}` }, /error:/);
   }
+  const hostLen = program({ 'app/main.l': 'module app.main;import app.bad;int main(){return app::bad::host_len("hi");}',
+    'app/bad.l': 'module app.bad;pub extern int host_len(string s);' }, 70);
+  assert.match(source(hostLen, 70, 'run').stderr, /unbound host function/);
+  const hostName = program({ 'app/main.l': 'module app.main;import app.bad;int main(){return app::bad::host_name().length;}',
+    'app/bad.l': 'module app.bad;pub extern string host_name();' }, 70);
+  assert.match(source(hostName, 70, 'run').stderr, /unbound host function/);
+  rejected(ga('pub extern int host_f(int a);pub extern int host_f(int a,int b);int main(){return host_f(1);}'),
+    /duplicate host function name/);
   for (const stream of [1, 2]) {
     const name = stream === 1 ? 'write_string' : 'write_error';
     const f = fixture(ioFiles(`import std.io;int main(){for(int n=0;n<256;n++)std::io::${name}("${'x'.repeat(1024)}");return 0;}`));
@@ -655,7 +666,7 @@ try {
   ]) program(stringFiles(`${imports}const int n=${first}.length;int main(){${type} s=${first};if(n==3&&int(s[1])==0&&int(s[2])==255)return 42;return 1;}`));
   const stringInspection = program(stringFiles('import std.text::{P,swap,current};int main(){P p=P{swap("*"),42};if(p.text.length==3&&current=="*")return int(current[0]);return 1;}'));
   const stringIR = source(stringInspection, 0, 'inspect').stdout;
-  assert.match(stringIR, /LIR 1\.9; bytecode 1\.9/); assert.match(stringIR, /string\.length/); assert.match(stringIR, /string\.index/);
+  assert.match(stringIR, /LIR 1\.9; bytecode 1\.10/); assert.match(stringIR, /string\.length/); assert.match(stringIR, /string\.index/);
   assert.match(stringIR, /string k0 length=3 hex=4100ff/); assert.match(stringIR, /field 0 text: string/);
   assert.equal(readFileSync(resolve(stringInspection.directory, 'program.lbc')).readUInt32LE(28), 2);
   const octets = literal(Array.from({ length: 256 }, (_, n) => n));
@@ -825,7 +836,7 @@ try {
   ]) program(byteFiles(`${imports}int main(){${type} b=${first};return int(b)+1;}`));
   const byteInspection = program(byteFiles('import std.octets::{Packet,swap,current};int main(){Packet p=Packet{swap(byte(42)),true};if(p.value==byte(41))return int(current);return 0;}'));
   const byteIR = source(byteInspection, 0, 'inspect').stdout;
-  assert.match(byteIR, /LIR 1\.9; bytecode 1\.9/); assert.match(byteIR, /byte\.checked/); assert.match(byteIR, /byte\.to_int/);
+  assert.match(byteIR, /LIR 1\.9; bytecode 1\.10/); assert.match(byteIR, /byte\.checked/); assert.match(byteIR, /byte\.to_int/);
   assert.match(byteIR, /field 0 value: byte/); assert.match(byteIR, /global g0 .*current: byte initial=41/);
   const allBytes = Array.from({ length: 256 }, (_, n) => `case byte(${n}):return ${n};`).join('');
   byteProgram(`int read(byte b){switch(b){${allBytes}default:return -1;}}int main(){for(int n=0;n<256;n++){byte b=byte(n);if(int(b)!=n||read(b)!=n)return 1;}return 42;}`);
@@ -2230,7 +2241,7 @@ try {
   source(staticMoved, 0, 'compile', ['-o', staticOutput], { cwd: '/' });
   assert.deepEqual(readFileSync(resolve(staticOriginal.directory, 'program.lbc')), readFileSync(staticOutput));
   const staticIR = source(staticOriginal, 0, 'inspect').stdout;
-  assert.match(staticIR, /LIR 1\.9; bytecode 1\.9/);
+  assert.match(staticIR, /LIR 1\.9; bytecode 1\.10/);
   assert.match(staticIR, /global g\d+ stdlib::std::state::hidden: int initial=40/);
   assert.match(staticIR, /global g\d+ stdlib::std::state::flags::active: bool initial=1/);
   assert.match(staticIR, /global\.load/); assert.match(staticIR, /global\.store/);

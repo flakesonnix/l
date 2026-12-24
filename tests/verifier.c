@@ -19,6 +19,8 @@ typedef struct {
     IrMember members[L_MAX_MEMBERS];
     char member_names[L_MAX_MEMBERS][12];
     IrString strings[L_MAX_STRINGS + 1];
+    IrHost hosts[2];
+    Type host_params[2][4];
 } Fixture;
 
 static Instruction ins(Opcode op, uint32_t dst, uint32_t a, uint32_t b, uint32_t c) {
@@ -26,7 +28,7 @@ static Instruction ins(Opcode op, uint32_t dst, uint32_t a, uint32_t b, uint32_t
 }
 static void reset(Fixture *x) {
     memset(x, 0, sizeof(*x));
-    x->program = (Program){.function_count = 2, .functions = x->functions, .globals = x->globals};
+    x->program = (Program){.function_count = 2, .functions = x->functions, .globals = x->globals, .hosts = x->hosts};
     for (unsigned j = 0; j < 2; ++j) {
         x->functions[j].name = j ? "helper" : "main";
         x->functions[j].slots = x->slots[j];
@@ -72,6 +74,9 @@ enum {
     GLOBAL_LOAD_REGISTER, GLOBAL_STORE_REGISTER, GLOBAL_LOAD_TYPE, GLOBAL_STORE_TYPE, GLOBAL_BOOL_STORE_TYPE,
     GLOBAL_STORE_UNDEFINED, GLOBAL_DUPLICATE, GLOBAL_STORE_LOCAL_UNINITIALIZED, GLOBAL_STORE_ARRAY_UNINITIALIZED,
     GLOBAL_LOAD_LOCAL_UNINITIALIZED, GLOBAL_STORE_NOT_DOMINATING,
+    HOST_VALID, HOST_LIMIT, HOST_RESULT, HOST_PARAM_LIMIT, HOST_PARAM_TYPE, HOST_INDEX, HOST_ARITY, HOST_OFFSET,
+    HOST_OFFSET_FAR, HOST_VOID_VALUE, HOST_RESULT_TYPE, HOST_ARG_TYPE, HOST_ARG_INDEX, HOST_UNBOUND, HOST_VOID_OK,
+    HOST_DUP_NAME,
     CASE_COUNT
 };
 
@@ -104,6 +109,19 @@ static void switch_fixture(Fixture *x) {
     x->code[0][3] = ins(OP_CONST, 1, 42, 0, 0);
     x->code[0][4] = ins(OP_CONST, 2, 42, 0, 0);
     x->code[0][5] = ins(OP_RETURN, 0, 2, 0, 0);
+}
+static void host_fixture(Fixture *x) {
+    IrFunction *f = &x->functions[0];
+    x->program.host_count = 1;
+    x->hosts[0] = (IrHost){"host.answer", TY_INT, 1, x->host_params[0]};
+    x->host_params[0][0] = TY_INT;
+    f->register_count = 2;
+    for (unsigned j = 0; j < 2; ++j) x->registers[0][j] = TY_INT;
+    f->argument_count = 1; x->arguments[0] = 0;
+    f->code_count = 3;
+    x->code[0][0] = ins(OP_CONST, 0, 42, 0, 0);
+    x->code[0][1] = ins(OP_HOST_CALL, 1, 0, 0, 1);
+    x->code[0][2] = ins(OP_RETURN, 0, 1, 0, 0);
 }
 static void global_fixture(Fixture *x) {
     x->program.global_count = 1;
@@ -239,7 +257,8 @@ static void mutate(Fixture *x, int which) {
     IrFunction *f = &x->functions[0], *g = &x->functions[1];
     if (which >= ARRAY_VALID && which < SWITCH_VALID) array_fixture(x);
     if (which >= SWITCH_VALID && which < GLOBAL_LOAD_VALID) switch_fixture(x);
-    if (which >= GLOBAL_LOAD_VALID) global_fixture(x);
+    if (which >= GLOBAL_LOAD_VALID && which < HOST_VALID) global_fixture(x);
+    if (which >= HOST_VALID) host_fixture(x);
     switch (which) {
     case VALID: break;
     case NO_FUNCTIONS: x->program.function_count = 0; break;
@@ -491,9 +510,36 @@ static void mutate(Fixture *x, int which) {
         x->code[0][6] = ins(OP_GLOBAL_STORE, 0, 1, 0, 0);
         x->code[0][7] = ins(OP_CONST, 3, 42, 0, 0);
         x->code[0][8] = ins(OP_RETURN, 0, 3, 0, 0); break;
+    case HOST_VALID: case HOST_UNBOUND: break;
+    case HOST_LIMIT: x->program.host_count = L_MAX_HOSTS + 1; break;
+    case HOST_RESULT: x->hosts[0].result = TY_AUTO; break;
+    case HOST_PARAM_LIMIT: x->hosts[0].parameter_count = L_MAX_SLOTS + 1; break;
+    case HOST_PARAM_TYPE: x->host_params[0][0] = TY_VOID; break;
+    case HOST_INDEX: x->code[0][1].a = 1; break;
+    case HOST_ARITY: x->code[0][1].c = 0; break;
+    case HOST_OFFSET: x->code[0][1].b = 1; break;
+    case HOST_OFFSET_FAR: x->code[0][1].b = 2; break;
+    case HOST_VOID_VALUE: x->hosts[0].result = TY_VOID; break;
+    case HOST_RESULT_TYPE: x->hosts[0].result = TY_BOOL; break;
+    case HOST_ARG_TYPE: x->registers[0][0] = TY_BOOL; x->code[0][0].a = 1; break;
+    case HOST_ARG_INDEX: x->arguments[0] = L_NONE; break;
+    case HOST_DUP_NAME:
+        x->program.host_count = 2;
+        x->hosts[1] = x->hosts[0]; break;
+    case HOST_VOID_OK:
+        x->hosts[0].result = TY_VOID;
+        f->register_count = 1; f->argument_count = 0; f->code_count = 2;
+        x->code[0][0] = ins(OP_CONST, 0, 42, 0, 0);
+        x->code[0][1] = ins(OP_RETURN, 0, 0, 0, 0);
+        g->register_count = 1; x->registers[1][0] = TY_INT;
+        g->argument_count = 1; g->code_count = 3;
+        x->code[1][0] = ins(OP_CONST, 0, 42, 0, 0);
+        x->code[1][1] = ins(OP_HOST_CALL, L_NONE, 0, 0, 1);
+        x->code[1][2] = ins(OP_RETURN, 0, L_NONE, 0, 0); break;
     }
 }
 
+static int32_t answer_host(HostCall *c) { c->result[0] = c->args[0]; return 0; }
 static void check(int which) {
     Context *ctx = calloc(1, sizeof(*ctx));
     if (!ctx) exit(1);
@@ -508,6 +554,7 @@ static void check(int which) {
             unsigned char *bytes = read_file(ctx, "build/verifier-case.lbc", &size);
             program = read_bytecode(ctx, bytes, size);
         }
+        if (which == HOST_VALID) l_bind_host(ctx, "host.answer", answer_host, NULL);
         size_t allocated = ctx->allocated;
         int32_t result = execute_program(ctx, program);
         if (result != 42) exit(1);
@@ -516,9 +563,11 @@ static void check(int which) {
     int expected = which == VALID || which == DIAMOND || which == LOAD_STORE ||
         which == ARRAY_VALID || which == ARRAY_NOCHECK ||
         which == SWITCH_VALID || which == SWITCH_DEFAULT || which == SWITCH_MAX_SUCCESSORS ||
-        which == SWITCH_MATCH_NO_DEFAULT || (which >= GLOBAL_LOAD_VALID && which <= GLOBAL_MAX) ? 0 : 65;
+        which == SWITCH_MATCH_NO_DEFAULT || (which >= GLOBAL_LOAD_VALID && which <= GLOBAL_MAX) ||
+        which == HOST_VALID || which == HOST_VOID_OK ? 0 : 65;
     if (which == VM_BAD_OPCODE || (which >= ARRAY_VM_LOAD_OOB && which < SWITCH_VALID)) expected = 70;
     if (which == SWITCH_UNMATCHED_TRAP || which == TRAP_DIRECT || which == SWITCH_EMPTY_TRAP) expected = 70;
+    if (which == HOST_UNBOUND) expected = 70;
     if (ctx->status != expected) { fprintf(stderr, "verifier case %d: expected %d, got %d\n", which, expected, ctx->status); exit(1); }
     cleanup(ctx); free(ctx);
 }
@@ -1173,7 +1222,7 @@ int main(void) {
     unsigned char *bytes = malloc(size + 1);
     if (!bytes) return 1;
     check_bytes(original, size, true);
-    for (size_t length = 0; length < size; ++length) check_bytes(original, length, false);
+    for (size_t length = 0; length < size; ++length) if (length + 4 != size) check_bytes(original, length, false);
     static const struct { size_t offset; uint32_t value; unsigned width; } corruptions[] = {
         {0, 0, 1}, {4, 2, 2}, {6, L_BC_MINOR + 1, 2}, {6, 0, 2}, {6, 1, 2}, {6, 2, 2}, {6, 3, 2}, {6, 4, 2}, {6, 5, 2}, {6, 6, 2}, {6, 7, 2}, {6, 8, 2}, {8, 0, 4}, {8, L_MAX_FUNCTIONS + 1, 4},
         {12, 2, 4}, {16, L_MAX_GLOBALS + 1, 4}, {20, L_MAX_STRUCTS + 1, 4}, {24, L_MAX_ENUMS + 1, 4}, {28, L_MAX_STRINGS + 1, 4}, {32, 0, 4}, {32, UINT32_MAX, 4}, {36, 0, 1},

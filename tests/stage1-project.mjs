@@ -64,7 +64,7 @@ function pair(name, modules, {
     assert.match(stage0.stderr.toString(), reference, name);
   } else {
     assert.equal(stage1.stderr.length, 0, name);
-    assert.equal(stage1.stdout.subarray(0, 8).toString('hex'), '4c42430001000900', name);
+    assert.equal(stage1.stdout.subarray(0, 8).toString('hex'), '4c42430001000a00', name);
     const bytecode = resolve(stage1Folder, 'program.lbc');
     writeFileSync(bytecode, stage1.stdout);
     assert.equal(run(vm, ['check', bytecode], 0).stderr.length, 0, name);
@@ -713,13 +713,30 @@ pair('stream-read-is-not-constant', {
 pair('stream-import-is-not-implicit', {
   'src/main.l': main('', 'std::io::read_byte()'),
 }, { ...ioProject, error: /unknown binding/, reference: /unknown qualified name/ });
+// General host externs lower through the same wrapper + trailer in both
+// compilers; the plain CLI binds no hosts, so a called extern traps 70 in
+// both runners while an uncalled one still emits its trailer entry.
 pair('extern-outside-std-io', {
   'src/main.l': [
     'module app.main;',
-    'pub extern int read_byte(); pub let main = fn(): int => 42;',
-    'pub extern int read_byte(); int main(){return 42;}',
+    'pub extern int host_add(int a, int b); pub let main = fn(): int => host_add(20, 22);',
+    'pub extern int host_add(int a,int b); int main(){return host_add(20,22);}',
   ],
-}, { error: /extern requires a supported public std.io signature/, reference: /extern declarations are only supported in module std\.io/ });
+}, { trap: /unbound host function/ });
+pair('extern-outside-std-io-uncalled', {
+  'src/main.l': [
+    'module app.main;',
+    'pub extern int host_add(int a, int b); pub let main = fn(): int => 42;',
+    'pub extern int host_add(int a,int b); int main(){return 42;}',
+  ],
+});
+pair('extern-must-be-public', {
+  'src/main.l': [
+    'module app.main;',
+    'extern int host_add(int a, int b); pub let main = fn(): int => host_add(20, 22);',
+    'extern int host_add(int a,int b); int main(){return host_add(20,22);}',
+  ],
+}, { error: /extern requires a supported public std\.io signature/, reference: /extern declarations must be public/ });
 for (const declaration of ['extern int read_byte();', 'pub extern string read_byte();',
   'pub extern void write_byte(int value);', 'pub extern void write_string(string a, string b);',
   'pub extern void unsupported(string value);']) {
@@ -731,6 +748,39 @@ for (const declaration of ['extern int read_byte();', 'pub extern string read_by
     roots: [...ownRoots, { package: 'stdlib', prefix: 'std', path: 'dep' }],
     dependencies: ioDependencies, error, reference: /extern declarations must be public|unsupported std.io intrinsic declaration/,
   });
+}
+// Stage1 host trailer names for std.* modules must match the Stage0 linked
+// name (stdlib::std::fs::fs_exists) the CLI bindings register, not a leaf
+// or module-only name, or a bound host call would trap as unbound.
+{
+  projects++;
+  const fsExtern = 'module std.fs;\npub extern int fs_exists(string path);';
+  const fsRoots = [...ownRoots, { package: 'stdlib', prefix: 'std', path: 'dep' }];
+  const qualifierStage1 = resolve(work, 'extern-std-fs-qualifier', 'stage1');
+  const qualifierStage0 = resolve(work, 'extern-std-fs-qualifier', 'stage0');
+  const qualifierStage1Manifest = writeProject(qualifierStage1, {
+    'src/main.l': 'module app.main;\nimport std.fs as fs;\npub let main = fn(): int => fs::fs_exists("x");',
+    'dep/fs.l': fsExtern,
+  }, fsRoots, ioDependencies);
+  const qualifierStage0Manifest = writeProject(qualifierStage0, {
+    'src/main.l': 'module app.main;\nimport std.fs as fs;\nint main(){return fs::fs_exists("x");}',
+    'dep/fs.l': fsExtern,
+  }, fsRoots, ioDependencies);
+  const trailerLine = (inspect) => inspect.stdout.toString().split('\n').find((line) => line.startsWith('host h0 '));
+  const stage1Compiled = run(process.execPath, [adapter, '--vm', vm, '--driver', driver, '--manifest', qualifierStage1Manifest, 'app.main'], 0);
+  assert.equal(stage1Compiled.stderr.length, 0, 'extern-std-fs-qualifier stage1 compile');
+  const stage1Artifact = resolve(qualifierStage1, 'program.lbc');
+  writeFileSync(stage1Artifact, stage1Compiled.stdout);
+  const stage1Inspect = run(vm, ['inspect', stage1Artifact], 0);
+  assert.equal(stage1Inspect.stderr.length, 0, 'extern-std-fs-qualifier stage1 inspect');
+  const stage1Trailer = trailerLine(stage1Inspect);
+  assert.equal(stage1Trailer, 'host h0 stdlib::std::fs::fs_exists -> int (1 parameters)', 'extern-std-fs-qualifier stage1 trailer');
+  const stage0Artifact = resolve(qualifierStage0, 'program.lbc');
+  const stage0Compiled = run(vm, ['compile', resolve(qualifierStage0, 'src/main.l'), '--manifest', qualifierStage0Manifest, '-o', stage0Artifact], 0);
+  assert.equal(stage0Compiled.stderr.length, 0, 'extern-std-fs-qualifier stage0 compile');
+  const stage0Inspect = run(vm, ['inspect', stage0Artifact], 0);
+  assert.equal(stage0Inspect.stderr.length, 0, 'extern-std-fs-qualifier stage0 inspect');
+  assert.equal(trailerLine(stage0Inspect), stage1Trailer, 'extern-std-fs-qualifier trailer mismatch');
 }
 
 function control(name, modern, legacy, options) {

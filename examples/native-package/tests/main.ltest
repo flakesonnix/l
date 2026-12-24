@@ -1,0 +1,23 @@
+// DRAFT -- this file is not executed by any test runner.
+//
+// There is no `l test` verb today: the test mode (.ltest) is a reserved
+// name with no semantics, and `l` rejects it for every verb. Nothing
+// reads this record. It is plain literal data in the data.mjs subset
+// syntax (see bootstrap/lpkg/data.mjs) showing the checks a future
+// test mode might run.
+//
+// The expectation below describes src/main.l behaviour as verified
+// manually today (Stage0 `l run` exits 42 with no output, since the
+// program returns 42 and writes nothing). Re-check it by hand until
+// a runner exists; do not treat the file as a test that has run.
+{
+  entry = "app.main";
+  checks = [
+    {
+      name = "main-returns-42";
+      expect_exit = 42;
+      expect_stdout = "";
+      expect_stderr = "";
+    },
+  ];
+}

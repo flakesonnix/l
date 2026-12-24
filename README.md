@@ -29,7 +29,7 @@ replacement grammar.
 The Nix influence stops at syntax. Evaluation is eager and left to right, types
 are static, and [module resolution](spec/module-system-v0.1.1.md) needs an explicit
 manifest. There is no laziness, dynamic typing or implicit module search.
-IR/bytecode is still **1.9**.
+IR is still **1.9**; bytecode is **1.10**.
 
 There are three paths to keep straight:
 
@@ -67,8 +67,9 @@ aliased or selective imports. See [rot13](examples/cli/rot13/) and
 [wc](examples/cli/wc/) for byte-stream programs using the experimental stdlib.
 Neither compiler driver is self-hosted. The documented 0.1.0 project subset
 is separate from the replacement grammar: incompatible changes to that subset,
-`lpkg.l` or `lpkg.lock` v1, or bytecode 1.9 need a version change and migration
-notes.
+`lpkg.l` or `lpkg.lock` v1, or bytecode 1.10 need a version change and migration
+notes. Bytecode 1.10 is breaking: recompile `.lbc` artifacts from source —
+the loader accepts only the exact bytecode version.
 
 ### First executable replacement subset
 
@@ -88,7 +89,7 @@ tested as `main.l` under a matching root. Nothing searches your working director
 for a package or standard library.
 
 The path is source → C lexer/parser → owned AST → semantic analysis → LIR →
-verified **bytecode 1.9** → VM. The new syntax uses that same compiler and runtime.
+verified **bytecode 1.10** → VM. The new syntax uses that same compiler and runtime.
 It does not connect the L-written parser arenas to the backend, add an AST file
 format, or make the compiler self-hosted.
 
@@ -319,7 +320,7 @@ countdown and returns 42:
 
 The parser translates these forms into the existing function/call AST. An
 expression body becomes an ordinary block containing a return. The analyzer,
-LIR, verifier and VM are unchanged, and bytecode remains **1.9**. Existing C-style
+LIR, verifier and VM are unchanged, and bytecode is **1.10**. Existing C-style
 functions keep their original body grammar and comma-separated calls. A Nix-style
 body calls either kind with Nix application; a C-style body calls either kind
 with `add(20, 22)`. There is no global grammar switch or arity-dependent parsing.
@@ -692,6 +693,7 @@ make
 ./build/l compile examples/answer.l --manifest examples/package.json -o build/answer.lbc
 ./build/l run build/answer.lbc                   # Exit code 42
 ./build/l inspect build/answer.lbc
+./build/l pkg --version                    # Sibling lpkg; needs `make lpkg`
 ./build/l run examples/modules.l --manifest examples/package.json
 ./build/l run examples/constants.l --manifest examples/package.json
 ./build/l run examples/static_demo.l --manifest examples/package.json
@@ -708,6 +710,10 @@ make fuzz                                      # Deterministic mutation/model te
 make sanitize
 make coverage                                  # Requires GCC/gcov and Node.js 22+
 ```
+
+Source verbs also accept a post-verb `--mode MODE` (for example
+`--mode l`); see [Modes](docs/MODES.md) for the mode registry,
+precedence and `l pkg` dispatch.
 
 ## L-written frontend slices
 
@@ -766,7 +772,7 @@ the parser does not allocate or initialize the input's storage.
 **100% coverage gate still measures Stage 0 C code**, not L-source coverage. These
 legacy parser slices do not implement compilation. The replacement driver remains
 syntax-only too, even though Stage 0 now executes the bounded subset described
-above; artifacts remain at **1.9**.
+above; artifacts are at **1.10**.
 
 ## Supported subset
 
@@ -798,6 +804,12 @@ broader syntax accepted by Stage 1 is a separate list, not a promise of executio
   and checked indexing returning `byte`, including in compile-time expressions.
 - Explicitly imported `std.io` byte input, byte/string stdout and string stderr,
   backed by four fixed `pub extern` VM intrinsics.
+- `pub extern` beyond `std.io` are general host calls with scalar/struct
+  signatures (including `string` parameters/results), bound by embedders via
+  `l_bind_host`/`l_bind_host_typed`; CLI `l run` binds the 25 `std.*` CLI
+  hosts (fs/env/hash/http/strings/git) and traps (70) on unbound or
+  mismatched hosts. See the
+  [embedding/host section](docs/BYTECODE.md#embedding) of the bytecode reference.
 - Initialized local variables, `const`, lexical scopes and shadowing.
 - Eager/sequential `let/in` with inferred/annotated scalar or nominal record/struct
   bindings and results, lexical shadowing and explicit mutable `var`.
@@ -854,10 +866,14 @@ defined traps without C overflow UB. The VM limits execution to 10 million
 instructions, call depth to 256 and managed working memory to 128 MiB.
 These are seed-profile limits, not general L language limits.
 
-Stage 0 does not implement other primitive types, dynamic strings, file/network
-I/O, nested or array-valued struct fields, pointers/slices, ownership/borrows,
-generics/concepts, dynamic values, GC, classes, effects or native/LLVM output.
-The experimental package manager is a separate tool, not a feature of Stage 0.
+Stage 0 does not implement other primitive types, dynamic strings,
+file/network I/O in the VM core (the CLI binds the `std.fs`/`std.http`/
+`std.git` hosts for `l run`), nested or array-valued struct fields,
+pointers/slices, ownership/borrows, generics/concepts, dynamic values, GC,
+classes, effects or native/LLVM output. The package manager lives in
+`bootstrap/lpkg/local.l`: `l pkg install`/`tree`/name- and `--git`-form
+`add` run natively, other verbs fall back to the Node `lpkg` sibling
+(see [Modes](docs/MODES.md)).
 
 ## Modules and manifests
 
@@ -934,7 +950,7 @@ and type aliases remain module-private.
 Wildcard imports, re-exports, import cycles and executable module initialization
 are rejected. Dependencies do not supply a hidden entry point: imported functions
 named `main` are ordinary functions. Bytecode requires no manifest. Artifact
-version **1.9** rejects older versions, including **1.8**; recompile from source.
+version **1.10** rejects older versions, including **1.9**; recompile from source.
 No new keywords are introduced by static arrays (`extern` remains reserved).
 
 `compile -o` rejects an existing output that aliases the manifest or any source in
@@ -980,8 +996,8 @@ Aliases cannot be called, used as values or used as casts.
 Local aliases, `using namespace`, generic aliases, aliases to `void`/`auto`, and
 array/function aliases are not supported. `using` is now a reserved keyword.
 Aliases disappear before IR lowering and add no runtime objects or bytecode
-metadata. The current IR/bytecode version is **1.9**; the exact-version policy is
-unchanged.
+metadata. The current IR version is **1.9** and the bytecode version is **1.10**;
+the exact-version policy is unchanged.
 
 ### Byte values and conversions
 
@@ -1148,14 +1164,22 @@ read, short-write and flush failures trap with status `70`; already consumed
 input and written output are not rolled back. The CLI ignores `SIGPIPE` where
 available so broken pipes report stream errors rather than terminating by signal.
 
-`pub extern Result name(parameters);` has no L body. Stage 0 accepts it only at
-module scope in `std.io`, with one of these four exact resolved signatures.
-Private, namespaced, unknown or incorrectly typed externs are compilation errors,
-even when unused. Transparent scalar aliases work in signatures; parameter names
-and `const` do not change them. Other declarations retain their ordinary behavior;
-matching an intrinsic name without `extern` does not give a function VM behavior.
-This is not general FFI or a new linker protocol. Intrinsics are impure calls,
-not constant expressions, and obey normal argument order and call/step budgets.
+`pub extern Result name(parameters);` has no L body. In `std.io`, Stage 0
+accepts it only at module scope, with one of these four exact resolved
+signatures; private, namespaced, unknown or incorrectly typed `std.io`
+externs are compilation errors, even when unused. Beyond `std.io`, a public
+module-scope `pub extern` is a general host call with scalar/struct signatures
+(including `string` parameters/results), bound by embedders via
+`l_bind_host`/`l_bind_host_typed` (CLI `l run` binds the 25 `std.*` hosts);
+unbound or mismatched hosts trap (70). See the
+[embedding/host section](docs/BYTECODE.md#embedding). Transparent scalar
+aliases work in signatures; parameter names and `const` do not change them.
+Other declarations retain their ordinary behavior; matching an intrinsic name
+without `extern` does not give a function VM behavior. Host calls resolve
+only against embedder bindings by serialized name/signature — there is no
+general FFI/linker protocol or dynamic symbol lookup. Intrinsics and host
+calls are impure calls, not constant expressions, and obey normal argument
+order and call/step budgets.
 
 The C embedding API retains `execute_program(ctx, program)` for standard streams
 and adds `execute_program_io(ctx, program, input, output, error)` for caller-owned
@@ -1163,7 +1187,7 @@ and adds `execute_program_io(ctx, program, input, output, error)` for caller-own
 valid streams, handles its own signal policy and cleans the execution context
 after traps. Each execution still starts with fresh static cells; I/O side effects
 remain external. No file handles, Unicode text API, formatting, dynamic input
-strings, file opening or general extern functions are exposed to L.
+strings or file opening are exposed to L.
 
 ### VM execution observation
 
@@ -1198,8 +1222,9 @@ up names and serialized source line/column metadata without exposing VM register
 Calls appear as a caller instruction followed by callee instructions; returns
 appear before resuming the caller. Observers can collect instruction/branch
 counters as a foundation for coverage of future L-written compiler code. No trace
-buffer, CLI trace mode or serialized trace format is added, and IR/bytecode stays
-at **1.9**. Observer work does not consume VM steps; callers bound its host memory
+buffer, CLI trace mode or serialized trace format is added, and IR/bytecode stay
+at **1.9**/**1.10** respectively. Observer work does not consume VM steps;
+callers bound its host memory
 and time. Callbacks must return normally and must not mutate the program,
 execution context or execution streams, or reenter the same execution. Normal
 I/O, fresh-static-storage, trap-cleanup and memory-ownership rules are unchanged.
@@ -1380,7 +1405,8 @@ forbidden in these expressions, including in unevaluated operands. String length
 and string indexing are permitted. Labels use the shared switch's
 lexical scope, so a preceding case's local can shadow a module constant.
 Folding emits only existing slot lengths and case-table values; it adds no
-runtime evaluation or additional format changes. Current IR/bytecode is **1.9**.
+runtime evaluation or additional format changes. Current IR is **1.9**; bytecode
+is **1.10**.
 
 ### Mutable static storage
 
@@ -1466,7 +1492,7 @@ verification → bytecode → VM.
 The seed does not materialize separate HIR, Typed IR and MIR representations yet.
 The implemented subset has no ownership model yet.
 
-IR and bytecode are versioned independently, currently both **1.9**.
+IR and bytecode are versioned independently: IR is **1.9**, bytecode is **1.10**.
 Bytecode 1.1 added a 32-bit length per slot (0 for scalars), `bounds_check` and
 `clear`; 1.2 added a per-function `switch` case-entry table and the `switch`/`trap`
 opcodes. Version 1.3 added a global-data table and `global.load`/`global.store`.
@@ -1479,7 +1505,9 @@ Version 1.7 added `string`, a binary string-pool table, `string.length` and
 `string.index`; equality compares string bytes.
 Version 1.8 added four stream opcodes without changing the table/instruction layout.
 Version 1.9 adds a 32-bit global length and indexed `global.load`/`global.store`
-addressing modes; no type or opcode IDs change.
+addressing modes; no type or opcode IDs change. Version 1.10 adds `host.call`
+(`OP_HOST_CALL`) and a serialized host trailer (host count, then per-host name,
+result type and parameter types); IR stays **1.9**.
 The loader accepts only the exact format version; recompile older
 artifacts from source. The verifier checks instruction types, jump targets, unique
 register definitions, dominance, slot initialization, array metadata, addressing
@@ -1517,8 +1545,10 @@ are valid and compare equal even when their indices differ. Loaded tables count
 every entry and its bytes toward the limits, including duplicates.
 Stream reads define an `int` SSA register. Stream writes define no register
 (`dst == L_NONE`) and require a dominating `byte` or `string` source, as appropriate.
-Extern declarations lower to normal callable functions with fixed intrinsic bodies;
-there is no runtime symbol lookup or serialized extern metadata.
+`std.io` extern declarations lower to normal callable functions with fixed
+intrinsic bodies; other externs lower to `host.call` against the serialized
+host trailer, resolved only against embedder bindings — there is no runtime
+symbol lookup.
 The `switch` operands are `a` = selector register, `b` = table offset, `c` = entry
 count and `dst` = fallback PC. A low-level `dst == L_NONE` traps on an unmatched
 value; source switches without `default` instead continue after the switch.
@@ -1530,7 +1560,7 @@ not an ABI-stable text representation.
 It does not execute the input. Output write/flush failures, including broken
 pipes, report file-error status `74`; any output already written is not rolled back.
 
-The 1.9 header is magic (4 bytes), major/minor (2 bytes each), function count,
+The 1.10 header is magic (4 bytes), major/minor (2 bytes each), function count,
 entry function index, global count, struct count, enum count and string count
 (4 bytes each). Global, struct, enum and string counts start at byte offsets
 16, 20, 24 and 28; the complete header is 32 bytes. Struct entries
@@ -1579,8 +1609,8 @@ operation performs its own runtime bounds check.
 `io.write_byte` (34) uses `a` = byte register; `io.write_string` (35) and
 `io.write_error` (36) use `a` = string register. All three writes require
 `dst == L_NONE` and ignore `b`/`c`. Existing type/opcode IDs are preserved.
-**Migration:** recompile all older artifacts, including 1.8. Even scalar-only
-artifacts require the exact 1.9 version header and the new global-entry layout.
+**Migration:** recompile all older artifacts, including 1.9. Even scalar-only
+artifacts require the exact 1.10 version header and host trailer.
 No new keywords are introduced; `extern` and `string` remain reserved.
 
 Artifacts contain no timestamps or absolute source paths. Identical source
@@ -1695,7 +1725,8 @@ types before read, buffered-write or unbuffered-write failures. Its 40 compiled
 and deserialized executions alternate failures and successful retries through
 nested helpers, checking consumed input, retained stdout prefixes, caller-owned error flags,
 execution cleanup, fresh statics and unchanged metadata/serialized bytecode.
-These tests preserve the existing source syntax and IR/bytecode format **1.9**.
+These tests preserve the existing source syntax and IR/bytecode format
+(IR **1.9**, bytecode **1.10**).
 Observer tests compare exact instruction and branch-event order against independent
 loop/call/dispatch models, directly and after serialization. The 132 cases include
 disabled callbacks, NULL data, repeated runs, shared branch destinations,

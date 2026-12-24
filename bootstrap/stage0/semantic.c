@@ -97,17 +97,20 @@ static Intrinsic intrinsic_of(Token name, Type result, const Type *parameters, u
     return IN_NONE;
 }
 static void check_intrinsic(Context *ctx, Function *fn) {
-    /* The VM supplies the only supported extern bodies: the fixed std.io stream intrinsics. */
+    /* The VM supplies the fixed std.io stream intrinsics; other externs are host calls. */
     if (!fn->is_extern) return;
     if (!fn->exported) token_fail(ctx, fn->name, "extern declarations must be public");
     if (fn->scope.length) token_fail(ctx, fn->name, "extern declarations must not be declared in namespaces");
-    if (!token_text(fn->module->name, "std.io"))
-        token_fail(ctx, fn->name, "extern declarations are only supported in module std.io");
     Type parameters[L_MAX_SLOTS]; uint32_t count = 0;
     for (Decl *p = fn->parameters; p; p = p->next) parameters[count++] = p->type;
-    Intrinsic intrinsic = intrinsic_of(fn->name, fn->result, parameters, count);
-    if (intrinsic == IN_NONE) token_fail(ctx, fn->name, "unsupported std.io intrinsic declaration");
-    fn->intrinsic = intrinsic;
+    if (token_text(fn->module->name, "std.io")) {
+        Intrinsic intrinsic = intrinsic_of(fn->name, fn->result, parameters, count);
+        if (intrinsic == IN_NONE) token_fail(ctx, fn->name, "unsupported std.io intrinsic declaration");
+        fn->intrinsic = intrinsic;
+        return;
+    }
+    (void)count;
+    fn->intrinsic = IN_HOST;
 }
 static Function *overload(Semantic *s, Module *module, Token path, const Type *types, uint32_t count) {
     bool found = false, visible = false, inaccessible = false;

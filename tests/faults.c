@@ -1,9 +1,13 @@
+#define _POSIX_C_SOURCE 200809L
 #include "../bootstrap/stage0/l.h"
 
 #include <errno.h>
 #include <stdlib.h>
+#include <signal.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #include "source.h"
 
 /* Linker interposition exercises real error handling without production hooks. */
@@ -13,12 +17,21 @@ size_t __real_fread(void *, size_t, size_t, FILE *);
 int __real_ferror(FILE *);
 int __real_fclose(FILE *);
 int __real_stat(const char *, struct stat *);
+ssize_t __real_readlink(const char *, char *, size_t);
+pid_t __real_fork(void);
+int __real_pipe(int *);
+pid_t __real_waitpid(pid_t, int *, int);
+FILE *__real_tmpfile(void);
+size_t __real_fwrite(const void *, size_t, size_t, FILE *);
 static bool fail_allocation;
 static int fail_read;
 static bool fail_close;
 static unsigned close_skip;
 static const char *fail_stat_path;
 static int fail_stat_error;
+static int fail_readlink;
+static int fail_tmpfile;
+static int fail_fwrite;
 static FILE *io_stream;
 static const char *allocation_path;
 static FILE *allocation_file;
@@ -66,6 +79,36 @@ int __wrap_stat(const char *path, struct stat *info) {
         fail_stat_path = NULL; errno = fail_stat_error; return -1;
     }
     return __real_stat(path, info);
+}
+ssize_t __wrap_readlink(const char *path, char *buf, size_t size) {
+    if (fail_readlink) return -1;
+    return __real_readlink(path, buf, size);
+}
+
+static bool fail_fork;
+pid_t __wrap_fork(void) {
+    if (fail_fork) return -1;
+    return __real_fork();
+}
+static bool fail_pipe;
+static int wait_mode;
+static int wait_eintr_left;
+int __wrap_pipe(int *fds) {
+    if (fail_pipe) { errno = EMFILE; return -1; }
+    return __real_pipe(fds);
+}
+pid_t __wrap_waitpid(pid_t pid, int *status, int options) {
+    if (wait_mode == 2) { errno = ECHILD; return -1; }
+    if (wait_mode == 1 && wait_eintr_left) { --wait_eintr_left; errno = EINTR; return -1; }
+    return __real_waitpid(pid, status, options);
+}
+FILE *__wrap_tmpfile(void) {
+    if (fail_tmpfile) return NULL;
+    return __real_tmpfile();
+}
+size_t __wrap_fwrite(const void *data, size_t size, size_t count, FILE *file) {
+    if (fail_fwrite) return 0;
+    return __real_fwrite(data, size, count, file);
 }
 
 static Ast *frontend(Context *ctx, const char *source) {
@@ -173,7 +216,7 @@ static void read_limit_close(Context *ctx) { fail_close = true; close_skip = 1; 
 
 static void put_file(const char *path, const char *text) {
     FILE *file = fopen(path, "wb");
-    if (!file || fputs(text, file) == EOF || fclose(file)) exit(1);
+    if (!file || fputs(text, file) == EOF || fclose(file)) { fprintf(stderr, "put_file failed: %s\n", path); exit(1); }
 }
 static void same_file(Context *ctx, const char *path, const void *expected, size_t size) {
     size_t length;
@@ -314,6 +357,186 @@ static void protected_output_failure(Context *ctx, const char *path, int error) 
 static void output_stat_failure(Context *ctx) { protected_output_failure(ctx, "build/fault-output.lbc", EACCES); }
 static void manifest_stat_failure(Context *ctx) { protected_output_failure(ctx, "examples/package.json", ENOENT); }
 static void source_stat_failure(Context *ctx) { protected_output_failure(ctx, canonical_path(ctx, "examples/answer.l"), EIO); }
+static void pkg_readlink_failure(Context *ctx) {
+    (void)ctx;
+    fail_readlink = 1;
+    /* ASan's readlink interceptor can bypass --wrap=readlink (observed
+       with gcc-13 on CI: real readlink succeeds and run_pkg falls
+       through to the Node sibling, exit 64). Probe-wrapping first:
+       skip when the wrap is ineffective; the coverage build (no ASan)
+       still exercises the run_pkg readlink-failure branch. */
+    char probe_buf[16];
+    if (readlink("/proc/self/exe", probe_buf, sizeof(probe_buf)) >= 0) {
+        fprintf(stderr, "pkg_readlink_failure: readlink wrap ineffective, skipping\n");
+        fail_readlink = 0;
+        return;
+    }
+    int result = l_main(2, (char *[]){"l", "pkg"});
+    fprintf(stderr, "pkg_readlink_failure: result=%d errno=%d\n", result, errno);
+    if (result != 74) exit(1);
+    fail_readlink = 0;
+}
+static void pkg_native_calloc_failure(Context *ctx) {
+    (void)ctx;
+    fail_allocation = true;
+    int result = l_main(3, (char *[]){"l", "pkg", "install"});
+    fprintf(stderr, "pkg_native_calloc_failure: result=%d\n", result);
+    if (result != 74) exit(1);
+    fail_allocation = false;
+}
+static void pkg_native_exec_failure(Context *ctx) {
+    (void)ctx;
+    char self[4096];
+    ssize_t length = __real_readlink("/proc/self/exe", self, sizeof(self) - 1);
+    if (length <= 0) { fprintf(stderr, "pkg_native_exec_failure: readlink=%zd errno=%d %s\n", length, errno, strerror(errno)); exit(1); }
+    self[length] = '\0';
+    if (unlink(self)) { fprintf(stderr, "pkg_native_exec_failure: unlink %s: %s\n", self, strerror(errno)); exit(1); }
+    int exec_result = l_main(3, (char *[]){"l", "pkg", "install"});
+    if (exec_result != 74) { fprintf(stderr, "pkg_native_exec_failure: result=%d expected 74\n", exec_result); exit(1); }
+}
+static void pkg_fork_failure(Context *ctx) {
+    (void)ctx;
+    fail_fork = true;
+    if (l_main(3, (char *[]){"l", "pkg", "install"}) != 74) exit(1);
+    fail_fork = false;
+}
+static void fault_git_program_dest(const char *dest) {
+    char cwd[4096];
+    if (!getcwd(cwd, sizeof(cwd))) { fprintf(stderr, "fault_git_program_dest: getcwd: %s\n", strerror(errno)); exit(1); }
+    char manifest[8192];
+    if (snprintf(manifest, sizeof(manifest), "{\"version\":1,\"package\":\"test\",\"module_roots\":[{\"package\":\"test\",\"prefix\":\"\",\"path\":\".\"},{\"package\":\"stdlib\",\"prefix\":\"std\",\"path\":\"%s/stdlib\"}],\"dependencies\":[{\"from\":\"test\",\"to\":\"stdlib\"}]}", cwd) >= (int)sizeof(manifest)) exit(1);
+    char source[512];
+    if (snprintf(source, sizeof(source), "module input;import std.git as git;int main(){return git::git_fetch(\"https://example.com/x.git\",\"0123456789abcdef0123456789abcdef01234567\",\"%s\");}", dest) >= (int)sizeof(source)) exit(1);
+    /* Entry .l files must sit at the mapped path for `module input` (build/input.l). */
+    put_file("build/input.l", source);
+    put_file("build/fault-git-package.json", manifest);
+}
+static void fault_git_program(void) { fault_git_program_dest("build/fault-bare"); }
+static void git_pipe_failure(Context *ctx) {
+    (void)ctx;
+    fault_git_program();
+    fail_pipe = true;
+    char *args[] = {"l", "run", "build/input.l", "--manifest", "build/fault-git-package.json"};
+    int result = l_main(5, args);
+    fail_pipe = false;
+    if (result != 255) { fprintf(stderr, "git_pipe_failure: result=%d expected 255\n", result); exit(1); }
+    remove("build/input.l"); remove("build/fault-git-package.json");
+}
+static void git_fork_failure(Context *ctx) {
+    (void)ctx;
+    fault_git_program();
+    fail_fork = true;
+    char *args[] = {"l", "run", "build/input.l", "--manifest", "build/fault-git-package.json"};
+    int result = l_main(5, args);
+    fail_fork = false;
+    if (result != 255) { fprintf(stderr, "git_fork_failure: result=%d expected 255\n", result); exit(1); }
+    remove("build/input.l"); remove("build/fault-git-package.json");
+}
+static void git_read_eintr_noop(int sig) { (void)sig; }
+static void git_read_eintr(Context *ctx) {
+    (void)ctx;
+    char cwd[4096];
+    if (!getcwd(cwd, sizeof(cwd))) { fprintf(stderr, "git_read_eintr: getcwd: %s\n", strerror(errno)); exit(1); }
+    if (mkdir("build/fakebin", 0777) && errno != EEXIST) { fprintf(stderr, "git_read_eintr: mkdir fakebin: %s\n", strerror(errno)); exit(1); }
+    put_file("build/fakebin/git",
+        "#!/bin/sh\n"
+        "dir=\n"
+        "if [ \"$1\" = \"-C\" ]; then dir=$2; shift 2; fi\n"
+        "cmd=$1; shift\n"
+        "last=\n"
+        "for a in \"$@\"; do last=$a; done\n"
+        "case \"$cmd\" in\n"
+        "init) mkdir -p \"$last\" ;;\n"
+        "fetch) i=0; while [ $i -lt 20 ]; do kill -CHLD $PPID; sleep 0.05; i=$((i+1)); done; printf '%s\\n' \"${last%%:*}\" >\"$dir/rev\"; touch \"$dir/.ran\"; printf '%s' \"$PPID\" >\"$dir/.ppid\" ;;\n"
+        "rev-parse) cat \"$dir/rev\" ;;\n"
+        "esac\n");
+    if (chmod("build/fakebin/git", 0755)) { fprintf(stderr, "git_read_eintr: chmod fake git\n"); exit(1); }
+    fault_git_program_dest("build/fault-git-bare");
+    const char *orig_path = getenv("PATH");
+    char saved_path[16384];
+    if (!orig_path || strlen(orig_path) >= sizeof(saved_path)) { fprintf(stderr, "git_read_eintr: PATH too long\n"); exit(1); }
+    strcpy(saved_path, orig_path);
+    char new_path[65536];
+    if (snprintf(new_path, sizeof(new_path), "%s/build/fakebin:%s", cwd, saved_path) >= (int)sizeof(new_path)) { fprintf(stderr, "git_read_eintr: PATH join overflow\n"); exit(1); }
+    if (setenv("PATH", new_path, 1)) { fprintf(stderr, "git_read_eintr: setenv PATH\n"); exit(1); }
+    struct sigaction action = {0};
+    action.sa_handler = git_read_eintr_noop;
+    sigemptyset(&action.sa_mask);
+    action.sa_flags = 0; /* No SA_RESTART: SIGCHLD must interrupt read(). */
+    if (sigaction(SIGCHLD, &action, NULL)) { fprintf(stderr, "git_read_eintr: sigaction\n"); exit(1); }
+    char *args[] = {"l", "run", "build/input.l", "--manifest", "build/fault-git-package.json"};
+    fprintf(stderr, "git_read_eintr: l_main begin\n");
+    int result = l_main(5, args);
+    fprintf(stderr, "git_read_eintr: l_main returned %d\n", result);
+    action.sa_handler = SIG_DFL;
+    (void)sigaction(SIGCHLD, &action, NULL);
+    if (setenv("PATH", saved_path, 1)) { fprintf(stderr, "git_read_eintr: restore PATH\n"); exit(1); }
+    if (result != 0) { fprintf(stderr, "git_read_eintr: fetch result %d\n", result); exit(1); }
+    struct stat marker;
+    if (stat("build/fault-git-bare/.ran", &marker)) { fprintf(stderr, "git_read_eintr: no .ran marker\n"); exit(1); } /* fetch truly ran */
+    /* Parent must be this process: fake git's PPID is the case pid. */
+    {
+        char expect[64];
+        snprintf(expect, sizeof(expect), "%d", (int)getpid());
+        char got[64] = {0};
+        FILE *pf = fopen("build/fault-git-bare/.ppid", "r");
+        if (!pf || !fgets(got, sizeof(got), pf)) { fprintf(stderr, "git_read_eintr: .ppid probe pf=%p errno=%d %s\n", (void *)pf, errno, strerror(errno)); exit(2); }
+        fclose(pf);
+        if (strcmp(expect, got)) { fprintf(stderr, "git_read_eintr: PPID mismatch expect='%s' got='%s'\n", expect, got); exit(3); }
+    }
+    remove("build/input.l"); remove("build/fault-git-package.json");
+    remove("build/fault-git-bare/.ran"); remove("build/fault-git-bare/.ppid"); remove("build/fault-git-bare/rev"); remove("build/fault-git-bare");
+    remove("build/fakebin/git"); remove("build/fakebin");
+}
+static void pkg_wait_eintr(Context *ctx) {
+    (void)ctx;
+    wait_mode = 1; wait_eintr_left = 2;
+    int result = l_main(3, (char *[]){"l", "pkg", "install"});
+    wait_mode = 0;
+    if (result != 65) { fprintf(stderr, "pkg_wait_eintr: result=%d expected 65\n", result); exit(1); }
+}
+static void pkg_wait_echild(Context *ctx) {
+    (void)ctx;
+    wait_mode = 2;
+    /* Non-native verb: the waited child is the Node lpkg sibling (or an
+       exec failure), never a re-exec'd coverage binary whose exit flush
+       would clobber this process's counters. */
+    int result = l_main(3, (char *[]){"l", "pkg", "zzz"});
+    wait_mode = 0;
+    if (result != 74) { fprintf(stderr, "pkg_wait_echild: result=%d expected 74\n", result); exit(1); }
+}
+static void eval_readlink_failure(Context *ctx) {
+    (void)ctx;
+    put_file("build/faults-eval.lnix", "1\n");
+    fail_readlink = 1;
+    char probe_buf[16];
+    if (readlink("/proc/self/exe", probe_buf, sizeof(probe_buf)) >= 0) {
+        fprintf(stderr, "eval_readlink_failure: readlink wrap ineffective, skipping\n");
+        fail_readlink = 0;
+        remove("build/faults-eval.lnix");
+        return;
+    }
+    int result = l_main(3, (char *[]){"l", "eval", "build/faults-eval.lnix"});
+    if (result != 74) { fprintf(stderr, "eval_readlink_failure: result=%d expected 74\n", result); exit(1); }
+    fail_readlink = 0;
+    remove("build/faults-eval.lnix");
+}
+static void eval_tmpfile_failure(Context *ctx) {
+    (void)ctx;
+    put_file("build/faults-eval.lnix", "1\n");
+    fail_tmpfile = 1;
+    if (l_main(3, (char *[]){"l", "eval", "build/faults-eval.lnix"}) != 74) exit(1);
+    fail_tmpfile = 0;
+    remove("build/faults-eval.lnix");
+}
+static void eval_fwrite_failure(Context *ctx) {
+    (void)ctx;
+    put_file("build/faults-eval.lnix", "1\n");
+    fail_fwrite = 1;
+    if (l_main(3, (char *[]){"l", "eval", "build/faults-eval.lnix"}) != 74) exit(1);
+    fail_fwrite = 0;
+    remove("build/faults-eval.lnix");
+}
 static void bad_expr_analyze(Context *ctx) {
     Ast *ast = frontend(ctx, "int main(){return 0;}");
     ast->functions->body->body->expr->kind = (ExprKind)99;
@@ -471,6 +694,7 @@ static void io_empty_flush_failure(Context *ctx) { io_failure(ctx, 7); }
 
 static unsigned cases;
 static void check(void (*action)(Context *), int expected) {
+    fprintf(stderr, "faults: case %u begin\n", cases + 1);
     Context *ctx = calloc(1, sizeof(*ctx));
     if (!ctx) exit(1);
     ctx->filename = "fault-test";
@@ -478,14 +702,15 @@ static void check(void (*action)(Context *), int expected) {
     if (ctx->status != expected) {
         fprintf(stderr, "fault test: expected %d, got %d\n", expected, ctx->status); exit(1);
     }
-    if (fail_close || close_skip) exit(1);
+    if (fail_close || close_skip) { fprintf(stderr, "fault test: leftover fail_close=%d close_skip=%u\n", fail_close, close_skip); exit(1); }
     if (allocation_file) { fputs("fault test: input stream was not closed\n", stderr); exit(1); }
     if (io_stream) { fclose(io_stream); io_stream = NULL; }
     cleanup(ctx); free(ctx);
     ++cases;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc > 1) return l_main(argc, argv); /* Re-exec'd as `l` by run_pkg_wait children. */
     check(memory_one, 65); check(memory_total, 65); check(memory_system, 65);
     check(vector_growth, 0); check(vector_overflow, 65); check(vector_element_overflow, 65);
     check(missing_filename, 65); check(type_names, 0); check(syntax_depth, 65);
@@ -537,6 +762,8 @@ int main(void) {
         check(input_eof_budget, 0);
     }
     check(output_stat_failure, 0); check(manifest_stat_failure, 0); check(source_stat_failure, 0);
+    check(pkg_readlink_failure, 0); check(pkg_native_calloc_failure, 0);
+    check(eval_readlink_failure, 0); check(eval_tmpfile_failure, 0); check(eval_fwrite_failure, 0);
     check(bad_expr_analyze, 65); check(bad_stmt_analyze, 65);
     check(bad_expr_lower, 65); check(bad_stmt_lower, 65); check(low_literal, 65);
     check(bad_constant_kind, 65); check(bad_constant_unary, 65); check(bad_constant_binary, 65);
@@ -547,10 +774,18 @@ int main(void) {
     check(io_read_failure, 70); check(io_byte_flush_failure, 70); check(io_string_write_failure, 70);
     check(io_error_flush_failure, 70); check(io_error_write_failure, 70);
     check(io_reported_write_failure, 70); check(io_reported_read_failure, 70); check(io_empty_flush_failure, 70);
+    check(pkg_fork_failure, 0);
+    fprintf(stderr, "faults: alloc-check begin\n");
     char *args[] = {"l", "check", "examples/answer.l", NULL};
     fail_allocation = true;
     if (l_main(3, args) != 71) return 1;
     ++cases;
+    fprintf(stderr, "faults: git_pipe_failure\n"); check(git_pipe_failure, 0);
+    fprintf(stderr, "faults: git_fork_failure\n"); check(git_fork_failure, 0);
+    fprintf(stderr, "faults: pkg_wait_eintr\n"); check(pkg_wait_eintr, 0);
+    fprintf(stderr, "faults: pkg_wait_echild\n"); check(pkg_wait_echild, 0);
+    fprintf(stderr, "faults: git_read_eintr\n"); check(git_read_eintr, 0);
+    fprintf(stderr, "faults: pkg_native_exec_failure\n"); check(pkg_native_exec_failure, 0);
     remove("build/fault-input"); remove("build/fault-output.lbc");
     printf("fault injection: %u cases passed\n", cases);
     return 0;

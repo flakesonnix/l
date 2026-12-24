@@ -102,8 +102,19 @@ Ast *load_modules(Context *ctx, const ModuleConfig *config, const char *entry, c
     Module *module = parse_module(ctx, path, bytes, length);
     ModuleRoot *root = module_root(ctx, config, module->name);
     if (strcmp(root->package, config->package)) token_fail(ctx, module->name, "inaccessible module: entry is not in the configured package");
-    if (strcmp(mapped_file(ctx, root, module->name), path))
-        token_fail(ctx, module->name, "invalid module declaration: entry does not match canonical source-root path");
+    {
+        /* Canonical .l entries must sit at their mapped path. An entry given
+           explicitly with a foreign or missing extension (e.g. --mode l on a
+           .lnix file) is accepted anywhere inside the entry root instead. */
+        const char *base = path;
+        for (const char *p = path; *p; p++) if (*p == '/') base = p + 1;
+        const char *dot = strrchr(base, '.');
+        size_t root_length = strlen(root->directory);
+        bool foreign = !dot || strcmp(dot, ".l");
+        bool inside = !strncmp(path, root->directory, root_length) && path[root_length] == '/';
+        if (strcmp(mapped_file(ctx, root, module->name), path) && !(foreign && inside))
+            token_fail(ctx, module->name, "invalid module declaration: entry does not match canonical source-root path");
+    }
     module->package = root->package;
     Ast *ast = allocate(ctx, sizeof(*ast)); ast->modules = ast->entry = module;
     discover(ctx, config, ast);

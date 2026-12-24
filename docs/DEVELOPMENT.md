@@ -140,13 +140,14 @@ history there:
 | --- | --- | --- |
 | Literal-backed strings baseline | 1.7 | Exact-version loading only; `string` reserved. |
 | Byte-oriented standard I/O | 1.8 | Four stream opcodes added to 1.7; recompile older artifacts. |
-| Static arrays; models, observers, Nix and CI | 1.9 | Global length metadata and indexed global access; no later format bump. |
+| Static arrays; models, observers, Nix and CI | 1.9 | Global length metadata and indexed global access. |
 | Landed replacement slices | 1.9 | Name-first constants/aliases/namespaces/enums/records, scalar and aggregate `let`/conditionals, typed Nix functions, `var` locals, range and Nix `while` loops (including grouped/postfix condition continuations), hash comments, conditional-expression statements and indexed-call statements reuse existing AST/bytecode; no new runtime representation or serialized AST. |
-| Syntax-only Stage 1 frontend; experimental compiler | 1.9 | Provisional syntax-driver ASTs are in-memory only; the experimental compiler emits the same 1.9 format. |
+| Syntax-only Stage 1 frontend; experimental compiler | 1.9 | Provisional syntax-driver ASTs are in-memory only; the experimental compiler emits the same current format (IR 1.9, bytecode 1.10). |
+| Host calls | bytecode 1.10 (IR 1.9) | `host.call` (`OP_HOST_CALL`) and a serialized host trailer; recompile older `.lbc` artifacts — the loader is exact-version only. |
 
 The table is history, not a list of formats the loader still accepts: only
-the exact current version (1.9) loads, even for programs that do not use the
-newest feature. Recompile older artifacts from source.
+the exact current bytecode version (1.10; IR is 1.9) loads, even for programs
+that do not use the newest feature. Recompile older artifacts from source.
 
 ## Nix workflow
 

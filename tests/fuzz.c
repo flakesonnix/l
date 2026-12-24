@@ -201,6 +201,30 @@ static void fuzz_bytecode(void) {
             bytes[at] ^= 255;
             fuzz_input(bytes, seed->size);
         }
+        /* BC1.10 host trailer (last 4 bytes, count): oversized host/parameter
+           counts must reject before allocating. No seed has hosts, so random
+           mutation alone never reaches the parameter_count guard. */
+        {
+            static const uint32_t counts[] = {UINT32_MAX, L_MAX_HOSTS + 1};
+            for (size_t k = 0; k < sizeof(counts) / sizeof(*counts); ++k) {
+                memcpy(bytes, seed->bytes, seed->size);
+                for (unsigned j = 0; j < 4; ++j)
+                    bytes[seed->size - 4 + j] = (unsigned char)(counts[k] >> (8 * j));
+                fuzz_input(bytes, seed->size);
+            }
+            static const uint32_t params[] = {UINT32_MAX, L_MAX_SLOTS + 1};
+            for (size_t k = 0; k < sizeof(params) / sizeof(*params); ++k) {
+                size_t at = seed->size - 4;
+                uint32_t fields[] = {1, 1, (uint32_t)TY_INT, params[k]}; /* hosts, name len, result, params */
+                memcpy(bytes, seed->bytes, at);
+                for (unsigned f = 0; f < 2; ++f)
+                    for (unsigned j = 0; j < 4; ++j) bytes[at++] = (unsigned char)(fields[f] >> (8 * j));
+                bytes[at++] = 'h';
+                for (unsigned f = 2; f < 4; ++f)
+                    for (unsigned j = 0; j < 4; ++j) bytes[at++] = (unsigned char)(fields[f] >> (8 * j));
+                fuzz_input(bytes, at);
+            }
+        }
         for (unsigned iteration = 0; iteration < 256; ++iteration) {
             size_t size = seed->size, at = random_number((uint32_t)size);
             memcpy(bytes, seed->bytes, size);

@@ -1,0 +1,26 @@
+// DRAFT -- no .lnix evaluator exists yet.
+//
+// Nothing reads this file today: `l` rejects the .lnix mode for every
+// verb, and `lpkg` reads only lpkg.l. This record is plain literal data
+// in the data.mjs subset syntax (records, lists, strings, decimal
+// integers; see bootstrap/lpkg/data.mjs) so the intended shape can be
+// reviewed and mechanically checked, but it is not evaluated.
+//
+// Field notes:
+//   version    Package version text. Unrelated to lpkg.l `version = 1;`,
+//              which is the lpkg manifest schema version (an integer).
+//   license    Placeholder only; replace before publishing anything.
+//   prefix     Module prefix: module app.main lives under source = "src".
+//   entry      Entry module; today's lpkg default is <prefix>.main.
+//   dependencies  Local path strings, as in lpkg.l; empty here because
+//              src/main.l has no imports.
+{
+  name = "native-package";
+  version = "0.1.0-draft";
+  description = "Draft layout for a future native L package.";
+  license = "TBD";
+  prefix = "app";
+  source = "src";
+  entry = "app.main";
+  dependencies = [];
+}

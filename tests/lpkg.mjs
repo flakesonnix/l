@@ -21,7 +21,7 @@ function command(exe, args, expected, options = {}) {
 }
 
 function cli(args, expected = 0, cwd = projects, input) {
-  return command(process.execPath, [lpkg, ...args], expected, { cwd, input });
+  return command(lpkg, args, expected, { cwd, input });
 }
 
 function source(packagePath, module, body) {
@@ -84,6 +84,13 @@ function checkLManifest() {
   }
   renameSync(configPath, join(app, 'lpkg.json'));
   assert.match(cli(['check'], 65, app).stderr.toString(), /convert the legacy lpkg\.json/);
+
+  cli(['new', 'evilpkg'], 0, tree);
+  const evil = join(tree, 'evilpkg');
+  writeFileSync(config(evil), '{ version = 1; name = "../evil"; prefix = "evilpkg"; source = "src"; dependencies = []; }');
+  assert.match(cli(['build'], 65, evil).stderr.toString(), /invalid package name in [\s\S]*lpkg\.l: \.\.\/evil/);
+  assert.equal(existsSync(join(work, 'evil.lbc')), false);
+  assert.equal(existsSync(join(evil, 'evil.lbc')), false);
 }
 
 function checkLock() {
@@ -152,6 +159,12 @@ pub let answer = fn(): int => leaf::answer();
   writeFileSync(join(unused, 'src/not-a-module.l'), 'not an addressable module\n');
   cli(['lock'], 0, app);
   assert.deepEqual(readFileSync(lock), original);
+  const treeText = cli(['tree'], 0, app).stdout.toString();
+  assert.equal(treeText,
+    'app\n  z-bridge (../packages/z-bridge)\n    leaf (../leaf)\n  a-unused (../a-unused)\n');
+  assert.equal(cli(['tree', '--offline'], 0, app).stdout.toString(), treeText);
+  assert.match(cli(['tree', '--bogus'], 64, app).stderr.toString(), /Usage:/);
+  assert.deepEqual(readFileSync(lock), original);
 
   for (const verb of verbs) cli([verb, '--locked'], verb === 'run' ? 42 : 0, app);
   main(1);
@@ -208,6 +221,10 @@ pub let answer = fn(): int => leaf::answer();
     ],
   });
   cli(['run', '--locked'], 44, app);
+  assert.deepEqual(readFileSync(lock), updated);
+  // Diamond: leaf appears under z-bridge and again as a direct dependency.
+  assert.equal(cli(['tree', '--offline'], 0, app).stdout.toString(),
+    'app\n  z-bridge (../packages/z-bridge)\n    leaf (../leaf)\n  a-unused (../a-unused)\n  leaf (../leaf)\n');
   assert.deepEqual(readFileSync(lock), updated);
   const recoveredArtifact = readFileSync(artifact);
 

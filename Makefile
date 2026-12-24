@@ -67,14 +67,22 @@ build/stage1-compiler-driver.lbc: bootstrap/stage1/compiler_main.l $(STAGE1_COMP
 build/stage1-project-driver.lbc: bootstrap/stage1/project_main.l bootstrap/stage1/compiler_main.l $(STAGE1_COMPILER_SOURCES)
 	./build/l compile $< --manifest $(STAGE1_MANIFEST) -o $@
 
-lpkg: build/lpkg build/lpkg.lbc build/stage1-project-driver.lbc
+lpkg: build/lpkg build/lpkg.lbc build/lnix.lbc build/lpkg-native.lbc build/stage1-project-driver.lbc
 
-build/lpkg: bootstrap/lpkg/lpkg.mjs
+build/lpkg: bootstrap/lpkg/lpkg.mjs Makefile
 	mkdir -p build
-	ln -sf ../bootstrap/lpkg/lpkg.mjs $@
+	rm -f $@
+	printf '#!/bin/sh\nexec node "$$(dirname "$$0")/../bootstrap/lpkg/lpkg.mjs" "$$@"\n' >$@
+	chmod +x $@
 
 build/lpkg.lbc: build/l bootstrap/lpkg/resolver.l bootstrap/lpkg/package.json stdlib/io.l
 	./build/l compile bootstrap/lpkg/resolver.l --manifest bootstrap/lpkg/package.json -o $@
+
+build/lnix.lbc: build/l bootstrap/lpkg/lnix.l bootstrap/lpkg/package.json stdlib/io.l
+	./build/l compile bootstrap/lpkg/lnix.l --manifest bootstrap/lpkg/package.json -o $@
+
+build/lpkg-native.lbc: build/l bootstrap/lpkg/local.l bootstrap/lpkg/local-package.json stdlib/io.l stdlib/fs.l stdlib/env.l stdlib/hash.l stdlib/http.l stdlib/strings.l stdlib/git.l
+	./build/l compile bootstrap/lpkg/local.l --manifest bootstrap/lpkg/local-package.json -o $@
 
 test: build/l lpkg
 	sh tests/run.sh ./build/l
@@ -96,14 +104,22 @@ test: build/l lpkg
 	node tests/unit-statements.mjs ./build/l
 	node tests/unit-modules.mjs ./build/l
 	node tests/unit-executable.mjs ./build/l
+	node tests/modes.mjs ./build/l
+	node tests/lnix.mjs ./build/l
+	node tests/lpkg-semver.mjs ./build/l
+	node tests/lpkg-local.mjs ./build/l
 	$(CC) $(CPPFLAGS) $(CFLAGS) -DL_NO_MAIN $(SOURCES) tests/frontend.c $(LDFLAGS) -o build/frontend-test
 	./build/frontend-test
-	$(CC) $(CPPFLAGS) $(CFLAGS) -DL_NO_MAIN $(SOURCES) tests/faults.c $(LDFLAGS) -Wl,--wrap=calloc,--wrap=fopen,--wrap=fread,--wrap=ferror,--wrap=fclose,--wrap=stat -o build/faults-test
+	$(CC) $(CPPFLAGS) $(CFLAGS) -DL_NO_MAIN $(SOURCES) tests/faults.c $(LDFLAGS) -Wl,--wrap=calloc,--wrap=fopen,--wrap=fread,--wrap=ferror,--wrap=fclose,--wrap=stat,--wrap=readlink,--wrap=tmpfile,--wrap=fwrite,--wrap=fork,--wrap=pipe,--wrap=waitpid -o build/faults-test
 	./build/faults-test
 	$(CC) $(CPPFLAGS) $(CFLAGS) -DL_NO_MAIN $(SOURCES) tests/verifier.c $(LDFLAGS) -o build/verifier-test
 	./build/verifier-test
 	$(CC) $(CPPFLAGS) $(CFLAGS) -DL_NO_MAIN $(SOURCES) tests/observer.c $(LDFLAGS) -o build/observer-test
 	./build/observer-test
+	$(CC) $(CPPFLAGS) $(CFLAGS) -DL_NO_MAIN $(SOURCES) tests/hostcall.c $(LDFLAGS) -o build/hostcall-test
+	./build/hostcall-test
+	$(CC) $(CPPFLAGS) $(CFLAGS) -DL_NO_MAIN $(SOURCES) tests/hostfs.c $(LDFLAGS) -o build/hostfs-test
+	./build/hostfs-test
 	$(MAKE) fuzz
 
 fuzz:

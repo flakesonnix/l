@@ -1,4 +1,4 @@
-// Narrow L-written compiler: provisional syntax to existing 1.9 bytecode.
+// Narrow L-written compiler: provisional syntax to existing 1.10 bytecode.
 // Collect file declarations, resolve imports and analyze values before lowering.
 module l.compiler.compiler;
 
@@ -54,6 +54,7 @@ namespace opcode {
     pub const int ToInt = 30;
     pub const int StringLength = 31;
     pub const int StringIndex = 32;
+    pub const int HostCall = 37;
 }
 
 namespace type_tag {
@@ -83,6 +84,16 @@ static int function_symbols[max_functions];
 // Afterwards body IDs refer to expressions, or to declarations for externs.
 static int function_bodies[max_functions];
 static int function_intrinsics[max_functions];
+// Host externs are disjoint from intrinsics: a function is a host XOR an
+// intrinsic XOR neither, tracked here so compile_intrinsic stays untouched.
+static int function_hosts[max_functions];
+const int max_hosts = 256;
+static int host_count = 0;
+static int host_functions[max_hosts];
+static byte host_names[lexer::capacity];
+static int host_name_offsets[max_hosts];
+static int host_name_lengths[max_hosts];
+static int host_name_used = 0;
 static int function_results[max_functions];
 static int parameter_heads[max_functions];
 static int parameter_starts[max_functions + 1];
@@ -515,26 +526,17 @@ int compile_expression(int id, int depth) {
     return -1;
 }
 
-int pc() { return code_count - code_starts[current_function]; }
-
-int begin_loop() {
-    int level = loop_count++;
-    breaks[level] = -1;
-    continues[level] = -1;
-    return level;
-}
-
-void patch_jumps(int head, int destination) {
-    while (head != -1) {
+void end_loop(int level, int step) {
+    for (int head = breaks[level]; head != -1;) {
         int next = operands_a[head];
-        operands_a[head] = destination;
+        operands_a[head] = code_count - code_starts[current_function];
         head = next;
     }
-}
-
-void end_loop(int level, int step) {
-    patch_jumps(breaks[level], pc());
-    patch_jumps(continues[level], step);
+    for (int head = continues[level]; head != -1;) {
+        int next = operands_a[head];
+        operands_a[head] = step;
+        head = next;
+    }
     loop_count--;
 }
 
@@ -568,17 +570,19 @@ void check_dead_tail(int item, int depth) {
 }
 
 bool compile_while(expressions::Node node, int depth) {
-    int start = pc();
+    int start = (code_count - code_starts[current_function]);
     int condition = compile_expression(node.left, depth + 1);
     if (!ok()) return false;
     if (value_type(condition) != type_tag::Bool) { reject(Error::Type, expressions::node(node.left)); return false; }
-    int branch = instruction(opcode::Branch, no_register, condition, pc() + 1, 0, node);
+    int branch = instruction(opcode::Branch, no_register, condition, (code_count - code_starts[current_function]) + 1, 0, node);
     if (!ok()) return false;
-    int level = begin_loop();
+    int level = loop_count++;
+    breaks[level] = -1;
+    continues[level] = -1;
     bool falls = scoped_statement(node.right, depth + 1);
     if (falls) instruction(opcode::Jump, no_register, start, 0, 0, node);
     end_loop(level, start);
-    operands_c[branch] = pc();
+    operands_c[branch] = (code_count - code_starts[current_function]);
     return true;
 }
 
@@ -596,18 +600,20 @@ bool compile_range(expressions::Node node, int depth) {
     instruction(opcode::Store, index, lower, 0, 0, bounds);
     bind_local(bounds, index, type_tag::Int, false);
 
-    int start = pc();
+    int start = (code_count - code_starts[current_function]);
     int current = register(type_tag::Int, bounds);
     instruction(opcode::Load, current, index, 0, 0, bounds);
     // The upper bound is expressed by a dominating, unchanged SSA register.
     int condition = register(type_tag::Bool, node);
     instruction(opcode::Less, condition, current, upper, 0, node);
-    int branch = instruction(opcode::Branch, no_register, condition, pc() + 1, 0, node);
+    int branch = instruction(opcode::Branch, no_register, condition, (code_count - code_starts[current_function]) + 1, 0, node);
     if (!ok()) { restore_bindings(saved); return false; }
 
-    int level = begin_loop();
+    int level = loop_count++;
+    breaks[level] = -1;
+    continues[level] = -1;
     bool falls = scoped_statement(node.right, depth + 1);
-    int step = pc();
+    int step = (code_count - code_starts[current_function]);
     if (ok() && (falls || continues[level] != -1)) {
         int value = register(type_tag::Int, bounds);
         instruction(opcode::Load, value, index, 0, 0, bounds);
@@ -618,7 +624,7 @@ bool compile_range(expressions::Node node, int depth) {
         instruction(opcode::Jump, no_register, start, 0, 0, node);
     }
     end_loop(level, step);
-    operands_c[branch] = pc();
+    operands_c[branch] = (code_count - code_starts[current_function]);
     restore_bindings(saved);
     return true;
 }
@@ -678,16 +684,16 @@ bool compile_statement(int id, int depth) {
         int condition = compile_expression(node.left, depth + 1);
         if (!ok()) return false;
         if (value_type(condition) != type_tag::Bool) { reject(Error::Type, expressions::node(node.left)); return false; }
-        int branch = instruction(opcode::Branch, no_register, condition, pc() + 1, 0, node);
+        int branch = instruction(opcode::Branch, no_register, condition, (code_count - code_starts[current_function]) + 1, 0, node);
         if (!ok()) return false;
         expressions::Node arms = expressions::node(node.right);
         bool yes = scoped_statement(arms.left, depth + 1);
         int jump = -1;
         if (yes && arms.right != -1) jump = instruction(opcode::Jump, no_register, 0, 0, 0, node);
-        operands_c[branch] = pc();
+        operands_c[branch] = (code_count - code_starts[current_function]);
         if (arms.right == -1) return true;
         bool no = scoped_statement(arms.right, depth + 1);
-        if (jump != -1) operands_a[jump] = pc();
+        if (jump != -1) operands_a[jump] = (code_count - code_starts[current_function]);
         return yes || no;
     }
     if (node.kind == expressions::kind::While) return compile_while(node, depth);
@@ -704,14 +710,6 @@ bool compile_statement(int id, int depth) {
     }
     reject(Error::Internal, node);
     return false;
-}
-
-bool is_main(expressions::Node name) {
-    return name.length == 4 &&
-        lexer::source_byte(name.start) == 109 &&
-        lexer::source_byte(name.start + 1) == 97 &&
-        lexer::source_byte(name.start + 2) == 105 &&
-        lexer::source_byte(name.start + 3) == 110;
 }
 
 void check_annotation(int id, int result, int start, int end) {
@@ -735,24 +733,116 @@ expressions::Node declaration_name(units::Node declaration) {
         declaration.name_length, declaration.line, declaration.column, 0, 0, -1, -1, -1};
 }
 
-void resolve_intrinsic(int function, units::Node declaration, bool standard_io) {
+// Linked host name: package :: module :: name, as Stage 0 emits (lir.c
+// linked_name) and embedders bind. The tag-2 transport carries source only
+// (project.l/compile_project.mjs are outside this change), so the package
+// qualifier is approximated in project mode: "stdlib" for std.* modules,
+// otherwise the first module component. That matches Stage 0 whenever the
+// manifest package equals that component (the current fixtures) and for
+// std.*, and diverges otherwise pending a tag-2 package extension. The
+// single-file driver has no package at all and emits the module-qualified
+// name only; such hosts bind only against embedders using that name. Byte
+// appends are inlined: this program is itself near the 256-function cap.
+void retain_host_name(units::Node declaration, int module_path, expressions::Node name) {
+    int offset = host_name_used;
+    if (current_module >= 0) {
+        headers::Node head = headers::node(module_path);
+        bool std = head.length == 3 && lexer::source_byte(head.start) == 115 &&
+            lexer::source_byte(head.start + 1) == 116 && lexer::source_byte(head.start + 2) == 100;
+        if (std) {
+            for (int i = 0; i < 6 && ok(); i++) {
+                if (host_name_used == lexer::capacity) { reject(Error::Limit, name); break; }
+                host_names[host_name_used++] = byte(int("stdlib"[i]));
+            }
+        } else {
+            for (int i = 0; i < head.length && ok(); i++) {
+                if (host_name_used == lexer::capacity) { reject(Error::Limit, name); break; }
+                host_names[host_name_used++] = byte(lexer::source_byte(head.start + i));
+            }
+        }
+        if (!ok()) return;
+        if (lexer::capacity - host_name_used < 2) { reject(Error::Limit, name); return; }
+        host_names[host_name_used++] = byte(58);
+        host_names[host_name_used++] = byte(58);
+    }
+    for (int part = module_path; part != -1 && ok(); part = headers::node(part).next) {
+        headers::Node component = headers::node(part);
+        for (int i = 0; i < component.length && ok(); i++) {
+            if (host_name_used == lexer::capacity) { reject(Error::Limit, name); break; }
+            host_names[host_name_used++] = byte(lexer::source_byte(component.start + i));
+        }
+        if (ok() && component.next != -1) {
+            if (lexer::capacity - host_name_used < 2) { reject(Error::Limit, name); return; }
+            host_names[host_name_used++] = byte(58);
+            host_names[host_name_used++] = byte(58);
+        }
+    }
+    if (!ok()) return;
+    if (lexer::capacity - host_name_used < 2) { reject(Error::Limit, name); return; }
+    host_names[host_name_used++] = byte(58);
+    host_names[host_name_used++] = byte(58);
+    for (int i = 0; i < declaration.name_length && ok(); i++) {
+        if (host_name_used == lexer::capacity) { reject(Error::Limit, name); break; }
+        host_names[host_name_used++] = byte(lexer::source_byte(declaration.name_start + i));
+    }
+    if (!ok()) return;
+    int length = host_name_used - offset;
+    for (int host = 0; host < host_count; host++) {
+        if (host_name_lengths[host] != length) continue;
+        int i = 0;
+        while (i < length && int(host_names[host_name_offsets[host] + i]) == int(host_names[offset + i])) i++;
+        if (i == length) { reject(Error::Duplicate, name); return; }
+    }
+    host_name_offsets[host_count] = offset;
+    host_name_lengths[host_count] = length;
+}
+
+void resolve_extern(int function, units::Node declaration, bool standard_io, int module_path) {
     expressions::Node name = declaration_name(declaration);
-    if (!standard_io) {
+    intrinsics::Classification classification = intrinsics::classify(declaration, standard_io);
+    if (classification.kind == intrinsics::Invalid) {
         reject(Error::Intrinsic, name);
         return;
     }
-    intrinsics::Signature signature = intrinsics::signature(declaration);
-    if (signature.opcode == 0) {
-        reject(Error::Intrinsic, name);
+    if (classification.kind == intrinsics::Intrinsic) {
+        intrinsics::Signature signature = intrinsics::signature(declaration);
+        int end = parameter_starts[function];
+        if (signature.parameter != type_tag::Void) {
+            if (end == expressions::max_nodes) { reject(Error::Limit, name); return; }
+            parameter_types[end++] = signature.parameter;
+        }
+        function_results[function] = signature.result;
+        function_intrinsics[function] = signature.opcode;
+        function_hosts[function] = -1;
+        parameter_starts[function + 1] = end;
         return;
     }
-    int end = parameter_starts[function];
-    if (signature.parameter != type_tag::Void) {
-        if (end == expressions::max_nodes) { reject(Error::Limit, name); return; }
-        parameter_types[end++] = signature.parameter;
+    if (host_count == max_hosts) { reject(Error::Limit, name); return; }
+    int result = types::annotation(declaration.expression, true);
+    types::check_public(result, true, declaration.expression);
+    if (!ok()) return;
+    int start = parameter_starts[function];
+    int end = start;
+    int count = 0;
+    for (int entry = declaration.parameters; entry != -1;) {
+        units::Parameter parameter = units::parameter_at(entry);
+        int node_id = parameter.type;
+        entry = parameter.next;
+        if (end - start == max_frame_slots) { reject(Error::Limit, expressions::node(node_id)); return; }
+        int type = types::annotation(node_id, false);
+        types::check_public(type, true, node_id);
+        if (!ok()) return;
+        if (end == expressions::max_nodes) { reject(Error::Limit, expressions::node(node_id)); return; }
+        parameter_types[end++] = type;
+        count++;
     }
-    function_results[function] = signature.result;
-    function_intrinsics[function] = signature.opcode;
+    if (count != declaration.arity) { reject(Error::Internal, name); return; }
+    retain_host_name(declaration, module_path, name);
+    if (!ok()) return;
+    function_hosts[function] = host_count;
+    host_functions[host_count++] = function;
+    function_results[function] = result;
+    function_intrinsics[function] = 0;
     parameter_starts[function + 1] = end;
 }
 
@@ -783,10 +873,10 @@ void collect_declaration(int id) {
     } else values::declare(binding, declaration.exported);
 }
 
-void resolve_signature(int id, bool standard_io) {
+void resolve_signature(int id, bool standard_io, int module_path) {
     units::Node declaration = units::node(function_bodies[id]);
     if (declaration.kind == units::Extern) {
-        resolve_intrinsic(id, declaration, standard_io);
+        resolve_extern(id, declaration, standard_io, module_path);
         return;
     }
     expressions::Node binding = expressions::node(declaration.expression);
@@ -817,7 +907,9 @@ void resolve_signature(int id, bool standard_io) {
         check_annotation(binding.right, result, start, end);
         if (!ok()) return;
     }
-    if (current_module <= 0 && is_main(binding)) {
+    if (current_module <= 0 && binding.length == 4 &&
+        lexer::source_byte(binding.start) == 109 && lexer::source_byte(binding.start + 1) == 97 &&
+        lexer::source_byte(binding.start + 2) == 105 && lexer::source_byte(binding.start + 3) == 110) {
         if (!declaration.exported || end != start || result != type_tag::Int) {
             reject(Error::Entry, binding);
             return;
@@ -826,6 +918,7 @@ void resolve_signature(int id, bool standard_io) {
     }
     function_results[id] = result;
     function_intrinsics[id] = 0;
+    function_hosts[id] = -1;
     function_bodies[id] = signature.right;
     parameter_heads[id] = function.left;
     parameter_starts[id + 1] = end;
@@ -848,6 +941,37 @@ void compile_intrinsic(int function) {
     instruction(opcode::Return, no_register, no_register, 0, 0, at);
 }
 
+// Mirror of the Stage 0 host wrapper (lir.c): load each parameter slot to a
+// fresh register, build one contiguous argument vector, host-call, return.
+// A void result leaves the host-call destination as L_NONE (no_register).
+void compile_host(int function) {
+    expressions::Node at = declaration_name(units::node(function_bodies[function]));
+    int first = parameter_starts[function];
+    int arity = parameter_starts[function + 1] - first;
+    if (arity > max_arguments - argument_count) { reject(Error::Limit, at); return; }
+    int start = argument_count;
+    argument_count = argument_count + arity;
+    for (int index = 0; index < arity; index++) {
+        int type = parameter_types[first + index];
+        int variable = slot(type, at);
+        if (!ok()) return;
+        int value = register(type, at);
+        if (!ok()) return;
+        instruction(opcode::Load, value, variable, 0, 0, at);
+        if (!ok()) return;
+        argument_registers[start + index] = value;
+    }
+    int result = no_register;
+    if (function_results[function] != type_tag::Void) {
+        result = register(function_results[function], at);
+        if (!ok()) return;
+    }
+    instruction(opcode::HostCall, result, function_hosts[function],
+        start - argument_starts[current_function], arity, at);
+    if (!ok()) return;
+    instruction(opcode::Return, no_register, result, 0, 0, at);
+}
+
 void compile_body(int function) {
     current_function = function;
     restore_bindings(0);
@@ -858,6 +982,10 @@ void compile_body(int function) {
 
     if (function_intrinsics[function] != 0) {
         compile_intrinsic(function);
+        return;
+    }
+    if (function_hosts[function] != -1) {
+        compile_host(function);
         return;
     }
     int parameter = parameter_heads[function];
@@ -891,6 +1019,8 @@ void reset() {
     reset_diagnostics();
     code_count = 0; register_count = 0; slot_count = 0; argument_count = 0;
     function_count = 0; parameter_starts[0] = 0; entry = -1;
+    host_count = 0; host_name_used = 0;
+    for (int function = 0; function < max_functions; function++) function_hosts[function] = -1;
     current_module = -1;
     loop_count = 0;
     scope_start = 0;
@@ -935,7 +1065,7 @@ void compile_file() {
     if (!ok()) return;
     restore_bindings(0);
     for (int function = first; function < function_count; function++) {
-        resolve_signature(function, standard_io);
+        resolve_signature(function, standard_io, header.path);
         restore_bindings(0);
         if (!ok()) return;
     }
@@ -981,15 +1111,12 @@ pub int compile_project(int modules) {
     return finish();
 }
 
-bool compiled_function(int function) {
-    return ok() && function >= 0 && function < function_count;
-}
 pub int function_length() {
     if (!ok()) return 0;
     return function_count;
 }
 pub Function function_at(int function) {
-    if (!compiled_function(function)) return Function{0, type_tag::Void, 0, 0, 0, 0, 0};
+    if (!ok() || function < 0 || function >= function_count) return Function{0, type_tag::Void, 0, 0, 0, 0, 0};
     int next = function + 1;
     int symbol = function_symbols[function];
     return Function{symbols::name_length(symbol), function_results[function],
@@ -998,13 +1125,13 @@ pub Function function_at(int function) {
         argument_starts[next] - argument_starts[function]};
 }
 pub int function_name_byte(int function, int index) {
-    if (!compiled_function(function) || index < 0) return -1;
+    if (!ok() || function < 0 || function >= function_count || index < 0) return -1;
     int symbol = function_symbols[function];
     if (index >= symbols::name_length(symbol)) return -1;
     return symbols::name_byte(symbol, index);
 }
 pub int instruction_at(int function, int index, int field) {
-    if (!compiled_function(function) || index < 0 || index >= code_starts[function + 1] - code_starts[function]) return 0;
+    if (!ok() || function < 0 || function >= function_count || index < 0 || index >= code_starts[function + 1] - code_starts[function]) return 0;
     index = index + code_starts[function];
     if (field == 0) return codes[index];
     if (field == 1) return destinations[index];
@@ -1015,16 +1142,35 @@ pub int instruction_at(int function, int index, int field) {
     return instruction_columns[index];
 }
 pub int slot_type_at(int function, int index) {
-    if (!compiled_function(function) || index < 0 || index >= slot_starts[function + 1] - slot_starts[function]) return type_tag::Void;
+    if (!ok() || function < 0 || function >= function_count || index < 0 || index >= slot_starts[function + 1] - slot_starts[function]) return type_tag::Void;
     return slot_types[slot_starts[function] + index];
 }
 pub int register_type_at(int function, int index) {
-    if (!compiled_function(function) || index < 0 || index >= register_starts[function + 1] - register_starts[function]) return type_tag::Void;
+    if (!ok() || function < 0 || function >= function_count || index < 0 || index >= register_starts[function + 1] - register_starts[function]) return type_tag::Void;
     return register_types[register_starts[function] + index];
 }
 pub int argument_at(int function, int index) {
-    if (!compiled_function(function) || index < 0 || index >= argument_starts[function + 1] - argument_starts[function]) return 0;
+    if (!ok() || function < 0 || function >= function_count || index < 0 || index >= argument_starts[function + 1] - argument_starts[function]) return 0;
     return argument_registers[argument_starts[function] + index];
+}
+pub int host_length() {
+    if (!ok()) return 0;
+    return host_count;
+}
+// Multiplexed like instruction_at: field 0 name length, 1 result type,
+// 2 parameter count, 3 name byte at index, 4 parameter type at index.
+pub int host_at(int host, int index, int field) {
+    if (!ok() || host < 0 || host >= host_count) return 0;
+    int function = host_functions[host];
+    if (field == 0) return host_name_lengths[host];
+    if (field == 1) return function_results[function];
+    if (field == 2) return parameter_starts[function + 1] - parameter_starts[function];
+    if (field == 3) {
+        if (index < 0 || index >= host_name_lengths[host]) return -1;
+        return int(host_names[host_name_offsets[host] + index]);
+    }
+    if (index < 0 || index >= parameter_starts[function + 1] - parameter_starts[function]) return type_tag::Void;
+    return parameter_types[parameter_starts[function] + index];
 }
 int main() { return 0; }
 pub Error error() { return diagnostic().kind; }

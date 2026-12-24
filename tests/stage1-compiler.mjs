@@ -200,6 +200,10 @@ accepted.push(
   ['wide signature', file(main('42'),
     `let wide = fn(${Array.from({ length: 1019 }, (_, i) => `a${i}: int`).join(',')}): int => a1018;`,
   ), 42],
+  ['general host extern declared but uncalled', file(
+    'pub extern int host_add(int x, int y);',
+    main('42'),
+  ), 42],
 );
 const rejected = [
   ['entry parameter', 'fn(x: int): int => x', entryError],
@@ -309,6 +313,7 @@ rejected.push(
   ['function annotation arity', file(main('42'), 'let helper: fn(): int = fn(x: int): int => x;'), 'type mismatch'],
   ['function annotation result', file(main('42'), 'let helper: fn(): bool = fn(): int => 42;'), 'type mismatch'],
   ['too many functions', file(main('42'), ...helpers), 'compiler limit exceeded'],
+  ['enum parameter extern rejected', file('let Shade = 42;', 'pub extern int host_pick(Shade value);', main('42')), expectedTypeName],
   ['invalid source', program(''), 'invalid source'],
   ['no header', main('42'), 'invalid source'],
 );
@@ -341,6 +346,17 @@ for (const variant of variants) {
   assert.match(trapRun.stderr, /integer overflow/);
   ++commands;
 
+  const hostSource = file('pub extern int host_add(int x, int y);', main('host_add(20, 22)'));
+  const hostEmit = emit(variant, hostSource);
+  assert.equal(hostEmit.status, 0, hostEmit.stderr.toString());
+  const hostOutput = resolve(work, `${variants.indexOf(variant)}-host.lbc`);
+  writeFileSync(hostOutput, hostEmit.stdout);
+  assert.equal(command(0, ['check', hostOutput]).stderr, '');
+  const hostRun = spawnSync(compiler, ['run', hostOutput], { encoding: 'utf8' });
+  assert.equal(hostRun.status, 70, hostRun.stderr);
+  assert.match(hostRun.stderr, /unbound host function/);
+  ++commands;
+
   for (const [name, source, error, location] of rejected) {
     const output = emit(variant, source);
     assert.equal(output.status, 65, `${variant.join(' ')} ${name}: ${output.stderr.toString()}`);
@@ -360,7 +376,7 @@ assert.equal(exampleRun.status, 42, exampleRun.stderr);
 const inspected = spawnSync(compiler, ['inspect', resolve(work, '0-typed nested calls.lbc')], { encoding: 'utf8' });
 assert.ifError(inspected.error);
 assert.equal(inspected.status, 0);
-assert.match(inspected.stdout, /^LIR 1\.9; bytecode 1\.9; entry f1\n/);
+assert.match(inspected.stdout, /^LIR 1\.9; bytecode 1\.10; entry f1\n/);
 assert.match(inspected.stdout, /^f0 select -> int \(3 parameters, 4 slots,/m);
 assert.match(inspected.stdout, /^f2 same -> bool \(2 parameters, 2 slots,/m);
 assert.match(inspected.stdout, /call +dst=\d+ a=0 b=0 c=3 /);
