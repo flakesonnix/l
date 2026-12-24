@@ -36,6 +36,7 @@
             nativeBuildInputs = [
               pkgs.git
               pkgs.nodejs_22
+              pkgs.openssl.bin
             ];
             doCheck = true;
             checkPhase = ''
@@ -138,6 +139,7 @@
               nativeBuildInputs = [
                 pkgs.git
                 pkgs.nodejs_22
+                pkgs.openssl.bin
               ];
               # Coverage compiles at -O0; glibc fortification requires optimization.
               hardeningDisable = lib.optional (name == "coverage") "fortify";

@@ -373,10 +373,11 @@ static void pkg_native_exec_failure(Context *ctx) {
     (void)ctx;
     char self[4096];
     ssize_t length = __real_readlink("/proc/self/exe", self, sizeof(self) - 1);
-    if (length <= 0) exit(1);
+    if (length <= 0) { fprintf(stderr, "pkg_native_exec_failure: readlink=%zd errno=%d %s\n", length, errno, strerror(errno)); exit(1); }
     self[length] = '\0';
-    if (unlink(self)) exit(1);
-    if (l_main(3, (char *[]){"l", "pkg", "install"}) != 74) exit(1);
+    if (unlink(self)) { fprintf(stderr, "pkg_native_exec_failure: unlink %s: %s\n", self, strerror(errno)); exit(1); }
+    int exec_result = l_main(3, (char *[]){"l", "pkg", "install"});
+    if (exec_result != 74) { fprintf(stderr, "pkg_native_exec_failure: result=%d expected 74\n", exec_result); exit(1); }
 }
 static void pkg_fork_failure(Context *ctx) {
     (void)ctx;
@@ -386,7 +387,7 @@ static void pkg_fork_failure(Context *ctx) {
 }
 static void fault_git_program_dest(const char *dest) {
     char cwd[4096];
-    if (!getcwd(cwd, sizeof(cwd))) exit(1);
+    if (!getcwd(cwd, sizeof(cwd))) { fprintf(stderr, "fault_git_program_dest: getcwd: %s\n", strerror(errno)); exit(1); }
     char manifest[8192];
     if (snprintf(manifest, sizeof(manifest), "{\"version\":1,\"package\":\"test\",\"module_roots\":[{\"package\":\"test\",\"prefix\":\"\",\"path\":\".\"},{\"package\":\"stdlib\",\"prefix\":\"std\",\"path\":\"%s/stdlib\"}],\"dependencies\":[{\"from\":\"test\",\"to\":\"stdlib\"}]}", cwd) >= (int)sizeof(manifest)) exit(1);
     char source[512];
@@ -403,7 +404,7 @@ static void git_pipe_failure(Context *ctx) {
     char *args[] = {"l", "run", "build/input.l", "--manifest", "build/fault-git-package.json"};
     int result = l_main(5, args);
     fail_pipe = false;
-    if (result != 255) exit(1);
+    if (result != 255) { fprintf(stderr, "git_pipe_failure: result=%d expected 255\n", result); exit(1); }
     remove("build/input.l"); remove("build/fault-git-package.json");
 }
 static void git_fork_failure(Context *ctx) {
@@ -413,14 +414,14 @@ static void git_fork_failure(Context *ctx) {
     char *args[] = {"l", "run", "build/input.l", "--manifest", "build/fault-git-package.json"};
     int result = l_main(5, args);
     fail_fork = false;
-    if (result != 255) exit(1);
+    if (result != 255) { fprintf(stderr, "git_fork_failure: result=%d expected 255\n", result); exit(1); }
     remove("build/input.l"); remove("build/fault-git-package.json");
 }
 static void git_read_eintr_noop(int sig) { (void)sig; }
 static void git_read_eintr(Context *ctx) {
     (void)ctx;
     char cwd[4096];
-    if (!getcwd(cwd, sizeof(cwd))) exit(1);
+    if (!getcwd(cwd, sizeof(cwd))) { fprintf(stderr, "git_read_eintr: getcwd: %s\n", strerror(errno)); exit(1); }
     if (mkdir("build/fakebin", 0777) && errno != EEXIST) { fprintf(stderr, "git_read_eintr: mkdir fakebin: %s\n", strerror(errno)); exit(1); }
     put_file("build/fakebin/git",
         "#!/bin/sh\n"
@@ -462,9 +463,9 @@ static void git_read_eintr(Context *ctx) {
         snprintf(expect, sizeof(expect), "%d", (int)getpid());
         char got[64] = {0};
         FILE *pf = fopen("build/fault-git-bare/.ppid", "r");
-        if (!pf || !fgets(got, sizeof(got), pf)) exit(2);
+        if (!pf || !fgets(got, sizeof(got), pf)) { fprintf(stderr, "git_read_eintr: .ppid probe pf=%p errno=%d %s\n", (void *)pf, errno, strerror(errno)); exit(2); }
         fclose(pf);
-        if (strcmp(expect, got)) exit(3);
+        if (strcmp(expect, got)) { fprintf(stderr, "git_read_eintr: PPID mismatch expect='%s' got='%s'\n", expect, got); exit(3); }
     }
     remove("build/input.l"); remove("build/fault-git-package.json");
     remove("build/fault-git-bare/.ran"); remove("build/fault-git-bare/.ppid"); remove("build/fault-git-bare/rev"); remove("build/fault-git-bare");
@@ -475,7 +476,7 @@ static void pkg_wait_eintr(Context *ctx) {
     wait_mode = 1; wait_eintr_left = 2;
     int result = l_main(3, (char *[]){"l", "pkg", "install"});
     wait_mode = 0;
-    if (result != 65) exit(1);
+    if (result != 65) { fprintf(stderr, "pkg_wait_eintr: result=%d expected 65\n", result); exit(1); }
 }
 static void pkg_wait_echild(Context *ctx) {
     (void)ctx;
@@ -485,7 +486,7 @@ static void pkg_wait_echild(Context *ctx) {
        would clobber this process's counters. */
     int result = l_main(3, (char *[]){"l", "pkg", "zzz"});
     wait_mode = 0;
-    if (result != 74) exit(1);
+    if (result != 74) { fprintf(stderr, "pkg_wait_echild: result=%d expected 74\n", result); exit(1); }
 }
 static void eval_readlink_failure(Context *ctx) {
     (void)ctx;
@@ -675,7 +676,7 @@ static void check(void (*action)(Context *), int expected) {
     if (ctx->status != expected) {
         fprintf(stderr, "fault test: expected %d, got %d\n", expected, ctx->status); exit(1);
     }
-    if (fail_close || close_skip) exit(1);
+    if (fail_close || close_skip) { fprintf(stderr, "fault test: leftover fail_close=%d close_skip=%u\n", fail_close, close_skip); exit(1); }
     if (allocation_file) { fputs("fault test: input stream was not closed\n", stderr); exit(1); }
     if (io_stream) { fclose(io_stream); io_stream = NULL; }
     cleanup(ctx); free(ctx);

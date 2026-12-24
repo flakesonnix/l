@@ -69,8 +69,9 @@ build/stage1-project-driver.lbc: bootstrap/stage1/project_main.l bootstrap/stage
 
 lpkg: build/lpkg build/lpkg.lbc build/lnix.lbc build/lpkg-native.lbc build/stage1-project-driver.lbc
 
-build/lpkg: bootstrap/lpkg/lpkg.mjs
+build/lpkg: bootstrap/lpkg/lpkg.mjs Makefile
 	mkdir -p build
+	rm -f $@
 	printf '#!/bin/sh\nexec node "$$(dirname "$$0")/../bootstrap/lpkg/lpkg.mjs" "$$@"\n' >$@
 	chmod +x $@
 

@@ -715,7 +715,7 @@ printf 'module eval;\nint main(){return 42;}\n' >"$work/eval.l"
 status 65 "$compiler" eval "$work/eval.l"
 grep -Fq "(mode 'l')" "$work/stderr"
 status 74 "$compiler" eval "$work/missing.lnix"
-if [ -f "$root/build/lnix.lbc" ]; then
+if [ -f "$(dirname "$compiler")/lnix.lbc" ] || [ -f "$(dirname "$compiler")/../libexec/lpkg/lnix.lbc" ]; then
     printf '{ name = "demo"; n = -42; on = true; }\n' >"$work/eval.lnix"
     status 0 "$compiler" eval "$work/eval.lnix"
     printf '{"name":"demo","n":-42,"on":true}\n' >"$work/eval.expected"
@@ -726,7 +726,7 @@ if [ -f "$root/build/lnix.lbc" ]; then
     : >"$work/eval-empty.lnix"
     status 65 "$compiler" eval "$work/eval-empty.lnix"
 else
-    echo "note: $root/build/lnix.lbc missing; skipping lnix eval cases" >&2
+    echo "note: lnix.lbc missing beside compiler; skipping lnix eval cases" >&2
 fi
 
 # The same declared source bytes at different absolute paths must produce identical artifacts.

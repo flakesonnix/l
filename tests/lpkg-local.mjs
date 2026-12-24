@@ -994,8 +994,10 @@ try {
           }
         }
         // libssl candidates in spec order: libressl libssl.so.60 dirs
-        // sorted, else openssl libssl.so.3 dirs sorted. Stale store
-        // entries may not dlopen under this glibc (and LibreSSL's
+        // sorted, else openssl libssl.so.3 dirs sorted, else system
+        // libssl.so.3 paths (non-Nix CI hosts, e.g. GitHub ubuntu, have
+        // no /nix/store), else the bare soname (dlopen search). Stale
+        // store entries may not dlopen under this glibc (and LibreSSL's
         // default-verify-paths stub ignores SSL_CERT_FILE), so probe
         // each candidate with a real verified handshake (and a /dev/null
         // CA rejection) and keep the first that behaves correctly.
@@ -1006,6 +1008,13 @@ try {
           ...storeEntries.filter(entry => entry.includes('openssl'))
             .map(entry => storePath(entry, 'lib', 'libssl.so.3'))
             .filter(candidate => existsSync(candidate)),
+          ...[
+            '/usr/lib/x86_64-linux-gnu/libssl.so.3',
+            '/usr/lib/libssl.so.3',
+            '/lib/x86_64-linux-gnu/libssl.so.3',
+            '/usr/lib/aarch64-linux-gnu/libssl.so.3',
+          ].filter(candidate => existsSync(candidate)),
+          'libssl.so.3',
         ];
         if (!opensslBin || !libCandidates.length) {
           console.log('lpkg-local: skipping TLS cases (no openssl CLI or libssl candidate)');
