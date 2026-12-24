@@ -36,3 +36,83 @@ pub let index_of = fn(text: string, needle: string): int =>
     if last < 0 then -1 else find_first(text, needle, 0, last, length);
 
 pub let contains = fn(text: string, needle: string): bool => index_of(text, needle) != -1;
+
+/* Compares bytes as unsigned values; a shorter prefix sorts first. */
+/* Returns -1 if a sorts before b, 0 if the bytes are equal, else 1. */
+pub let compare = fn(a: string, b: string): int => do {
+    var shared = if a.length < b.length then a.length else b.length;
+    for i in 0..shared: do {
+        if (a[i] == b[i]) continue;
+        if (int(a[i]) < int(b[i])) return -1;
+        return 1;
+    }
+    if (a.length == b.length) return 0;
+    if (a.length < b.length) return -1;
+    return 1;
+};
+
+/* Returns the first offset of the byte in text, or -1 if absent. */
+pub let index_of_byte = fn(text: string, value: byte): int => do {
+    for i in 0..text.length: do {
+        if (text[i] == value) return i;
+    }
+    return -1;
+};
+
+/* Returns the last offset of the byte in text, or -1 if absent. */
+pub let last_index_of_byte = fn(text: string, value: byte): int => do {
+    var i = text.length - 1;
+    while i >= 0: do {
+        if (text[i] == value) return i;
+        i = i - 1;
+    }
+    return -1;
+};
+
+/* Reports whether a nonempty needle that fits at start matches text there. */
+let matches_at = fn(text: string, needle: string, start: int): bool => do {
+    for i in 0..needle.length: do {
+        if (text[start + i] != needle[i]) return false;
+    }
+    return true;
+};
+
+/* Returns the last matching byte offset, or -1 if absent. */
+/* An empty needle matches at text.length. */
+pub let last_index_of = fn(text: string, needle: string): int => do {
+    var length = needle.length;
+    var last = text.length - length;
+    if (length == 0) return last;
+    var start = last;
+    while start >= 0: do {
+        if (matches_at(text, needle, start)) return start;
+        start = start - 1;
+    }
+    return -1;
+};
+
+/* Returns how often the byte occurs in text. */
+pub let count_byte = fn(text: string, value: byte): int => do {
+    var found = 0;
+    for i in 0..text.length: do {
+        if (text[i] == value) found = found + 1;
+    }
+    return found;
+};
+
+/* Counts nonoverlapping occurrences from the left. */
+/* An empty needle occurs zero times. */
+pub let count = fn(text: string, needle: string): int => do {
+    var length = needle.length;
+    if (length == 0) return 0;
+    var last = text.length - length;
+    var found = 0;
+    var start = 0;
+    while start <= last: do {
+        var at = find_first(text, needle, start, last, length);
+        if (at == -1) break;
+        found = found + 1;
+        start = at + length;
+    }
+    return found;
+};

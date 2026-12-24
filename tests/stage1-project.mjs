@@ -1209,4 +1209,242 @@ const exampleManifest = resolve(root, 'examples/new_project/package.json');
 executableProject('config', exampleManifest, 'app.config_demo');
 executableProject('cooperative', exampleManifest, 'app.cooperative', 'ABABA');
 
+// Text standard library under Stage 1: std.ascii, std.strings and std.fmt are
+// exercised from the Stage 1 root with the same expectations as tests/stdlib.
+// The Stage 1 compiler has a fixed instruction budget per project, so the
+// checks are split over small modules and the fmt output is a separate entry.
+const textAscii = String.raw`module app.text_ascii;
+import std.ascii as ascii;
+
+let digits = "0123456789";
+let lowercase = "abcdefghijklmnopqrstuvwxyz";
+let uppercase = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+let whitespace = " \t\n\x0b\x0c\r";
+let printable = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_\x60abcdefghijklmnopqrstuvwxyz{|}~";
+let graphics = "!\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_\x60abcdefghijklmnopqrstuvwxyz{|}~";
+let controls = "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f\x7f";
+let hexadecimal = "0123456789abcdefABCDEF";
+
+// Compares two bools, since bool equality is outside the executable slice.
+let differs = fn(a: bool, b: bool): bool => if a then !b else b;
+
+let offset = fn(members: string, value: byte): int => do {
+    for i in 0..members.length: do {
+        if (members[i] == value) return i;
+    }
+    return -1;
+};
+
+// Lowercase a..f follow the digits; uppercase A..F repeat the values 10..15.
+let digit_of = fn(hex_at: int): int =>
+    if hex_at < 0 then -1 else if hex_at < 16 then hex_at else hex_at - 6;
+
+pub let test_ascii = fn(): int => do {
+    if (printable.length != 95) return 15;
+    if (graphics.length != 94) return 15;
+    if (controls.length != 33) return 15;
+    if (hexadecimal.length != 22) return 15;
+    for i in 0..256: do {
+        var value = byte(i);
+        var lower_at = offset(lowercase, value);
+        var upper_at = offset(uppercase, value);
+        var digit = offset(digits, value) >= 0;
+        var alpha = if upper_at >= 0 then true else lower_at >= 0;
+        var alnum = if alpha then true else digit;
+
+        if (differs(ascii::is_digit(value), digit)) return 1;
+        if (differs(ascii::is_alpha(value), alpha)) return 2;
+        if (differs(ascii::is_alnum(value), alnum)) return 3;
+        if (differs(ascii::is_space(value), offset(whitespace, value) >= 0)) return 4;
+
+        var expected_lower = if upper_at >= 0 then lowercase[upper_at] else value;
+        var expected_upper = if lower_at >= 0 then uppercase[lower_at] else value;
+        if (ascii::to_lower(value) != expected_lower) return 5;
+        if (ascii::to_lower(expected_lower) != expected_lower) return 5;
+        if (ascii::to_upper(value) != expected_upper) return 6;
+        if (ascii::to_upper(expected_upper) != expected_upper) return 6;
+
+        if (differs(ascii::is_upper(value), upper_at >= 0)) return 7;
+        if (differs(ascii::is_lower(value), lower_at >= 0)) return 7;
+
+        var print = offset(printable, value) >= 0;
+        var graph = offset(graphics, value) >= 0;
+        if (differs(ascii::is_print(value), print)) return 8;
+        if (differs(ascii::is_graph(value), graph)) return 9;
+
+        // No byte is both printable and a control byte; bytes from 128 on are neither.
+        var control = offset(controls, value) >= 0;
+        if (differs(ascii::is_punct(value), if graph then !alnum else false)) return 10;
+        if (differs(ascii::is_control(value), control)) return 11;
+        if (print) {
+            if (control) return 15;
+        }
+        if (i >= 128) {
+            if (print) return 15;
+            if (control) return 15;
+        }
+
+        var hex_at = offset(hexadecimal, value);
+        if (differs(ascii::is_hex_digit(value), hex_at >= 0)) return 12;
+        if (ascii::digit_value(value) != digit_of(hex_at)) return 13;
+        if (hex_at >= 0) {
+            if (!alnum) return 14;
+        }
+    }
+    // Spot checks independent of the tables.
+    if (differs(ascii::is_punct(byte(33)), true)) return 14;
+    if (differs(ascii::is_punct(byte(32)), false)) return 14;
+    if (differs(ascii::is_print(byte(32)), true)) return 14;
+    if (differs(ascii::is_punct(byte(126)), true)) return 14;
+    if (differs(ascii::is_punct(byte(127)), false)) return 14;
+    if (differs(ascii::is_control(byte(127)), true)) return 14;
+    if (differs(ascii::is_control(byte(32)), false)) return 14;
+    if (differs(ascii::is_control(byte(0)), true)) return 14;
+    if (differs(ascii::is_control(byte(128)), false)) return 14;
+    return 0;
+};`;
+
+const textStrings = String.raw`module app.text_strings;
+import std.strings as strings;
+
+pub let test_strings = fn(): int => do {
+    var payload = "\xC3\xA9\0\x80\xFF";
+    // The existing search still treats an empty pattern as a match at 0.
+    if (strings::index_of("abc", "") != 0) return 1;
+    if (strings::index_of("ab", "abc") != -1) return 2;
+
+    // Ordering is by unsigned byte value; a shorter prefix sorts first.
+    if (strings::compare("", "") != 0) return 6;
+    if (strings::compare("abc", "abc") != 0) return 6;
+    if (strings::compare("\0", "\0") != 0) return 6;
+    if (strings::compare("", "a") != -1) return 6;
+    if (strings::compare("a", "") != 1) return 6;
+    if (strings::compare("ab", "abc") != -1) return 6;
+    if (strings::compare("abc", "ab") != 1) return 6;
+    if (strings::compare("abc", "abd") != -1) return 6;
+    if (strings::compare("abd", "abc") != 1) return 6;
+    if (strings::compare("ab\0", "ab") != 1) return 6;
+    if (strings::compare("ab\0c", "ab\0d") != -1) return 6;
+    // NUL sorts first and high bytes sort after ASCII, by unsigned value.
+    if (strings::compare("\0", "\x01") != -1) return 7;
+    if (strings::compare("a\0b", "a\x01b") != -1) return 7;
+    if (strings::compare("\x7f", "\x80") != -1) return 7;
+    if (strings::compare("\xFF", "a") != 1) return 7;
+    if (strings::compare("\x80\x7f", "\x7f\xFF") != 1) return 7;
+    if (strings::compare("a\xFF", "a") != 1) return 7;
+
+    // Single-byte search and its reverse over empty, single, NUL and high-byte texts.
+    if (strings::index_of_byte("", byte(0)) != -1) return 8;
+    if (strings::index_of_byte("a", byte(97)) != 0) return 8;
+    if (strings::index_of_byte("a", byte(98)) != -1) return 8;
+    if (strings::index_of_byte("abcabc", byte(98)) != 1) return 8;
+    if (strings::index_of_byte(payload, byte(0)) != 2) return 8;
+    if (strings::index_of_byte(payload, byte(195)) != 0) return 8;
+    if (strings::index_of_byte(payload, byte(255)) != 4) return 8;
+    if (strings::last_index_of_byte("", byte(97)) != -1) return 9;
+    if (strings::last_index_of_byte("a", byte(0)) != -1) return 9;
+    if (strings::last_index_of_byte("abcabc", byte(98)) != 4) return 9;
+    if (strings::last_index_of_byte("aaa", byte(97)) != 2) return 9;
+    if (strings::last_index_of_byte("\0\0", byte(0)) != 1) return 9;
+    if (strings::last_index_of_byte(payload, byte(128)) != 3) return 9;
+    if (strings::last_index_of_byte(payload, byte(255)) != 4) return 9;
+
+    // Last occurrence with repeated and overlapping candidates; too-long needles.
+    if (strings::last_index_of("abcabc", "abc") != 3) return 10;
+    if (strings::last_index_of("abcabc", "bc") != 4) return 10;
+    if (strings::last_index_of("aaaa", "aa") != 2) return 10;
+    if (strings::last_index_of("aaaa", "aab") != -1) return 10;
+    if (strings::last_index_of("xababab", "aba") != 3) return 10;
+    if (strings::last_index_of("abab", "ab") != 2) return 10;
+    if (strings::last_index_of("abc", "abcd") != -1) return 10;
+    if (strings::last_index_of("", "a") != -1) return 10;
+    // An empty needle matches at the text length.
+    if (strings::last_index_of("abc", "") != 3) return 11;
+    if (strings::last_index_of("", "") != 0) return 11;
+    if (strings::last_index_of("a", "") != 1) return 11;
+    if (strings::last_index_of("a\0b\0c", "\0") != 3) return 11;
+    if (strings::last_index_of(payload, "\0\x80\xFF") != 2) return 11;
+
+    // Byte counts.
+    if (strings::count_byte("", byte(97)) != 0) return 12;
+    if (strings::count_byte("a", byte(0)) != 0) return 12;
+    if (strings::count_byte("aaa", byte(97)) != 3) return 12;
+    if (strings::count_byte("abcabc", byte(98)) != 2) return 12;
+    if (strings::count_byte("\0\0", byte(0)) != 2) return 12;
+    if (strings::count_byte(payload, byte(255)) != 1) return 12;
+
+    // Non-overlapping counts scan from the left; an empty needle counts zero.
+    if (strings::count("aaaa", "aa") != 2) return 13;
+    if (strings::count("aaaaa", "aa") != 2) return 13;
+    if (strings::count("aaaa", "aaa") != 1) return 13;
+    if (strings::count("aaaa", "aaaaa") != 0) return 13;
+    if (strings::count("aaaa", "aaaa") != 1) return 13;
+    if (strings::count("abc", "") != 0) return 13;
+    if (strings::count("", "") != 0) return 13;
+    if (strings::count("", "a") != 0) return 13;
+    if (strings::count("xababab", "aba") != 1) return 13;
+    if (strings::count("ababab", "ab") != 3) return 13;
+    if (strings::count("\0\0\0", "\0\0") != 1) return 13;
+    if (strings::count(payload, "\x80") != 1) return 13;
+    return 0;
+};`;
+
+// Each fmt statement in app.fmt_output with the output expected from a
+// JavaScript model of the same formatting rules.
+const fmtSteps = [];
+const bar = 'io::write_byte(byte(124));';
+const step = (statement, output) => fmtSteps.push([statement, output]);
+const padded = (value, width) => String(value).padStart(width, ' ');
+const hexByte = (value) => value.toString(16).padStart(2, '0');
+const hexInt = (value) => (value >>> 0).toString(16).padStart(8, '0');
+step('fmt::write_int(0); io::write_byte(byte(124)); fmt::write_int(1200); fmt::write_int_line(-42); fmt::write_int_line(-2147483648); fmt::write_int_line(2147483647); fmt::write_int_line(7);',
+  '0|1200-42\n-2147483648\n2147483647\n7\n');
+for (const value of [0, 9, 10, 15, 16, 171, 255]) step(`fmt::write_hex_byte(byte(${value})); ${bar}`, `${hexByte(value)}|`);
+step('io::write_byte(byte(10));', '\n');
+for (const value of [0, 10, 255]) step(`fmt::write_hex_byte_line(byte(${value}));`, `${hexByte(value)}\n`);
+for (const value of [0, 10, 255, 305419896, 2147483647, -1, -16, -255, -65536, -65537, -2147483647, -2147483648]) {
+  step(`fmt::write_hex_int_line(${value});`, `${hexInt(value)}\n`);
+}
+step(`fmt::write_hex_int(-2147483648); ${bar} fmt::write_hex_int(2147483647); io::write_byte(byte(10));`, `${hexInt(-2147483648)}|${hexInt(2147483647)}\n`);
+for (const [value, width] of [[0, 0], [0, 1], [0, 3], [0, -1], [7, 4], [-7, 1], [-7, 2], [-7, 3], [-7, 5]]) {
+  step(`fmt::write_int_padded(${value}, ${width}); ${bar}`, `${padded(value, width)}|`);
+}
+step('io::write_byte(byte(10));', '\n');
+for (const [value, width] of [[10, 2], [10, 3], [-10, 3], [-10, 4], [1200, 8], [1200, 4], [1200, -3], [-1, -2147483648]]) {
+  step(`fmt::write_int_padded(${value}, ${width}); ${bar}`, `${padded(value, width)}|`);
+}
+step('io::write_byte(byte(10));', '\n');
+for (const [value, width] of [[2147483647, 10], [2147483647, 12], [2147483647, 9], [-2147483648, 11], [-2147483648, 14], [-2147483648, 10]]) {
+  step(`fmt::write_int_padded(${value}, ${width}); ${bar}`, `${padded(value, width)}|`);
+}
+step('io::write_byte(byte(10));', '\n');
+
+const textStdlibManifest = writeProject(resolve(work, 'text-stdlib'), {
+  'src/text_ascii.l': textAscii,
+  'src/text_strings.l': textStrings,
+  'src/main.l': `module app.main;
+import app.text_ascii as text_ascii;
+import app.text_strings as text_strings;
+
+pub let main = fn(): int => do {
+    var status = text_ascii::test_ascii();
+    if (status != 0) return status;
+    status = text_strings::test_strings();
+    if (status != 0) return status;
+    return 0;
+};`,
+  'src/fmt_output.l': `module app.fmt_output;
+import std.fmt as fmt;
+import std.io as io;
+
+pub let main = fn(): int => do {
+    ${fmtSteps.map(([statement]) => statement).join('\n    ')}
+    return 0;
+};`,
+}, [...ownRoots, { package: 'stdlib', prefix: 'std', path: resolve(root, 'stdlib/stage1') }],
+[{ from: 'app', to: 'stdlib' }]);
+
+executableProject('stdlib-text', textStdlibManifest, 'app.main');
+executableProject('stdlib-text-fmt', textStdlibManifest, 'app.fmt_output', fmtSteps.map(([, output]) => output).join(''));
+
 console.log(`stage1 project: ${projects} projects compared against Stage 0, 4 standalone projects, ${commands} commands passed`);

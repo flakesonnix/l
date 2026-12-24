@@ -168,7 +168,7 @@ for module in math ascii strings fmt; do
     expected="$work/expected"
     : >"$expected"
     if [ "$module" = fmt ]; then
-        printf '0|1200-42\n-2147483648\n2147483647\n7\n' >"$expected"
+        printf '0|1200-42\n-2147483648\n2147483647\n7\n00|09|0a|0f|10|ab|ff\n00\n0a\nff\n00000000\n0000000a\n000000ff\n12345678\n7fffffff\nffffffff\nfffffff0\nffffff01\nffff0000\nfffeffff\n80000001\n80000000\n80000000|7fffffff\n0|0|  0|0|   7|-7|-7| -7|   -7\n10| 10|-10| -10|    1200|1200|1200|-1\n2147483647|  2147483647|2147483647\n-2147483648|   -2147483648|-2147483648\n' >"$expected"
     fi
     status 0 "$compiler" run "$stdlib_tests/$module.l" --manifest "$stdlib_tests/package.json"
     cmp "$expected" "$work/stdout"
