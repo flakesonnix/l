@@ -62,11 +62,14 @@ try {
     succeed(run(binary, ['compile', join(lpkgDir, 'local.l'), '--manifest', join(lpkgDir, 'local-package.json'), '-o', lpkgNativeLbc]), 'build lpkg-native.lbc');
   }
 
-  // DEV layout: `l` beside a symlink to the checkout's lpkg adapter.
+  // DEV layout: `l` beside a /bin/sh wrapper for the checkout's lpkg
+  // adapter (a symlink to lpkg.mjs would need /usr/bin/env, absent in
+  // the Nix sandbox).
   const stage = join(work, 'stage');
   mkdirSync(stage, { recursive: true });
   copyExecutable(binary, join(stage, 'l'));
-  symlinkSync(join(lpkgDir, 'lpkg.mjs'), join(stage, 'lpkg'));
+  writeFileSync(join(stage, 'lpkg'), `#!/bin/sh\nexec node "${join(lpkgDir, 'lpkg.mjs')}" "$@"\n`, { mode: 0o755 });
+  chmodSync(join(stage, 'lpkg'), 0o755);
   copyFileSync(lnixLbc, join(stage, 'lnix.lbc'));
   copyFileSync(lpkgNativeLbc, join(stage, 'lpkg-native.lbc'));
 

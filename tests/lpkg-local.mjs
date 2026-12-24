@@ -153,7 +153,11 @@ try {
   const nodeLpkg = existsSync(join(root, 'build', 'lpkg'))
     ? join(root, 'build', 'lpkg')
     : join(root, 'bootstrap', 'lpkg', 'lpkg.mjs');
-  expect(spawn(process.execPath, [nodeLpkg, 'lock'], copyApp), 0, 'Node lpkg lock on fixture copy');
+  // build/lpkg is a /bin/sh wrapper (exec it directly); the .mjs fallback
+  // is not executable and must go through node.
+  const nodeLpkgExe = nodeLpkg.endsWith('.mjs') ? process.execPath : nodeLpkg;
+  const nodeLpkgPrefix = nodeLpkg.endsWith('.mjs') ? [nodeLpkg] : [];
+  expect(spawn(nodeLpkgExe, [...nodeLpkgPrefix, 'lock'], copyApp), 0, 'Node lpkg lock on fixture copy');
   const nodeSha = lockSha256(readFileSync(join(copyApp, 'lpkg.lock'), 'utf8'), 'Node lock');
   assert.equal(localSha, nodeSha, 'local and Node lpkg.lock sha256 differ');
   checks++;
@@ -303,7 +307,7 @@ try {
     write(rangeCopyApp, 'lpkg.l', manifest('app', 'app', ['../lib']));
     rmSync(join(rangeCopyApp, 'lpkg.lock'), { force: true });
     rmSync(join(rangeCopyApp, '.lpkg'), { recursive: true, force: true });
-    expect(spawn(process.execPath, [nodeLpkg, 'lock'], rangeCopyApp), 0, 'Node lpkg lock on range copy');
+    expect(spawn(nodeLpkgExe, [...nodeLpkgPrefix, 'lock'], rangeCopyApp), 0, 'Node lpkg lock on range copy');
     const rangeNodeSha = lockSha256(readFileSync(join(rangeCopyApp, 'lpkg.lock'), 'utf8'), 'Node range lock');
     assert.equal(rangeSha, rangeNodeSha, 'range and Node lpkg.lock sha256 differ');
     checks++;
@@ -596,7 +600,7 @@ try {
         write(nodeApp, 'lpkg.l', manifest('app', 'app', ['../jsonpkg']));
         write(nodeApp, 'src/main.l',
           'module app.main;\nimport json.json as json;\n\npub let main = fn(): int => json::answer();\n');
-        expect(spawn(process.execPath, [nodeLpkg, 'lock'], nodeApp), 0,
+        expect(spawn(nodeLpkgExe, [...nodeLpkgPrefix, 'lock'], nodeApp), 0,
           'Node lpkg lock on extracted registry copy');
         const nodeRegSha = lockSha256(readFileSync(join(nodeApp, 'lpkg.lock'), 'utf8'),
           'Node registry lock');
