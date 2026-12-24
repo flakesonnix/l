@@ -1,4 +1,4 @@
-// Narrow executable-slice driver: reads new-syntax source, writes 1.10 bytecode.
+// Narrow executable-slice driver: reads new-syntax source, writes 1.11 bytecode.
 module l.compiler.compiler_main;
 
 import l.compiler.provisional.lexer as lexer;
@@ -68,7 +68,7 @@ pub void emit_bytecode(int entry) {
     io::write_byte(byte(0));
     io::write_byte(byte(1));
     io::write_byte(byte(0));
-    io::write_byte(byte(10));
+    io::write_byte(byte(11));
     io::write_byte(byte(0));
     int count = compiler::function_length();
     write_int(count);

@@ -376,7 +376,7 @@ assert.equal(exampleRun.status, 42, exampleRun.stderr);
 const inspected = spawnSync(compiler, ['inspect', resolve(work, '0-typed nested calls.lbc')], { encoding: 'utf8' });
 assert.ifError(inspected.error);
 assert.equal(inspected.status, 0);
-assert.match(inspected.stdout, /^LIR 1\.9; bytecode 1\.10; entry f1\n/);
+assert.match(inspected.stdout, /^LIR 1\.10; bytecode 1\.11; entry f1\n/);
 assert.match(inspected.stdout, /^f0 select -> int \(3 parameters, 4 slots,/m);
 assert.match(inspected.stdout, /^f2 same -> bool \(2 parameters, 2 slots,/m);
 assert.match(inspected.stdout, /call +dst=\d+ a=0 b=0 c=3 /);

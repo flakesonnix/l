@@ -416,7 +416,18 @@ static void access_mode(Context *ctx, const IrFunction *f, uint32_t slot, Instru
 static bool defines(Opcode op) {
     return op <= OP_LOAD || (op >= OP_ADD && op <= OP_GE) || op == OP_CALL || op == OP_GLOBAL_LOAD ||
         op == OP_STRUCT || op == OP_FIELD || op == OP_TO_BYTE || op == OP_TO_INT || op == OP_STRING_LENGTH ||
-        op == OP_STRING_INDEX || op == OP_READ_BYTE || op == OP_HOST_CALL;
+        op == OP_STRING_INDEX || op == OP_READ_BYTE || op == OP_HOST_CALL || op == OP_SPAWN ||
+        op == OP_JOIN;
+}
+/* Calls, joins and host calls may discard a void result; every other defining opcode names a register. */
+static bool optional_result(Opcode op) { return op == OP_CALL || op == OP_HOST_CALL || op == OP_JOIN; }
+static void check_call(Context *ctx, const Program *p, const IrFunction *f, Instruction i) {
+    if (i.a >= p->function_count) invalid(ctx, "unknown callee");
+    const IrFunction *callee = &p->functions[i.a];
+    if (i.c != callee->parameter_count || i.b > f->argument_count || i.c > f->argument_count - i.b)
+        invalid(ctx, "invalid call argument vector");
+    for (uint32_t j = 0; j < i.c; ++j)
+        same(ctx, register_type(ctx, f, f->arguments[i.b + j]), slot_type(ctx, callee, j));
 }
 static unsigned successors(Context *ctx, const IrFunction *f, uint32_t pc, uint32_t next[L_MAX_CASES + 1]) {
     Instruction i = f->code[pc];
@@ -494,9 +505,10 @@ static void dataflow(Context *ctx, const IrFunction *f, bool **seen_out) {
         case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV: case OP_REM:
         case OP_EQ: case OP_NE: case OP_LT: case OP_LE: case OP_GT: case OP_GE: case OP_STRING_INDEX:
             use(ctx, bits, i.a); use(ctx, bits, i.b); break;
-        case OP_CALL: case OP_HOST_CALL:
+        case OP_CALL: case OP_HOST_CALL: case OP_SPAWN:
             for (uint32_t j = 0; j < i.c; ++j) use(ctx, bits, f->arguments[i.b + j]);
             break;
+        case OP_JOIN: use(ctx, bits, i.a); break;
         case OP_RETURN: if (i.a != L_NONE) use(ctx, bits, i.a); break;
         case OP_BOUNDS: use(ctx, bits, i.a); break;
         case OP_SWITCH: use(ctx, bits, i.a); break;
@@ -591,7 +603,7 @@ void verify(Context *ctx, const Program *p) {
         for (uint32_t pc = 0; pc < f->code_count; ++pc) {
             Instruction i = f->code[pc];
             if (i.op >= OP_COUNT) invalid(ctx, "unknown opcode");
-            if (defines(i.op) && !((i.op == OP_CALL || i.op == OP_HOST_CALL) && i.dst == L_NONE)) {
+            if (defines(i.op) && !(optional_result(i.op) && i.dst == L_NONE)) {
                 (void)register_type(ctx, f, i.dst);
                 if (defined[i.dst]) invalid(ctx, "multiple SSA definitions");
                 defined[i.dst] = true;
@@ -662,15 +674,30 @@ void verify(Context *ctx, const Program *p) {
                 same(ctx, register_type(ctx, f, i.a), TY_INT); same(ctx, register_type(ctx, f, i.b), TY_INT); break;
             case OP_BRANCH: same(ctx, register_type(ctx, f, i.a), TY_BOOL); break;
             case OP_CALL: {
-                if (i.a >= p->function_count) invalid(ctx, "unknown callee");
+                check_call(ctx, p, f, i);
                 const IrFunction *callee = &p->functions[i.a];
-                if (i.c != callee->parameter_count || i.b > f->argument_count || i.c > f->argument_count - i.b)
-                    invalid(ctx, "invalid call argument vector");
                 if (callee->result == TY_VOID) {
                     if (i.dst != L_NONE) invalid(ctx, "void call defines a register");
                 } else same(ctx, register_type(ctx, f, i.dst), callee->result);
-                for (uint32_t j = 0; j < i.c; ++j)
-                    same(ctx, register_type(ctx, f, f->arguments[i.b + j]), slot_type(ctx, callee, j));
+                break;
+            }
+            case OP_SPAWN:
+                /* Same argument vector as a call; the result register always holds an int task id. */
+                check_call(ctx, p, f, i);
+                same(ctx, register_type(ctx, f, i.dst), TY_INT);
+                break;
+            case OP_YIELD:
+                if (i.dst != L_NONE || i.a != L_NONE || i.b != L_NONE || i.c != L_NONE)
+                    invalid(ctx, "task yield has operands");
+                break;
+            case OP_JOIN: {
+                /* b names the function the joined task was spawned from and fixes the result type. */
+                if (i.b >= p->function_count) invalid(ctx, "unknown task function");
+                const IrFunction *callee = &p->functions[i.b];
+                same(ctx, register_type(ctx, f, i.a), TY_INT);
+                if (callee->result == TY_VOID) {
+                    if (i.dst != L_NONE) invalid(ctx, "void task join defines a register");
+                } else if (i.dst != L_NONE) same(ctx, register_type(ctx, f, i.dst), callee->result);
                 break;
             }
             case OP_HOST_CALL: {
@@ -716,7 +743,7 @@ void verify(Context *ctx, const Program *p) {
         for (uint32_t pc = 0; pc < f->code_count; ++pc) {
             if (!seen[pc]) continue;
             Instruction i = f->code[pc];
-            if (defines(i.op) && !((i.op == OP_CALL || i.op == OP_HOST_CALL) && i.dst == L_NONE)) reachable_defined[i.dst] = true;
+            if (defines(i.op) && !(optional_result(i.op) && i.dst == L_NONE)) reachable_defined[i.dst] = true;
         }
         for (uint32_t j = 0; j < f->register_count; ++j)
             if (!reachable_defined[j]) invalid(ctx, "SSA register has no definition");
