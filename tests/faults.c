@@ -360,6 +360,17 @@ static void source_stat_failure(Context *ctx) { protected_output_failure(ctx, ca
 static void pkg_readlink_failure(Context *ctx) {
     (void)ctx;
     fail_readlink = 1;
+    /* ASan's readlink interceptor can bypass --wrap=readlink (observed
+       with gcc-13 on CI: real readlink succeeds and run_pkg falls
+       through to the Node sibling, exit 64). Probe-wrapping first:
+       skip when the wrap is ineffective; the coverage build (no ASan)
+       still exercises the run_pkg readlink-failure branch. */
+    char probe_buf[16];
+    if (readlink("/proc/self/exe", probe_buf, sizeof(probe_buf)) >= 0) {
+        fprintf(stderr, "pkg_readlink_failure: readlink wrap ineffective, skipping\n");
+        fail_readlink = 0;
+        return;
+    }
     int result = l_main(2, (char *[]){"l", "pkg"});
     fprintf(stderr, "pkg_readlink_failure: result=%d errno=%d\n", result, errno);
     if (result != 74) exit(1);
@@ -498,7 +509,15 @@ static void eval_readlink_failure(Context *ctx) {
     (void)ctx;
     put_file("build/faults-eval.lnix", "1\n");
     fail_readlink = 1;
-    if (l_main(3, (char *[]){"l", "eval", "build/faults-eval.lnix"}) != 74) exit(1);
+    char probe_buf[16];
+    if (readlink("/proc/self/exe", probe_buf, sizeof(probe_buf)) >= 0) {
+        fprintf(stderr, "eval_readlink_failure: readlink wrap ineffective, skipping\n");
+        fail_readlink = 0;
+        remove("build/faults-eval.lnix");
+        return;
+    }
+    int result = l_main(3, (char *[]){"l", "eval", "build/faults-eval.lnix"});
+    if (result != 74) { fprintf(stderr, "eval_readlink_failure: result=%d expected 74\n", result); exit(1); }
     fail_readlink = 0;
     remove("build/faults-eval.lnix");
 }
