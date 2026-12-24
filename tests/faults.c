@@ -360,13 +360,17 @@ static void source_stat_failure(Context *ctx) { protected_output_failure(ctx, ca
 static void pkg_readlink_failure(Context *ctx) {
     (void)ctx;
     fail_readlink = 1;
-    if (l_main(2, (char *[]){"l", "pkg"}) != 74) exit(1);
+    int result = l_main(2, (char *[]){"l", "pkg"});
+    fprintf(stderr, "pkg_readlink_failure: result=%d errno=%d\n", result, errno);
+    if (result != 74) exit(1);
     fail_readlink = 0;
 }
 static void pkg_native_calloc_failure(Context *ctx) {
     (void)ctx;
     fail_allocation = true;
-    if (l_main(3, (char *[]){"l", "pkg", "install"}) != 74) exit(1);
+    int result = l_main(3, (char *[]){"l", "pkg", "install"});
+    fprintf(stderr, "pkg_native_calloc_failure: result=%d\n", result);
+    if (result != 74) exit(1);
     fail_allocation = false;
 }
 static void pkg_native_exec_failure(Context *ctx) {
