@@ -116,6 +116,8 @@ test: build/l lpkg
 	./build/verifier-test
 	$(CC) $(CPPFLAGS) $(CFLAGS) -DL_NO_MAIN $(SOURCES) tests/observer.c $(LDFLAGS) -o build/observer-test
 	./build/observer-test
+	$(CC) $(CPPFLAGS) $(CFLAGS) -DL_NO_MAIN $(SOURCES) tests/tasks.c $(LDFLAGS) -o build/tasks-test
+	./build/tasks-test
 	$(CC) $(CPPFLAGS) $(CFLAGS) -DL_NO_MAIN $(SOURCES) tests/hostcall.c $(LDFLAGS) -o build/hostcall-test
 	./build/hostcall-test
 	$(CC) $(CPPFLAGS) $(CFLAGS) -DL_NO_MAIN $(SOURCES) tests/hostfs.c $(LDFLAGS) -o build/hostfs-test

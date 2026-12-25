@@ -41,7 +41,7 @@ invoke('node', ['tests/lpkg-semver.mjs', resolve(directory, 'l')]);
 invoke('node', ['tests/lpkg-local.mjs', resolve(directory, 'l')]);
 invoke(cc, ['-std=c11', '--coverage', ...objects, 'tests/frontend.c', '-o', resolve(directory, 'frontend-test')]);
 invoke(resolve(directory, 'frontend-test'), []);
-for (const name of ['faults', 'verifier', 'observer', 'hostcall', 'hostfs', 'fuzz']) {
+for (const name of ['faults', 'verifier', 'observer', 'tasks', 'hostcall', 'hostfs', 'fuzz']) {
   if (!existsSync(resolve(root, `tests/${name}.c`))) continue;
   invoke(cc, ['-std=c11', '-Wall', '-Wextra', '-Wpedantic', '-Werror', '--coverage', ...objects,
     `tests/${name}.c`, ...(name === 'faults' ? ['-Wl,--wrap=calloc,--wrap=fopen,--wrap=fread,--wrap=ferror,--wrap=fclose,--wrap=stat,--wrap=readlink,--wrap=tmpfile,--wrap=fwrite,--wrap=fork,--wrap=pipe,--wrap=waitpid'] : []),
