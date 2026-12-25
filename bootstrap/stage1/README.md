@@ -1184,7 +1184,9 @@ The experimental compiler from #64 uses private `l.compiler.provisional.*`
 modules in [`provisional/`](provisional/) for the lexer, expression parser and
 module headers. Its compiler drivers do not consume the #63 binding checker's
 ASTs. They parse and check the original `fn`/`let`/`type` input and emit **1.11
-bytecode** for Stage 0's existing verifier and VM. The host trailer is real:
+bytecode** for Stage 0's existing verifier and VM, including `task.spawn` (38),
+`task.yield` (39) and `task.join` (40) for `spawn`/`yield`/`join` (no version
+bump; IR stays 1.10). The host trailer is real:
 `compiler.l` records each host extern (name, result type and parameter types,
 up to 256 hosts, duplicate linked names rejected), lowers it to a wrapper
 emitting `host.call` (37), and `compiler_main.l` writes the trailer from that
@@ -1214,7 +1216,8 @@ The stdin driver accepts one module without imports. Its entry point is
 `pub let main = fn(): int => ...;`. Calls use `f(a, b)`, evaluate arguments
 left to right, and can call later declarations or recurse. Functions as values,
 partial application, closures, runtime lists and namespaces are not supported.
-List literals, anonymous record literals, and `fn` values parse but are
+`spawn f(args)` (→`int` id), `join f(id)` and statement `yield;` are supported
+(see Tasks). List literals, anonymous record literals, and `fn` values parse but are
 rejected by the compiler as unsupported. Register and argument arenas are
 program-wide (4,096 registers and 2,048 arguments total, not per function).
 `void` is a result type only. Function signatures use exact types.
@@ -1253,6 +1256,17 @@ assignment and explicit returns. Non-void bodies must return on every path.
 left to right, before introducing the fresh mutable loop counter. It runs
 half-open, with zero iterations for empty or reversed bounds. Both loop forms
 require braces after `do`. `break` and `continue` apply to the innermost loop.
+`yield;` (statement only, do-body only) passes control to the next task; no-op
+when nothing else is runnable.
+
+### Tasks
+
+`spawn f(args)` snapshots evaluated args and yields an `int` id (≥1, never reused;
+FIFO, ≤256 live tasks including main); `join f(id)` takes exactly one `int` arg,
+names a single defined non-extern `f` (no overload selection; Stage 1 declarations
+are unique by name), and yields `f`'s result (`void` join is a statement);
+`yield;` is do-body-only. Lowers to `task.spawn`/`task.join` (c=0)/`task.yield`.
+Spawn/join arg evaluation is left-to-right like calls.
 
 ### Module-level values
 
@@ -1261,7 +1275,8 @@ Types are `int`, `bool`, `byte` and `string`, optionally inferred. Forward
 references work, but type inference and evaluated dependency cycles are errors.
 Conditions must be bool and value branches must match; evaluation skips unselected
 branches and short-circuited operands. Runtime `&&` and `||` are unsupported;
-they work only in constant expressions. Constants are inlined; there are no
+they work only in constant expressions. `spawn`/`join` are not constant
+expressions and are rejected in constant initializers. Constants are inlined; there are no
 global cells or runtime initializers. Evaluated overflow, division by zero,
 narrowing and bounds failures in constants are compile errors. Equivalent
 runtime failures trap.
@@ -1330,7 +1345,9 @@ evaluates the void call without introducing a variable. See the
 The **65535-byte total input limit belongs to this Stage 1 buffer**, not the
 language or Stage 0 source files. It also bounds decoded strings:
 quotes and escapes consume input capacity. The existing VM still enforces its
-10-million-instruction, 256-call-depth and 128-MiB working-memory limits; satisfying
+10-million shared-instruction, 256-call-depth-per-task, 128-MiB working-memory
+limits and at most 256 tasks including main (traps: unknown task, task-function
+mismatch, deadlock, task limit — see `docs/STAGE0.md#tasks`); satisfying
 the input-size bound does not disable those limits.
 
 The expression arena permits **2048 nodes**, the statement arena **1024 nodes**,

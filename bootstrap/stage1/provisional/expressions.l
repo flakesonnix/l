@@ -44,6 +44,9 @@ namespace kind {
     pub const int Statement = 33;
     pub const int Guard = 34;
     pub const int NamedRecord = 35;
+    pub const int Spawn = 36;
+    pub const int Join = 37;
+    pub const int Yield = 38;
 }
 
 namespace type_kind {
@@ -522,6 +525,10 @@ int do_item() {
         expect(lexer::Kind::Semicolon, Error::ExpectedSemicolon);
         return make_node(kind::Return, op::None, at, value, -1);
     }
+    if (take(lexer::Kind::Yield)) {
+        expect(lexer::Kind::Semicolon, Error::ExpectedSemicolon);
+        return make_node(kind::Yield, op::None, at, -1, -1);
+    }
     if (take(lexer::Kind::Break) || take(lexer::Kind::Continue)) {
         int tag = kind::Break;
         if (at.kind == lexer::Kind::Continue) tag = kind::Continue;
@@ -600,6 +607,14 @@ int primary() {
             for (int index = 0; index < at.text_length; index++) text[text_used++] = byte(lexer::text_byte(index));
         }
         advance();
+    } else if (at.kind == lexer::Kind::Spawn || at.kind == lexer::Kind::Join) {
+        advance();
+        int callee = parse_name();
+        expect(lexer::Kind::LeftParen, Error::ExpectedOpen);
+        int first = arguments(lexer::Kind::RightParen, false);
+        int tag = kind::Spawn;
+        if (at.kind == lexer::Kind::Join) tag = kind::Join;
+        result = make_node(tag, op::None, at, callee, first);
     } else if (at.kind == lexer::Kind::Name) {
         result = parse_name();
     } else if (at.kind == lexer::Kind::Int || at.kind == lexer::Kind::Byte) {

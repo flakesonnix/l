@@ -1151,6 +1151,22 @@ for (const [order, imports] of [
   });
 }
 
+pair('tasks-spawn-join', {
+  'src/main.l': [
+    'module app.main;',
+    'let work = fn(n: int): int => do { yield; return n + 2; };\npub let main = fn(): int => do { var t = spawn work(40); return join work(t); };',
+    'int work(int n){yield;return n+2;}int main(){int t=spawn work(40);return join work(t);}',
+  ],
+});
+
+pair('tasks-deadlock', {
+  'src/main.l': [
+    'module app.main;',
+    'let ping = fn(): int => do { join pong(2); return 0; };\nlet pong = fn(): int => do { join ping(1); return 0; };\npub let main = fn(): int => do { var a = spawn ping(); var b = spawn pong(); return join ping(a); };',
+    'int ping(){join pong(2);return 0;}int pong(){join ping(1);return 0;}int main(){int a=spawn ping();int b=spawn pong();return join ping(a);}',
+  ],
+}, { trap: /deadlock: all remaining tasks are blocked/ });
+
 function executableProject(name, manifest, entry, stdout = '') {
   const compiled = run(process.execPath, [adapter, '--vm', vm, '--driver', driver, '--manifest', manifest, entry], 0);
   assert.equal(compiled.stderr.length, 0, name);

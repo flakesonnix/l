@@ -53,7 +53,7 @@ function program(files, value = 42, settings = config()) {
   assert.deepEqual(readFileSync(output), readFileSync(again));
   return f;
 }
-/* Task opcodes are checked through their IR; running them needs a VM that schedules tasks. */
+/* Task opcodes are checked through their IR and executed by the scheduler VM. */
 function lowered(files) {
   const f = fixture(files), output = resolve(f.directory, 'program.lbc');
   const ir = source(f, 0, 'inspect').stdout;
@@ -459,6 +459,8 @@ try {
   const tasksIR = command(0, ['inspect', tasksArtifact]).stdout;
   assert.equal(tasksIR, command(0, ['inspect', tasksDemo, '--manifest', demoManifest]).stdout);
   for (const opcode of ['task.spawn', 'task.yield', 'task.join']) assert.ok(tasksIR.includes(opcode), opcode);
+  command(42, ['run', tasksArtifact]);
+  command(42, ['run', tasksDemo, '--manifest', demoManifest]);
   program(files('import std.math; int main(){return std::math::answer();}'));
   program({ 'app/main.l': '// Leading comments are not declarations.\nmodule app.main;int main(){return 42;}' });
   program(files('import std.math as m; int main(){return m::answer();}'));

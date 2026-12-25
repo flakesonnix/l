@@ -13,7 +13,8 @@ pub enum Kind {
     Bang, Less, Greater, Assign, Equal, NotEqual, LessEqual, GreaterEqual,
     And, Or, Increment, Decrement, Scope,
     // Replacement-syntax tokens; existing token tags remain unchanged.
-    Let, In, Then, Fn, Arrow, Type, Do, Var, Range
+    Let, In, Then, Fn, Arrow, Type, Do, Var, Range,
+    Spawn, Yield, Join
 };
 
 pub enum Error {
@@ -151,6 +152,9 @@ Kind keyword() {
             if (word("for")) return Kind::For;
             if (word("fn")) return Kind::Fn;
             break;
+        case 106:
+            if (word("join")) return Kind::Join;
+            break;
         case 105:
             if (word("int")) return Kind::Int;
             if (word("if")) return Kind::If;
@@ -167,6 +171,7 @@ Kind keyword() {
             if (word("static")) return Kind::Static;
             if (word("struct")) return Kind::Struct;
             if (word("string")) return Kind::String;
+            if (word("spawn")) return Kind::Spawn;
             break;
         case 116:
             if (word("true")) return Kind::True;
@@ -179,6 +184,7 @@ Kind keyword() {
             if (word("var")) return Kind::Var;
             break;
         case 119: if (word("while")) return Kind::While; break;
+        case 121: if (word("yield")) return Kind::Yield; break;
     }
     return Kind::Name;
 }
