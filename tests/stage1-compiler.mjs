@@ -205,6 +205,14 @@ accepted.push(
     main('42'),
   ), 42],
 );
+accepted.push(
+  ['task spawn and join', file('let work = fn(x: int): int => x + 2;', main('join work(spawn work(40))')), 42],
+  ['task spawn with binding', file('let work = fn(x: int): int => x + 2;', 'pub let main = fn(): int => do { var t = spawn work(40); return join work(t); };'), 42],
+  ['task yield alone', file(main('do { yield; return 42; }')), 42],
+  ['task void join', file('let quiet = fn(): void => do { yield; };', 'pub let main = fn(): int => do { var t = spawn quiet(); join quiet(t); return 42; };'), 42],
+  ['task nested spawn', file('let inner = fn(x: int): int => x * 2;', 'let outer = fn(x: int): int => do { var t = spawn inner(x); return join inner(t) + 1; };', main('join outer(spawn outer(20)) + 1')), 42],
+);
+
 const rejected = [
   ['entry parameter', 'fn(x: int): int => x', entryError],
   ['entry bool result', 'fn(): bool => true', entryError],
@@ -335,6 +343,17 @@ for (const [variant, index] of variants.map((value, i) => [value, i])) {
 assert.deepEqual([...emitted.get(0).keys()], [...emitted.get(1).keys()]);
 for (const [name] of accepted) assert.deepEqual(emitted.get(0).get(name), emitted.get(1).get(name), `${name} bytecode differs`);
 
+rejected.push(
+  ['spawn extern host', file('pub extern int host_add(int x, int y);', main('spawn host_add(1, 2)')), 'cannot spawn an extern function'],
+  ['join extern host', file('pub extern int host_add(int x, int y);', main('join host_add(spawn host_add(1, 2))')), 'cannot join a task from an extern function'],
+  ['join no argument', file('let work = fn(x: int): int => x;', main('join work()')), 'wrong number of arguments'],
+  ['join two arguments', file('let work = fn(x: int): int => x;', main('join work(1, 2)')), 'wrong number of arguments'],
+  ['join non-int task id', file('let work = fn(x: int): int => x;', main('join work(true)')), 'type mismatch'],
+  ['spawn argument type', file('let work = fn(x: int): int => x;', main('spawn work(true)')), 'type mismatch'],
+  ['spawn local callee', file(main('do { var work = 1; return spawn work(40); }')), 'binding is not callable'],
+  ['yield as expression', file(main('yield')), 'invalid source'],
+);
+
 for (const variant of variants) {
   const trapSource = file(main('overflow(2147483647)'), 'let overflow = fn(x: int): int => x + 1;');
   const trapEmit = emit(variant, trapSource);
@@ -422,6 +441,17 @@ assert.equal(recordIR.status, 0);
 assert.match(recordIR.stdout, /app::main::Point/);
 assert.match(recordIR.stdout, /struct\.make /);
 assert.match(recordIR.stdout, /field\.load /);
+++commands;
+
+const taskArtifact = emitted.get(0).get('task void join');
+const taskIRFile = resolve(work, 'tasks-inspect.lbc');
+writeFileSync(taskIRFile, taskArtifact);
+const taskIR = spawnSync(compiler, ['inspect', taskIRFile], { encoding: 'utf8' });
+assert.ifError(taskIR.error);
+assert.equal(taskIR.status, 0);
+assert.match(taskIR.stdout, /task\.spawn /);
+assert.match(taskIR.stdout, /task\.yield /);
+assert.match(taskIR.stdout, /task\.join /);
 ++commands;
 
 const replay = resolve(work, 'replay.l');

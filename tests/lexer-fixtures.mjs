@@ -10,7 +10,7 @@ const commonKeywords = [
 const keywordMap = words => new Map([...commonKeywords, ...words].map(word =>
   [word, word[0].toUpperCase() + word.slice(1)]));
 export const keywords = keywordMap(['let', 'in', 'var', 'then', 'record', 'alias']);
-const provisionalKeywords = keywordMap(['let', 'in', 'then', 'fn', 'type', 'do', 'var']);
+const provisionalKeywords = keywordMap(['let', 'in', 'then', 'fn', 'type', 'do', 'var', 'spawn', 'yield', 'join']);
 export const singles = Object.fromEntries([...('{}()[];:,.+-*/%!<>=')].map((value, index) => [value, [
   'LeftBrace', 'RightBrace', 'LeftParen', 'RightParen', 'LeftBracket', 'RightBracket',
   'Semicolon', 'Colon', 'Comma', 'Dot', 'Plus', 'Minus', 'Star', 'Slash', 'Percent',

@@ -17,7 +17,9 @@ opcode IDs; 1.10 added the serialized host table and `host.call` (37),
 with IR unchanged at 1.9; 1.11 added task opcodes `task.spawn` (38),
 `task.yield` (39) and `task.join` (40) and bumped IR to 1.10. The
 [experimental Stage 1 compiler](../bootstrap/stage1/README.md#executable-slice)
-emits the same 1.11 format. Syntax-driver ASTs and VM traces are not serialized.
+emits the same 1.11 format, including `task.spawn`/`task.yield`/`task.join`
+(38–40) when source uses `spawn`/`yield`/`join`. Syntax-driver ASTs and VM
+traces are not serialized.
 
 Artifacts contain no timestamps or absolute source paths. With the same
 source dependency closure and package identities, relocation and root

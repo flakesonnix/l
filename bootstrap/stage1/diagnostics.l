@@ -7,7 +7,7 @@ pub enum Error { None, Source, Unsupported, Name, Type, Limit, Internal, Duplica
                  Arity, NotCallable, Private, Import, Immutable, Constant, Cycle, Overflow, Division, ByteRange,
                  StringLimit, StringProperty, StringBounds, Intrinsic, VoidBinding, LoopControl, MissingReturn,
                  RecordType, RecordField, MissingField, EmptyRecord, ExposedType, ReadonlyRecord,
-                 AliasCycle, AliasExposure };
+                 AliasCycle, AliasExposure, TaskExternSpawn, TaskExternJoin };
 pub struct Diagnostic { Error kind; int start; int length; int line; int column; };
 
 static Error failure = Error::None;
@@ -71,6 +71,8 @@ pub string message(Error error) {
         case Error::ReadonlyRecord: return "cannot assign to a read-only record binding; use var";
         case Error::AliasCycle: return "type alias dependency cycle detected";
         case Error::AliasExposure: return "public alias exposes a private record type";
+        case Error::TaskExternSpawn: return "cannot spawn an extern function";
+        case Error::TaskExternJoin: return "cannot join a task from an extern function";
         default: return "compiler error";
     }
 }

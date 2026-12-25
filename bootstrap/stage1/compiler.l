@@ -55,6 +55,9 @@ namespace opcode {
     pub const int StringLength = 31;
     pub const int StringIndex = 32;
     pub const int HostCall = 37;
+    pub const int Spawn = 38;
+    pub const int Yield = 39;
+    pub const int Join = 40;
 }
 
 namespace type_tag {
@@ -300,6 +303,60 @@ int compile_call(expressions::Node call, int depth) {
     return result;
 }
 
+int compile_spawn(expressions::Node call, int depth) {
+    int callee = resolve_call(call.left);
+    if (!ok()) return -1;
+    if (function_hosts[callee] != -1 || function_intrinsics[callee] != 0) {
+        reject(Error::TaskExternSpawn, expressions::node(call.left));
+        return -1;
+    }
+    int first_parameter = parameter_starts[callee];
+    int arity = parameter_starts[callee + 1] - first_parameter;
+    int count = 0;
+    for (int id = call.right; id != -1; id = expressions::node(id).next) count++;
+    if (count != arity) { reject(Error::Arity, call); return -1; }
+    if (count > max_arguments - argument_count) { reject(Error::Limit, call); return -1; }
+
+    // Reserve a contiguous vector before nested calls append their own arguments.
+    int start = argument_count;
+    argument_count = argument_count + count;
+    int id = call.right;
+    for (int index = 0; index < count; index++) {
+        int value = compile_expression(id, depth + 1);
+        if (!ok()) return -1;
+        expressions::Node argument = expressions::node(id);
+        if (value_type(value) != parameter_types[first_parameter + index]) {
+            reject(Error::Type, argument);
+            return -1;
+        }
+        argument_registers[start + index] = value;
+        id = argument.next;
+    }
+    int result = register(type_tag::Int, call);
+    if (instruction(opcode::Spawn, result, callee, start - argument_starts[current_function], count, call) == -1) return -1;
+    return result;
+}
+
+int compile_join(expressions::Node call, int depth) {
+    int callee = resolve_call(call.left);
+    if (!ok()) return -1;
+    if (function_hosts[callee] != -1 || function_intrinsics[callee] != 0) {
+        reject(Error::TaskExternJoin, expressions::node(call.left));
+        return -1;
+    }
+    if (call.right == -1) { reject(Error::Arity, call); return -1; }
+    expressions::Node argument = expressions::node(call.right);
+    if (argument.next != -1) { reject(Error::Arity, call); return -1; }
+    int task = compile_expression(call.right, depth + 1);
+    if (!ok()) return -1;
+    if (value_type(task) != type_tag::Int) { reject(Error::Type, argument); return -1; }
+    int type = function_results[callee];
+    int result = no_register;
+    if (type != type_tag::Void) result = register(type, call);
+    if (instruction(opcode::Join, result, task, callee, 0, call) == -1) return -1;
+    return result;
+}
+
 int compile_record(expressions::Node node, int depth) {
     expressions::Node name = expressions::node(node.left);
     if (name.kind == expressions::kind::Name && find_local(name) != -1) {
@@ -347,6 +404,8 @@ int compile_expression(int id, int depth) {
     if (node.kind == expressions::kind::Bool) return constant(node.value, type_tag::Bool, node);
     if (node.kind == expressions::kind::Text) return constant(strings::literal(id), scalar::String, node);
     if (node.kind == expressions::kind::Name) return lower_name(id, node);
+    if (node.kind == expressions::kind::Spawn) return compile_spawn(node, depth);
+    if (node.kind == expressions::kind::Join) return compile_join(node, depth);
     if (node.kind == expressions::kind::Call) return compile_call(node, depth);
     if (node.kind == expressions::kind::NamedRecord) return compile_record(node, depth);
     if (node.kind == expressions::kind::Field || node.kind == expressions::kind::Index) {
@@ -698,6 +757,10 @@ bool compile_statement(int id, int depth) {
     }
     if (node.kind == expressions::kind::While) return compile_while(node, depth);
     if (node.kind == expressions::kind::Range) return compile_range(node, depth);
+    if (node.kind == expressions::kind::Yield) {
+        instruction(opcode::Yield, no_register, no_register, no_register, no_register, node);
+        return true;
+    }
     if (node.kind == expressions::kind::Break || node.kind == expressions::kind::Continue) {
         if (loop_count == 0) { reject(Error::LoopControl, node); return false; }
         int level = loop_count - 1;
