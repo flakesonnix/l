@@ -208,7 +208,9 @@ normal argument order and call and instruction budgets.
 `spawn f(args)` starts a task running `f` and yields its `int` id. `join f(id)`
 waits for task `id` and evaluates to the result of `f`. A `void` join is a
 statement; any other result may be discarded as an expression statement,
-like a call result. `yield;` passes control to the next task. `spawn`,
+like a call result. `yield;` passes control to the next task (and is a
+no-op when no other task is runnable). `spawn` snapshots its arguments
+at spawn time. `spawn`,
 `yield` and `join` are reserved words, and none of the three forms is a
 constant expression.
 
@@ -232,6 +234,9 @@ These trap (70): joining a never-created or already-joined id
 the one named ("task function mismatch"), a deadlock in which no
 remaining task is runnable ("deadlock: all remaining tasks are
 blocked"), and spawning when 256 tasks — including main — already
-exist ("task limit exceeded (256)"). A blocking stdin read blocks
+exist ("task limit exceeded (256)"). A finished task's result is
+consumed by the first joiner to resume it; any remaining waiters then
+re-join a discarded task and trap as unknown (unless `main` returns
+first, in which case they are discarded with it). A blocking stdin read blocks
 every task: blocking I/O is not multiplexed. See
 [tasks.l](../examples/tasks.l).

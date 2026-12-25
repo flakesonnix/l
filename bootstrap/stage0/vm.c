@@ -156,6 +156,8 @@ static Task *lookup(Vm *vm, uint32_t id) {
 }
 static void push(Vm *vm, Task *task, uint32_t index, const int32_t *args, int32_t *result, Instruction callsite) {
     if (task->depth >= L_MAX_DEPTH) trap(vm, callsite, "call depth limit exceeded (256)");
+    const IrFunction *f = &vm->program->functions[index];
+    if (f->source_path) vm->ctx->filename = f->source_path;
     if (task->depth == task->capacity) {
         size_t capacity = task->capacity * 2 + 8;
         Frame *frames = allocate(vm->ctx, capacity * sizeof(*frames));
@@ -163,8 +165,6 @@ static void push(Vm *vm, Task *task, uint32_t index, const int32_t *args, int32_
         release(vm->ctx, task->frames);
         task->frames = frames; task->capacity = capacity;
     }
-    const IrFunction *f = &vm->program->functions[index];
-    if (f->source_path) vm->ctx->filename = f->source_path;
     uint32_t *reg_offsets = allocate(vm->ctx, f->register_count * sizeof(*reg_offsets));
     uint32_t register_cells = 0;
     for (uint32_t j = 0; j < f->register_count; ++j) {
