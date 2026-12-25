@@ -71,6 +71,9 @@ The 32-byte header is unchanged.
 | `io.read_byte` (33) | `dst`: `int` result register. |
 | `io.write_byte` (34), `io.write_string` (35), `io.write_error` (36) | `dst == L_NONE`; `a`: `byte` or `string` source register. |
 | `host.call` (37) | `dst`: result register, or `L_NONE` for `void`; `a`: host index; `b`: argument vector offset; `c`: argument count. |
+| `task.spawn` (38) | `dst`: `int` task-id register; `a`: callee function index; `b`: argument vector offset; `c`: argument count. |
+| `task.yield` (39) | No operands. |
+| `task.join` (40) | `dst`: result register, or `L_NONE` for `void`; `a`: task-id register; `b`: callee function index; `c` unused (0). |
 
 Both global instructions use `c == 0` for scalar access (`b` ignored) or
 `c == 1` for array access (`b` is the index register). Other modes are
@@ -112,7 +115,8 @@ runtime.
 Arrays and struct fields occupy 32-bit cells, including `byte` values.
 Strings use opaque pool-index or dynamic-encoded cells (the latter
 for host-produced strings; see Host calls). No address or memory layout is
-exposed to L. The VM allows 10 million instructions, call depth 256 and
+exposed to L. The VM allows 10 million instructions, call depth 256 per
+task, at most 256 tasks per execution (including main), and
 128 MiB of managed working memory per execution. Dynamic (host-produced)
 strings per execution are further limited to 1,024 distinct entries of at
 most 65,535 bytes each and 1 MiB of aggregate bytes (see Host calls).
@@ -448,7 +452,14 @@ and its source position.
   the same destination remain distinct.
 
 Call instructions precede callee events; returns precede resumed caller
-events. Observer work does not count toward VM steps. Callers must bound
+events. There is no task-switch event: `task.spawn`, `task.yield` and
+`task.join` are ordinary `VM_INSTRUCTION` events interleaved in scheduler
+(FIFO) order, with no task attribution (`VmEvent` carries no task id; two
+tasks on the same function are indistinguishable in the trace). A blocking
+`task.join` is fetched again when the joiner resumes, so it fires
+`VM_INSTRUCTION` twice for the same PC and charges two steps. The step
+budget is shared across tasks; the depth limit applies per task.
+Observer work does not count toward VM steps. Callers must bound
 its host time and memory. Callbacks must return normally and must not
 mutate the program, context or streams, or reenter the same execution.
 Observation adds no trace buffer, CLI mode or bytecode fields.

@@ -208,15 +208,11 @@ normal argument order and call and instruction budgets.
 `spawn f(args)` starts a task running `f` and yields its `int` id. `join f(id)`
 waits for task `id` and evaluates to the result of `f`. A `void` join is a
 statement; any other result may be discarded as an expression statement,
-like a call result. `yield;` passes control to the next task. `spawn`,
+like a call result. `yield;` passes control to the next task (and is a
+no-op when no other task is runnable). `spawn` snapshots its arguments
+at spawn time. `spawn`,
 `yield` and `join` are reserved words, and none of the three forms is a
 constant expression.
-
-
-> Status: the frontier, lowering and verifier accept these forms, but the VM
-> scheduler is not implemented yet — executing a task program currently
-> traps with `invalid opcode`. The scheduling rules below are the specified
-> target semantics for that follow-up.
 
 `f` resolves as a call callee does: qualified names, imports, visibility
 and shadowing apply, and `spawn` selects an overload from its arguments.
@@ -229,11 +225,18 @@ first-in, first-out order. A spawned task first waits until the current
 task yields or blocks in a join; `yield` moves the current task to the
 back of the queue. Ids start at 1 and are never reused. At most 256 tasks
 may exist at once. The instruction budget is shared by all tasks; the
-call-depth limit applies to each task separately. When `main` returns,
-remaining tasks are discarded.
+call-depth limit (256) applies to each task separately and traps with
+"call depth limit exceeded (256)" on the call that would exceed it.
+When `main` returns, remaining tasks are discarded.
 
-These trap (status 70): joining an unknown or already joined id, joining
-a task spawned from a different function than the one named, a deadlock
-in which every task is blocked, and creating a 257th task. A blocking
-stdin read blocks every task: blocking I/O is not multiplexed. See
+These trap (70): joining a never-created or already-joined id
+("unknown task"), joining a task spawned from a different function than
+the one named ("task function mismatch"), a deadlock in which no
+remaining task is runnable ("deadlock: all remaining tasks are
+blocked"), and spawning when 256 tasks — including main — already
+exist ("task limit exceeded (256)"). A finished task's result is
+consumed by the first joiner to resume it; any remaining waiters then
+re-join a discarded task and trap as unknown (unless `main` returns
+first, in which case they are discarded with it). A blocking stdin read blocks
+every task: blocking I/O is not multiplexed. See
 [tasks.l](../examples/tasks.l).

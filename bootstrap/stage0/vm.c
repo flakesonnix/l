@@ -2,6 +2,28 @@
 
 #include <string.h>
 
+/* Frames are explicit so the scheduler can suspend any task between two instructions. */
+typedef struct {
+    uint32_t function, pc; /* Executed code and the resume point. */
+    const char *filename; /* Diagnostic path while the frame is current. */
+    Instruction callsite; /* Call or spawn that created the frame; depth traps report it. */
+    int32_t *result; /* Caller register or task cell receiving the return value; NULL discards it. */
+    uint32_t *reg_offsets, *offsets;
+    int32_t *registers, *elements;
+} Frame;
+
+enum { TASK_FREE, TASK_RUNNING, TASK_RUNNABLE, TASK_BLOCKED, TASK_FINISHED };
+
+typedef struct {
+    Frame *frames;
+    size_t capacity;
+    uint32_t depth;
+    uint32_t id, function, state;
+    int32_t *result; /* Return value of a finished task, kept until it is joined. */
+    uint32_t first_waiter, last_waiter; /* Slots blocked in task.join on this task, oldest first. */
+    uint32_t next_waiter; /* Link in the waiter list of the joined task. */
+} Task;
+
 typedef struct {
     Context *ctx; const Program *program; uint64_t steps; int32_t *globals;
     uint32_t *global_offsets;
@@ -9,6 +31,13 @@ typedef struct {
     VmObserver observer;
     void *observer_data;
     IrString *dyn_strings; unsigned char *dyn_arena; uint32_t dyn_count, dyn_bytes, epoch;
+    Task tasks[L_MAX_TASKS]; /* Slot 0 is the main task. Free slots are reused; ids never are. */
+    uint32_t live; /* Tasks that exist: main plus unfinished or finished-unjoined tasks. */
+    uint32_t next_id;
+    uint32_t current; /* Slot of the running task; it is never in the run queue. */
+    uint32_t queue[L_MAX_TASKS]; /* FIFO of runnable slots. */
+    uint32_t head, queued;
+    uint32_t last_blocked; /* Slot that blocked most recently; a deadlock reports its join. */
 } Vm;
 
 static void observe(Vm *vm, VmEventKind kind, uint32_t function, uint32_t pc, uint32_t arm) {
@@ -111,11 +140,31 @@ static int32_t host_view(HostCall *call, int32_t value, const unsigned char **by
     *bytes = string.bytes; *length = string.length;
     return 0;
 }
-static void run(Vm *vm, uint32_t index, const int32_t *args, uint32_t depth, Instruction callsite, int32_t *result) {
-    if (depth >= L_MAX_DEPTH) trap(vm, callsite, "call depth limit exceeded (256)");
+static Frame *top(const Task *task) { return &task->frames[task->depth - 1]; }
+static void enqueue(Vm *vm, uint32_t slot) {
+    vm->queue[(vm->head + vm->queued) % L_MAX_TASKS] = slot; ++vm->queued;
+}
+static uint32_t dequeue(Vm *vm) {
+    uint32_t slot = vm->queue[vm->head];
+    vm->head = (vm->head + 1) % L_MAX_TASKS; --vm->queued;
+    return slot;
+}
+static Task *lookup(Vm *vm, uint32_t id) {
+    for (uint32_t slot = 0; slot < L_MAX_TASKS; ++slot)
+        if (vm->tasks[slot].state != TASK_FREE && vm->tasks[slot].id == id) return &vm->tasks[slot];
+    return NULL;
+}
+static void push(Vm *vm, Task *task, uint32_t index, const int32_t *args, int32_t *result, Instruction callsite) {
+    if (task->depth >= L_MAX_DEPTH) trap(vm, callsite, "call depth limit exceeded (256)");
     const IrFunction *f = &vm->program->functions[index];
-    const char *saved = vm->ctx->filename;
     if (f->source_path) vm->ctx->filename = f->source_path;
+    if (task->depth == task->capacity) {
+        size_t capacity = task->capacity * 2 + 8;
+        Frame *frames = allocate(vm->ctx, capacity * sizeof(*frames));
+        if (task->depth) memcpy(frames, task->frames, task->depth * sizeof(*frames));
+        release(vm->ctx, task->frames);
+        task->frames = frames; task->capacity = capacity;
+    }
     uint32_t *reg_offsets = allocate(vm->ctx, f->register_count * sizeof(*reg_offsets));
     uint32_t register_cells = 0;
     for (uint32_t j = 0; j < f->register_count; ++j) {
@@ -133,13 +182,45 @@ static void run(Vm *vm, uint32_t index, const int32_t *args, uint32_t depth, Ins
     uint32_t argument_cells = 0;
     for (uint32_t j = 0; j < f->parameter_count; ++j) argument_cells += width(vm->program, f->slots[j]);
     if (argument_cells) memcpy(elements, args, argument_cells * sizeof(*elements));
-#define R(n) registers[reg_offsets[(n)]]
-    uint32_t pc = 0;
+    task->frames[task->depth++] = (Frame){index, 0, f->source_path ? f->source_path : vm->ctx->filename,
+                                          callsite, result, reg_offsets, offsets, registers, elements};
+    vm->ctx->filename = top(task)->filename;
+}
+static void pop(Vm *vm, Task *task) {
+    Frame *frame = &task->frames[--task->depth];
+    release(vm->ctx, frame->elements); release(vm->ctx, frame->offsets);
+    release(vm->ctx, frame->registers); release(vm->ctx, frame->reg_offsets);
+    if (task->depth) vm->ctx->filename = top(task)->filename;
+}
+static void discard(Vm *vm, Task *task) {
+    while (task->depth) pop(vm, task);
+    release(vm->ctx, task->frames); release(vm->ctx, task->result);
+    task->frames = NULL; task->capacity = 0; task->result = NULL; task->state = TASK_FREE;
+}
+/* The oldest waiter resumes at the back of the run queue and re-executes its join. */
+static void wake(Vm *vm, Task *task) {
+    uint32_t slot = task->first_waiter;
+    task->first_waiter = vm->tasks[slot].next_waiter;
+    vm->tasks[slot].next_waiter = L_NONE;
+    vm->tasks[slot].state = TASK_RUNNABLE;
+    enqueue(vm, slot);
+}
+
+static void run(Vm *vm, int32_t *value) {
+    push(vm, &vm->tasks[0], vm->program->entry, NULL, value, (Instruction){0});
     for (;;) {
-        Instruction i = f->code[pc++];
+        Task *task = &vm->tasks[vm->current];
+        Frame *frame = top(task);
+        const IrFunction *f = &vm->program->functions[frame->function];
+        int32_t *registers = frame->registers, *elements = frame->elements;
+        uint32_t *reg_offsets = frame->reg_offsets, *offsets = frame->offsets;
+        uint32_t pc = frame->pc;
+        Instruction i = f->code[pc];
         if (++vm->steps > (vm->ctx->step_limit ? vm->ctx->step_limit : L_MAX_STEPS)) trap(vm, i, "instruction limit exceeded");
-        observe(vm, VM_INSTRUCTION, index, pc - 1, L_NONE);
+        observe(vm, VM_INSTRUCTION, frame->function, pc, L_NONE);
+        frame->pc = pc + 1;
         int32_t a, b;
+#define R(n) registers[reg_offsets[(n)]]
         switch (i.op) {
         case OP_CONST:
             /* Define the bit-pattern conversion without implementation-defined unsigned-to-signed casts. */
@@ -231,11 +312,11 @@ static void run(Vm *vm, uint32_t index, const int32_t *args, uint32_t depth, Ins
         case OP_LE: R(i.dst) = R(i.a) <= R(i.b); break;
         case OP_GT: R(i.dst) = R(i.a) > R(i.b); break;
         case OP_GE: R(i.dst) = R(i.a) >= R(i.b); break;
-        case OP_JUMP: pc = i.a; break;
+        case OP_JUMP: frame->pc = i.a; break;
         case OP_BRANCH: {
             bool condition = R(i.a) != 0;
-            observe(vm, VM_BRANCH, index, pc - 1, condition ? 0 : 1);
-            pc = condition ? i.b : i.c; break;
+            observe(vm, VM_BRANCH, frame->function, pc, condition ? 0 : 1);
+            frame->pc = condition ? i.b : i.c; break;
         }
         case OP_CALL: {
             uint32_t cells = 0;
@@ -246,7 +327,7 @@ static void run(Vm *vm, uint32_t index, const int32_t *args, uint32_t depth, Ins
                 uint32_t source = f->arguments[i.b + j], count = width(vm->program, f->registers[source]);
                 memcpy(arguments + at, &R(source), count * sizeof(int32_t)); at += count;
             }
-            run(vm, i.a, arguments, depth + 1, i, i.dst == L_NONE ? NULL : &R(i.dst));
+            push(vm, task, i.a, arguments, i.dst == L_NONE ? NULL : &R(i.dst), i);
             release(vm->ctx, arguments);
             break;
         }
@@ -275,9 +356,13 @@ static void run(Vm *vm, uint32_t index, const int32_t *args, uint32_t depth, Ins
             break;
         }
         case OP_RETURN: {
-            if (i.a != L_NONE) memcpy(result, &R(i.a), width(vm->program, f->result) * sizeof(int32_t));
-            release(vm->ctx, elements); release(vm->ctx, offsets); release(vm->ctx, registers); release(vm->ctx, reg_offsets);
-            vm->ctx->filename = saved; return;
+            if (i.a != L_NONE) memcpy(frame->result, &R(i.a), width(vm->program, f->result) * sizeof(int32_t));
+            pop(vm, task);
+            if (!task->depth) {
+                task->state = TASK_FINISHED;
+                if (task->first_waiter != L_NONE) wake(vm, task);
+            }
+            break;
         }
         case OP_BOUNDS:
             /* The conversion is the defined mod-2^32 wrap, so negative indexes are caught here. */
@@ -292,17 +377,78 @@ static void run(Vm *vm, uint32_t index, const int32_t *args, uint32_t depth, Ins
             for (uint32_t j = i.b; j < i.b + i.c; ++j) {
                 if (f->switch_entries[j].value == value) { target = f->switch_entries[j].target; arm = j - i.b; break; }
             }
-            observe(vm, VM_BRANCH, index, pc - 1, arm);
+            observe(vm, VM_BRANCH, frame->function, pc, arm);
             if (target == L_NONE) trap(vm, i, "unhandled switch value");
-            pc = target;
+            frame->pc = target;
             break;
         }
         case OP_TRAP: trap(vm, i, "trap");
+        case OP_SPAWN: {
+            if (vm->live >= L_MAX_TASKS) trap(vm, i, "task limit exceeded (256)");
+            uint32_t cells = 0;
+            for (uint32_t j = 0; j < i.c; ++j) cells += width(vm->program, f->registers[f->arguments[i.b + j]]);
+            int32_t *arguments = allocate(vm->ctx, cells * sizeof(*arguments));
+            uint32_t at = 0;
+            for (uint32_t j = 0; j < i.c; ++j) {
+                uint32_t source = f->arguments[i.b + j], count = width(vm->program, f->registers[source]);
+                memcpy(arguments + at, &R(source), count * sizeof(int32_t)); at += count;
+            }
+            uint32_t slot = 0;
+            while (vm->tasks[slot].state != TASK_FREE) ++slot;
+            Task *spawned = &vm->tasks[slot];
+            Type result = vm->program->functions[i.a].result;
+            *spawned = (Task){.id = vm->next_id++, .function = i.a, .state = TASK_RUNNABLE, .first_waiter = L_NONE, .next_waiter = L_NONE};
+            if (result != TY_VOID) spawned->result = allocate(vm->ctx, width(vm->program, result) * sizeof(int32_t));
+            push(vm, spawned, i.a, arguments, spawned->result, i);
+            release(vm->ctx, arguments);
+            vm->ctx->filename = frame->filename; /* The spawner keeps running. */
+            ++vm->live; enqueue(vm, slot);
+            R(i.dst) = spawned->id;
+            break;
+        }
+        case OP_YIELD:
+            if (vm->queued) { task->state = TASK_RUNNABLE; enqueue(vm, vm->current); }
+            break;
+        case OP_JOIN: {
+            Task *joined = lookup(vm, (uint32_t)R(i.a));
+            if (!joined) trap(vm, i, "unknown task");
+            Type joined_result = vm->program->functions[i.b].result;
+            if (joined->function != i.b) trap(vm, i, "task function mismatch");
+            if (joined->state == TASK_FINISHED) {
+                if (i.dst != L_NONE) memcpy(&R(i.dst), joined->result, width(vm->program, joined_result) * sizeof(int32_t));
+                /* Waiters behind the first one resume on a task that no longer exists. */
+                while (joined->first_waiter != L_NONE) wake(vm, joined);
+                discard(vm, joined); --vm->live;
+            } else {
+                /* The join resumes here once the task has finished. */
+                if (joined->first_waiter == L_NONE) joined->first_waiter = vm->current;
+                else vm->tasks[joined->last_waiter].next_waiter = vm->current;
+                joined->last_waiter = vm->current;
+                task->state = TASK_BLOCKED; vm->last_blocked = vm->current;
+                frame->pc = pc;
+            }
+            break;
+        }
         default: trap(vm, i, "invalid opcode");
         }
+#undef R
+        if (task->state == TASK_RUNNING) continue;
+        /* The task finished, yielded or blocked: main finishing ends the execution. */
+        if (vm->tasks[0].state == TASK_FINISHED) return;
+        if (vm->queued) {
+            vm->current = dequeue(vm);
+            vm->tasks[vm->current].state = TASK_RUNNING;
+            vm->ctx->filename = top(&vm->tasks[vm->current])->filename;
+            continue;
+        }
+        /* last_blocked may be stale (woken, finished, discarded or reused);
+           main is necessarily blocked here, so fall back to its frame. */
+        Frame *wait = top(&vm->tasks[vm->tasks[vm->last_blocked].state == TASK_BLOCKED
+            ? vm->last_blocked : 0]);
+        vm->ctx->filename = wait->filename;
+        trap(vm, vm->program->functions[wait->function].code[wait->pc], "deadlock: all remaining tasks are blocked");
     }
 }
-#undef R
 
 void l_bind_host(Context *ctx, const char *name, HostFn fn, void *userdata) {
     HostBinding *binding = find_host(ctx, name);
@@ -330,6 +476,7 @@ int32_t execute_program_io(Context *ctx, const Program *p, FILE *input, FILE *ou
 
 int32_t execute_program_observed(Context *ctx, const Program *p, FILE *input, FILE *output, FILE *error,
                                VmObserver observer, void *observer_data) {
+    const char *filename = ctx->filename;
     uint32_t epoch = ++ctx->dyn_epoch;
     if (epoch > 255) { epoch = 1; ctx->dyn_epoch = 1; }
     Vm vm = {.ctx = ctx, .program = p, .epoch = epoch,
@@ -343,7 +490,8 @@ int32_t execute_program_observed(Context *ctx, const Program *p, FILE *input, FI
     vm.dyn_arena = allocate(ctx, L_MAX_STRING_BYTES);
     vm.globals = allocate(ctx, cells * sizeof(int32_t));
     for (uint32_t n = 0; n < p->global_count; ++n) vm.globals[vm.global_offsets[n]] = p->globals[n].initial;
-    Instruction entry = {0};
+    vm.tasks[0] = (Task){.function = p->entry, .state = TASK_RUNNING, .first_waiter = L_NONE, .next_waiter = L_NONE};
+    vm.live = 1; vm.next_id = 1;
     int32_t value;
     for (uint32_t n = 0; n < p->host_count; ++n) {
         const IrHost *host = &p->hosts[n];
@@ -357,9 +505,13 @@ int32_t execute_program_observed(Context *ctx, const Program *p, FILE *input, FI
             fail(ctx, 0, 0, "VM trap: host binding signature mismatch for '%s'", host->name);
         }
     }
-    run(&vm, p->entry, NULL, 0, entry, &value);
+    run(&vm, &value);
+    /* Remaining tasks are discarded; their storage goes through the normal context cleanup. */
+    for (uint32_t slot = 0; slot < L_MAX_TASKS; ++slot)
+        if (vm.tasks[slot].state != TASK_FREE) discard(&vm, &vm.tasks[slot]);
     release(ctx, vm.dyn_arena);
     release(ctx, vm.dyn_strings);
     release(ctx, vm.globals); release(ctx, vm.global_offsets);
+    ctx->filename = filename;
     return value;
 }
